@@ -1,0 +1,23 @@
+{
+  "name": "Gesang",
+  "short_name": "Gesang",
+  "description": "Personal cloud agent workspace, schedules, webhooks, and recursive self-improvement console.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#181a1d",
+  "icons": [
+    {
+      "src": "/gesang-flower-light.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/gesang-flower-dark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
