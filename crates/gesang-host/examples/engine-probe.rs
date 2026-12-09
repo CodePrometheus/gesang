@@ -63,6 +63,17 @@ struct FixtureProvider;
 
 #[async_trait]
 impl InstanceProvider for FixtureProvider {
+    fn capabilities(&self) -> gesang_core::RuntimeCapabilities {
+        gesang_core::RuntimeCapabilities {
+            isolation: gesang_core::IsolationLevel::ProcessNamespace,
+            survives_controller_restart: false,
+            fencing: std::collections::BTreeSet::from([
+                gesang_core::FencingCapability::ProcessTermination,
+            ]),
+            supports_scale_to_zero: false,
+        }
+    }
+
     async fn plan(&self, _: &RuntimeClaim) -> gesang_core::Result<InstancePlan> {
         Ok(InstancePlan {
             purpose: InstancePurpose::Execution,
@@ -177,6 +188,7 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
             delivery_lease: SignedDuration::from_millis(timeout_millis.try_into()?),
             retry_delay: SignedDuration::from_millis(20),
             recovery_interval: SignedDuration::from_millis(100),
+            required_capabilities: gesang_core::RequiredCapabilities::default(),
         },
     )?);
     if let Some(ready) = env::var_os("GESANG_TEST_CHAT_HOST_READY") {

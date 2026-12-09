@@ -33,10 +33,12 @@ Gesang build if your environment provides an unrelated `DATABASE_URL`.
    `PayloadKey`. Run `Store::migrate` before accepting work. The store checks
    PostgreSQL durability settings before applying its embedded migrations.
 2. Implement `InstanceProvider` against the host's resource backend and
-   `EngineConnector` against its trusted Chopin endpoint. The provider
-   reconciles the actual instance and workspace. Before a replacement
-   writer starts, it must independently confirm that the previous writer
-   stopped or lost storage access.
+   `EngineConnector` against its trusted Chopin endpoint. The provider must
+   declare its actual `RuntimeCapabilities` via `capabilities()` (checked
+   fail-closed against `RuntimePolicy.required_capabilities`) and reconcile
+   the actual instance and workspace. Before a replacement writer starts, it
+   must independently confirm that the previous writer stopped or lost storage
+   access.
 3. Construct the shared `EngineAdapter` and `Kernel`. Configure the operation
    timeouts and recovery intervals for your deployment. Run
    `Kernel::run_recovery` under the host's supervisor and report recovery

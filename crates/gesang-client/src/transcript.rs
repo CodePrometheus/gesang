@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::ClientError;
 
 /// An upstream model message's semantic role.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum MessageRole {
     /// Input persisted by the execution service.
     User,
@@ -20,7 +20,7 @@ pub enum MessageRole {
 }
 
 /// The public type of one content block.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ContentKind {
     /// Ordinary user-visible text.
     Text,
@@ -34,8 +34,8 @@ pub enum ContentKind {
     Unsupported,
 }
 
-/// One native content block; no wire delta is parsed in Kotlin.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+/// One native content block; no wire delta is parsed locally.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContentBlock {
     /// Public content category.
     pub kind: ContentKind,
@@ -52,7 +52,7 @@ pub struct ContentBlock {
 }
 
 /// An actual model message, projected without synthesizing completion or tool outcomes.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessageView {
     /// Sender or activity category.
     pub role: MessageRole,
@@ -75,7 +75,7 @@ pub struct MessageView {
 }
 
 /// One materialized, durable entry in the owner's conversation history.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TranscriptEntryView {
     /// Stable entry identity; a later observation replaces the same entry.
     pub entry_id: u64,
@@ -90,7 +90,7 @@ pub struct TranscriptEntryView {
 }
 
 /// A batch of changed entries; the live window is not the entire transcript.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct TranscriptUpdate {
     /// Connection-local delivery count; never persist this as a resume cursor.
     pub revision: u64,
@@ -107,7 +107,7 @@ pub struct TranscriptUpdate {
 }
 
 /// A tool's live presentation phase, separate from its durable result and goal completion.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum LiveToolPhase {
     /// The source has not started this call.
     Pending,
@@ -120,7 +120,7 @@ pub enum LiveToolPhase {
 }
 
 /// Actual live tool output from pi-durable's public `pi.live` document.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveToolView {
     /// Original call identity, including the parent path for nested calls.
     pub operation_id: String,
@@ -143,7 +143,7 @@ pub struct LiveToolView {
 }
 
 /// Committed live progress, which can survive reconnects but is not a finish decision.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveView {
     /// A run still owns execution, including its after-run work.
     pub run_active: bool,
@@ -168,7 +168,7 @@ pub struct LiveView {
 }
 
 /// A source history page; callers round-trip the opaque cursor unchanged.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct TranscriptPageView {
     /// Source entries in its declared descending history order.
     pub entries: Vec<TranscriptEntryView>,

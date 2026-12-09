@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use gesang_api::{Agent, ApiProblem, CapabilityScope, CommandAuthorization};
 use jiff::Timestamp;
@@ -188,9 +190,130 @@ pub struct Dispatch {
     pub command: Value,
 }
 
+/// Containment boundary enforced by an [`InstanceProvider`] for allocated runtimes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IsolationLevel {
+    /// Operating-system process and namespace isolation (for example `bwrap` or standard containers).
+    ProcessNamespace,
+    /// User-space kernel sandbox boundary (for example gVisor).
+    UserSpaceKernel,
+    /// Hardware-virtualized micro-VM boundary (for example Firecracker or Kata).
+    HardwareMicroVm,
+}
+
+impl IsolationLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcessNamespace => "processNamespace",
+            Self::UserSpaceKernel => "userSpaceKernel",
+            Self::HardwareMicroVm => "hardwareMicroVm",
+        }
+    }
+}
+
+/// Independent writer-fencing proof mechanism supported by an [`InstanceProvider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FencingCapability {
+    /// Provider can prove the exact prior runtime instance and its process subtree have stopped.
+    ProcessTermination,
+    /// Storage backend can independently revoke all I/O capability of the prior runtime instance.
+    StorageRevocation,
+}
+
+impl FencingCapability {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcessTermination => "processTermination",
+            Self::StorageRevocation => "storageRevocation",
+        }
+    }
+}
+
+/// Explicit runtime capabilities declared by an [`InstanceProvider`] without silent downgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCapabilities {
+    /// Strongest containment boundary enforced for allocated runtime instances.
+    pub isolation: IsolationLevel,
+    /// Whether an already-admitted runtime survives controller restarts and can be reattached.
+    pub survives_controller_restart: bool,
+    /// Independent fencing proof mechanisms the provider can produce before writer handoff.
+    pub fencing: BTreeSet<FencingCapability>,
+    /// Whether the provider supports stopping idle instances and waking them on demand without losing state.
+    pub supports_scale_to_zero: bool,
+}
+
+impl RuntimeCapabilities {
+    /// Verifies that declared provider capabilities satisfy `required`, failing closed on any gap.
+    pub fn validate_against(&self, required: &RequiredCapabilities) -> Result<()> {
+        if self.fencing.is_empty() {
+            return Err(Error::UnsupportedCapabilities(
+                "provider must declare at least one independent fencing proof".into(),
+            ));
+        }
+        if let Some(minimum) = required.minimum_isolation
+            && self.isolation < minimum
+        {
+            return Err(Error::UnsupportedCapabilities(format!(
+                "isolation level {} is below required {}",
+                self.isolation.as_str(),
+                minimum.as_str()
+            )));
+        }
+        if required.requires_controller_restart_survival && !self.survives_controller_restart {
+            return Err(Error::UnsupportedCapabilities(
+                "provider does not preserve admitted runtimes across controller restarts".into(),
+            ));
+        }
+        if required.requires_scale_to_zero && !self.supports_scale_to_zero {
+            return Err(Error::UnsupportedCapabilities(
+                "provider does not support idle scale-to-zero reclamation".into(),
+            ));
+        }
+        for proof in &required.required_fencing {
+            if !self.fencing.contains(proof) {
+                return Err(Error::UnsupportedCapabilities(format!(
+                    "provider does not support required fencing proof {}",
+                    proof.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Minimum runtime capabilities required by deployment policy or an admission boundary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RequiredCapabilities {
+    /// Minimum isolation boundary required for runtime admission, if any.
+    #[serde(default)]
+    pub minimum_isolation: Option<IsolationLevel>,
+    /// Requires the provider to preserve admitted runtimes across controller restarts.
+    #[serde(default)]
+    pub requires_controller_restart_survival: bool,
+    /// Independent fencing proof mechanisms that the provider must support.
+    #[serde(default)]
+    pub required_fencing: BTreeSet<FencingCapability>,
+    /// Requires the provider to support idle scale-to-zero reclamation.
+    #[serde(default)]
+    pub requires_scale_to_zero: bool,
+}
+
+impl RequiredCapabilities {
+    /// Returns `true` when no extra capability constraints beyond baseline fencing are requested.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Host provisioning with an explicit independent writer-fencing obligation.
 #[async_trait]
 pub trait InstanceProvider: Send + Sync {
+    /// Declares the provider's actual runtime containment, survival, fencing, and reclamation capabilities.
+    fn capabilities(&self) -> RuntimeCapabilities;
     /// Resolves a versioned nonsecret definition without changing infrastructure.
     async fn plan(&self, _claim: &RuntimeClaim) -> Result<InstancePlan> {
         Err(Error::InvalidCommand(
@@ -251,4 +374,130 @@ pub trait EngineBridge: Send + Sync {
     async fn resume(&self, runtime: &Runtime) -> Result<()>;
     /// Reads an upstream goal snapshot without maintaining a platform copy.
     async fn snapshot(&self, runtime: &Runtime, goal_id: &str) -> Result<Value>;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod capabilities_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn full_capabilities() -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            isolation: IsolationLevel::HardwareMicroVm,
+            survives_controller_restart: true,
+            fencing: BTreeSet::from([
+                FencingCapability::ProcessTermination,
+                FencingCapability::StorageRevocation,
+            ]),
+            supports_scale_to_zero: true,
+        }
+    }
+
+    #[test]
+    fn runtime_capabilities_serialize_and_deserialize_camel_case() {
+        let caps = full_capabilities();
+        let encoded = serde_json::to_value(&caps).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "isolation": "hardwareMicroVm",
+                "survivesControllerRestart": true,
+                "fencing": ["processTermination", "storageRevocation"],
+                "supportsScaleToZero": true,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RuntimeCapabilities>(encoded).unwrap(),
+            caps
+        );
+
+        let required = RequiredCapabilities {
+            minimum_isolation: Some(IsolationLevel::UserSpaceKernel),
+            requires_controller_restart_survival: true,
+            required_fencing: BTreeSet::from([FencingCapability::StorageRevocation]),
+            requires_scale_to_zero: true,
+        };
+        let encoded_req = serde_json::to_value(&required).unwrap();
+        assert_eq!(
+            encoded_req,
+            json!({
+                "minimumIsolation": "userSpaceKernel",
+                "requiresControllerRestartSurvival": true,
+                "requiredFencing": ["storageRevocation"],
+                "requiresScaleToZero": true,
+            })
+        );
+        assert!(
+            serde_json::from_value::<RequiredCapabilities>(json!({ "unknownField": true }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_against_enforces_fail_closed_capability_boundaries() {
+        let mut caps = RuntimeCapabilities {
+            isolation: IsolationLevel::UserSpaceKernel,
+            survives_controller_restart: true,
+            fencing: BTreeSet::from([FencingCapability::ProcessTermination]),
+            supports_scale_to_zero: true,
+        };
+
+        // Higher or equal isolation satisfies minimum requirement.
+        let strict = RequiredCapabilities {
+            minimum_isolation: Some(IsolationLevel::ProcessNamespace),
+            requires_controller_restart_survival: true,
+            required_fencing: BTreeSet::from([FencingCapability::ProcessTermination]),
+            requires_scale_to_zero: true,
+        };
+        assert!(caps.validate_against(&strict).is_ok());
+
+        // Insufficient isolation fails closed.
+        let vm_only = RequiredCapabilities {
+            minimum_isolation: Some(IsolationLevel::HardwareMicroVm),
+            ..RequiredCapabilities::default()
+        };
+        assert!(matches!(
+            caps.validate_against(&vm_only),
+            Err(Error::UnsupportedCapabilities(_))
+        ));
+
+        // Missing controller restart survival fails closed.
+        caps.survives_controller_restart = false;
+        assert!(matches!(
+            caps.validate_against(&RequiredCapabilities {
+                requires_controller_restart_survival: true,
+                ..RequiredCapabilities::default()
+            }),
+            Err(Error::UnsupportedCapabilities(_))
+        ));
+        caps.survives_controller_restart = true;
+
+        // Missing scale-to-zero support fails closed.
+        caps.supports_scale_to_zero = false;
+        assert!(matches!(
+            caps.validate_against(&RequiredCapabilities {
+                requires_scale_to_zero: true,
+                ..RequiredCapabilities::default()
+            }),
+            Err(Error::UnsupportedCapabilities(_))
+        ));
+        caps.supports_scale_to_zero = true;
+
+        // Missing required fencing proof fails closed.
+        assert!(matches!(
+            caps.validate_against(&RequiredCapabilities {
+                required_fencing: BTreeSet::from([FencingCapability::StorageRevocation]),
+                ..RequiredCapabilities::default()
+            }),
+            Err(Error::UnsupportedCapabilities(_))
+        ));
+
+        // Empty fencing declaration fails closed even under default requirements.
+        caps.fencing.clear();
+        assert!(matches!(
+            caps.validate_against(&RequiredCapabilities::default()),
+            Err(Error::UnsupportedCapabilities(_))
+        ));
+    }
 }

@@ -5,7 +5,7 @@ use gesang_api::{
 };
 
 /// Actionable client failures without credentials, private payloads, or raw responses.
-#[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ClientError {
     /// An explicitly closed observation cannot be reused; acquire a fresh snapshot.
     #[error("The observation is closed.")]
@@ -49,7 +49,7 @@ pub enum ClientError {
 }
 
 /// Authority selected explicitly by the person, within the administrator's ceiling.
-#[derive(Clone, Copy, Debug, uniffi::Enum)]
+#[derive(Clone, Copy, Debug)]
 pub enum Permission {
     /// Available operations on the person's own permitted resources.
     FullAccess,
@@ -80,7 +80,7 @@ impl From<PermissionMode> for Permission {
 }
 
 /// An explicitly selected operation and resource pair.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct Scope {
     /// Stable capability identifier published by the deployment.
     pub capability: String,
@@ -107,7 +107,7 @@ impl From<CapabilityScope> for Scope {
 }
 
 /// The server's durable grant; changing a local selection does not change authority.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct GrantView {
     /// Stable grant identifier.
     pub id: String,
@@ -139,7 +139,7 @@ impl From<Grant> for GrantView {
 }
 
 /// A verified person's agent and latest authorization observation.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct SessionView {
     /// Deployment-local owner identifier, never an unverified email address.
     pub owner_id: String,
@@ -163,7 +163,7 @@ impl From<SessionSnapshot> for SessionView {
 }
 
 /// Delivery acceptance is independent of the goal's execution phase.
-#[derive(Clone, Copy, Debug, uniffi::Enum)]
+#[derive(Clone, Copy, Debug)]
 pub enum ReceiptState {
     /// The platform has persisted delivery work; engine acceptance is outstanding.
     Pending,
@@ -174,7 +174,7 @@ pub enum ReceiptState {
 }
 
 /// The original request's delivery result, suitable for reconciling a lost response.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct ReceiptView {
     /// Original immutable request identifier.
     pub request_id: String,

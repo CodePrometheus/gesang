@@ -14,7 +14,6 @@ struct Observation {
 }
 
 /// A dedicated goal reader; closing it never stops the cloud task.
-#[derive(uniffi::Object)]
 pub struct GoalObservation {
     inner: Mutex<Observation>,
     cancel: watch::Sender<bool>,
@@ -22,8 +21,7 @@ pub struct GoalObservation {
     cache: Arc<crate::goals::GoalCache>,
 }
 
-/// A dedicated conversation reader that transfers changed entries across UniFFI.
-#[derive(uniffi::Object)]
+/// A dedicated conversation reader that streams changed entries.
 pub struct ConversationObservation {
     inner: Mutex<Observation>,
     cancel: watch::Sender<bool>,
@@ -42,7 +40,6 @@ impl std::fmt::Debug for ConversationObservation {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Acquire a new authoritative snapshot followed by real goal changes.
     pub async fn observe_goal(
@@ -126,7 +123,6 @@ impl Client {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl GoalObservation {
     /// Read the initial snapshot, then wait for a real source change. Calls are serialized.
     pub async fn next(&self) -> Result<GoalView, ClientError> {
@@ -159,7 +155,6 @@ impl GoalObservation {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl ConversationObservation {
     /// Return the first live window or only entries touched by the next source batch.
     pub async fn next(&self) -> Result<TranscriptUpdate, ClientError> {

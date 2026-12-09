@@ -32,7 +32,7 @@ fn run() -> Result<()> {
     match task.to_str() {
         Some("help" | "--help" | "-h") => {
             println!(
-                "Usage: cargo xtask <task>\n\nTasks:\n  check                Formatting, strict lint, unit tests, and API documentation\n  fmt                  Check repository formatting without changing files\n  lint                 Strict static checks for every workspace target\n  test                 Workspace tests, excluding explicitly ignored integration tests\n  test-engine          Real service and host protocol integration; requires explicit integration settings\n  test-store           Real transactional store tests; requires GESANG_TEST_DATABASE_URL\n  test-jobs            Real Node command client, broker admission and original-operation recovery\n  test-command-goals   Real encrypted goal recovery through shared authority and command broker\n  test-native-command-goals  Real encrypted goal recovery with an isolated Linux worker\n  test-native-chat     Browser and file delivery with a real local model and Linux worker\n  test-sandbox         Real resource API and process recovery; requires explicit local runtime settings\n  prepare-sql          Generate offline query metadata from source migrations in an isolated test schema\n  check-sql            Verify query metadata against source migrations in an isolated test schema\n  test-storage         Real native execution storage recovery; requires explicit integration settings\n  test-initialization  Real native first-store creation and reconciliation through shared custody\n  doc                  Check API documentation with warnings treated as errors\n  android-setup        Install the pinned official native toolchain\n  android-native       Build native libraries and generated Kotlin bindings"
+                "Usage: cargo xtask <task>\n\nTasks:\n  check                Formatting, strict lint, unit tests, and API documentation\n  fmt                  Check repository formatting without changing files\n  lint                 Strict static checks for every workspace target\n  test                 Workspace tests, excluding explicitly ignored integration tests\n  test-engine          Real service and host protocol integration; requires explicit integration settings\n  test-store           Real transactional store tests; requires GESANG_TEST_DATABASE_URL\n  test-jobs            Real Node command client, broker admission and original-operation recovery\n  test-command-goals   Real encrypted goal recovery through shared authority and command broker\n  test-native-command-goals  Real encrypted goal recovery with an isolated Linux worker\n  test-native-chat     Browser and file delivery with a real local model and Linux worker\n  test-sandbox         Real resource API and process recovery; requires explicit local runtime settings\n  prepare-sql          Generate offline query metadata from source migrations in an isolated test schema\n  check-sql            Verify query metadata against source migrations in an isolated test schema\n  test-storage         Real native execution storage recovery; requires explicit integration settings\n  test-initialization  Real native first-store creation and reconciliation through shared custody\n  doc                  Check API documentation with warnings treated as errors"
             );
             Ok(())
         }
@@ -213,8 +213,6 @@ fn run() -> Result<()> {
                 "--nocapture",
             ])
         }
-        Some("android-setup") => shell_step("scripts/android-setup.sh"),
-        Some("android-native") => shell_step("scripts/android-native.sh"),
         _ => Err(io::Error::other("unknown task; run cargo xtask help").into()),
     }
 }
@@ -352,18 +350,6 @@ fn sandbox_tests() -> Result<()> {
 
 fn cargo_command() -> Command {
     Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")))
-}
-
-fn shell_step(script: &str) -> Result<()> {
-    if cfg!(windows) {
-        return Err(io::Error::other(
-            "this native build step currently requires a supported Unix build host",
-        )
-        .into());
-    }
-    let mut command = Command::new("bash");
-    command.arg(script);
-    execute(command)
 }
 
 fn execute(mut command: Command) -> Result<()> {

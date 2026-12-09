@@ -32,7 +32,6 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
 tower = { version = "0.5.3", features = ["util"] }
-uniffi = { version = "0.32.2", features = ["tokio"] }
 uuid = { version = "1.29.2", features = ["v4", "v5", "serde"] }
 webpki-roots = "1.0.12"
 zeroize = { version = "1.9.1", features = ["derive"] }

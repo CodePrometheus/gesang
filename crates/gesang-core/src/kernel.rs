@@ -13,7 +13,8 @@ use crate::{
     AdoptionBoundary, Configuration, ConfigurationAccess, ConfigurationCenter, ConfigurationScope,
     CoordinationStore, Dispatch, EngineBridge, EnginePreparation, Error, ExecutionResponse,
     InstanceObservation, InstancePhase, InstanceProvider, InstancePurpose, Owner,
-    PreparationProgress, PreviousWriter, RequiredAuthority, Result, Runtime, Store,
+    PreparationProgress, PreviousWriter, RequiredAuthority, RequiredCapabilities, Result, Runtime,
+    Store,
 };
 
 /// The source of a failure while recovering persisted work.
@@ -45,6 +46,13 @@ pub struct RuntimePolicy {
     /// Persistent recovery deadline, shorter than the controller lease.
     #[serde(rename = "recoveryIntervalMs", with = "duration_ms")]
     pub recovery_interval: SignedDuration,
+    /// Minimum provider capabilities required before admitting or scheduling runtimes.
+    #[serde(
+        default,
+        rename = "requiredCapabilities",
+        skip_serializing_if = "RequiredCapabilities::is_default"
+    )]
+    pub required_capabilities: RequiredCapabilities,
 }
 
 impl RuntimePolicy {
@@ -250,6 +258,9 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
         policy: RuntimePolicy,
     ) -> Result<Self> {
         policy.validate()?;
+        provider
+            .capabilities()
+            .validate_against(&policy.required_capabilities)?;
         Ok(Self::assemble(
             store,
             provider,
@@ -269,7 +280,10 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
     ) -> Result<Self> {
         let controller_id = Uuid::new_v4();
         let policy = PolicySource::Published { center, access };
-        policy.get(controller_id).await?;
+        let current = policy.get(controller_id).await?;
+        provider
+            .capabilities()
+            .validate_against(&current.required_capabilities)?;
         Ok(Self::assemble(
             store,
             provider,
@@ -340,6 +354,9 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
         agent_id: Uuid,
         policy: &RuntimePolicy,
     ) -> Result<Runtime> {
+        self.provider
+            .capabilities()
+            .validate_against(&policy.required_capabilities)?;
         let admission_lock = {
             let mut locks = self
                 .admission_locks
@@ -776,4 +793,205 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
 
 fn recovery_stopped(shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod capabilities_kernel_tests {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::{
+        Admission, CommandRequirements, ConfigurationChange, ConfigurationKey, FencingCapability,
+        InstanceIntent, InstancePlan, IsolationLevel, PayloadKey, RuntimeCapabilities,
+        RuntimeClaim, VerifiedIdentity, Wake,
+    };
+
+    struct TestProvider {
+        capabilities: RuntimeCapabilities,
+        plan_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl InstanceProvider for TestProvider {
+        fn capabilities(&self) -> RuntimeCapabilities {
+            self.capabilities.clone()
+        }
+        async fn plan(&self, _: &RuntimeClaim) -> Result<InstancePlan> {
+            self.plan_calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::RuntimeNotReady)
+        }
+        async fn allocate(&self, _: &InstanceIntent) -> Result<Admission> {
+            Err(Error::FencingRequired)
+        }
+        async fn observe(&self, _: &Runtime) -> Result<InstanceObservation> {
+            Ok(InstanceObservation::Unknown)
+        }
+        async fn retain_until(&self, _: &Runtime, _: Timestamp) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&self, _: &Runtime) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StubEngine;
+
+    #[async_trait]
+    impl EngineBridge for StubEngine {
+        fn requirements(&self, _: &Value) -> Result<CommandRequirements> {
+            Err(Error::Forbidden)
+        }
+        async fn request(&self, _: &Runtime, _: Uuid) -> Result<Option<Value>> {
+            Err(Error::Forbidden)
+        }
+        async fn execute(&self, _: &Dispatch) -> Result<ExecutionResponse> {
+            Err(Error::Forbidden)
+        }
+        async fn wake(&self, _: &Runtime) -> Result<Wake> {
+            Err(Error::Forbidden)
+        }
+        async fn resume(&self, _: &Runtime) -> Result<()> {
+            Err(Error::Forbidden)
+        }
+        async fn snapshot(&self, _: &Runtime, _: &str) -> Result<Value> {
+            Err(Error::Forbidden)
+        }
+    }
+
+    fn base_policy(required_capabilities: RequiredCapabilities) -> RuntimePolicy {
+        RuntimePolicy {
+            lease: SignedDuration::from_secs(60),
+            delivery_lease: SignedDuration::from_secs(10),
+            retry_delay: SignedDuration::from_secs(1),
+            recovery_interval: SignedDuration::from_secs(5),
+            required_capabilities,
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_rejects_under_capable_provider_fail_closed() {
+        let path = std::env::temp_dir().join(format!("gesang-caps-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open_sqlite(&path, PayloadKey::new([7; 32]))
+            .await
+            .unwrap();
+        let provider = Arc::new(TestProvider {
+            capabilities: RuntimeCapabilities {
+                isolation: IsolationLevel::ProcessNamespace,
+                survives_controller_restart: false,
+                fencing: BTreeSet::from([FencingCapability::ProcessTermination]),
+                supports_scale_to_zero: false,
+            },
+            plan_calls: AtomicUsize::new(0),
+        });
+
+        let rejected = Kernel::new(
+            store.clone(),
+            provider.clone(),
+            Arc::new(StubEngine),
+            base_policy(RequiredCapabilities {
+                requires_controller_restart_survival: true,
+                ..RequiredCapabilities::default()
+            }),
+        );
+        assert!(matches!(rejected, Err(Error::UnsupportedCapabilities(_))));
+
+        let accepted = Kernel::new(
+            store,
+            provider,
+            Arc::new(StubEngine),
+            base_policy(RequiredCapabilities {
+                minimum_isolation: Some(IsolationLevel::ProcessNamespace),
+                required_fencing: BTreeSet::from([FencingCapability::ProcessTermination]),
+                ..RequiredCapabilities::default()
+            }),
+        );
+        assert!(accepted.is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn kernel_rejects_runtime_admission_when_published_policy_exceeds_provider_capabilities()
+    {
+        let path = std::env::temp_dir().join(format!("gesang-caps-cfg-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open_sqlite(&path, PayloadKey::new([8; 32]))
+            .await
+            .unwrap();
+        let center =
+            ConfigurationCenter::new(store.clone(), ConfigurationKey::new([9; 32]).unwrap());
+        let access = ConfigurationAccess::Administrator(VerifiedIdentity {
+            issuer: "trusted-admin".into(),
+            subject: "operator".into(),
+        });
+        let scope = ConfigurationScope::Deployment;
+
+        let first_op = Uuid::new_v4();
+        let initial = ConfigurationChange {
+            operation_id: first_op,
+            expected_revision: None,
+            values: base_policy(RequiredCapabilities::default()),
+            secrets: BTreeMap::new(),
+        };
+        center.prepare(&access, &scope, &initial).await.unwrap();
+        center
+            .publish::<RuntimePolicy>(&access, &scope, first_op)
+            .await
+            .unwrap();
+
+        let provider = Arc::new(TestProvider {
+            capabilities: RuntimeCapabilities {
+                isolation: IsolationLevel::UserSpaceKernel,
+                survives_controller_restart: false,
+                fencing: BTreeSet::from([FencingCapability::ProcessTermination]),
+                supports_scale_to_zero: true,
+            },
+            plan_calls: AtomicUsize::new(0),
+        });
+        let kernel = Kernel::with_configuration(
+            store.clone(),
+            provider.clone(),
+            Arc::new(StubEngine),
+            center.clone(),
+            access.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Publish a stricter policy requiring controller restart survival.
+        let second_op = Uuid::new_v4();
+        let stricter = ConfigurationChange {
+            operation_id: second_op,
+            expected_revision: Some(1),
+            values: base_policy(RequiredCapabilities {
+                requires_controller_restart_survival: true,
+                ..RequiredCapabilities::default()
+            }),
+            secrets: BTreeMap::new(),
+        };
+        center.prepare(&access, &scope, &stricter).await.unwrap();
+        center
+            .publish::<RuntimePolicy>(&access, &scope, second_op)
+            .await
+            .unwrap();
+
+        let owner = store
+            .bind_owner(&VerifiedIdentity {
+                issuer: "trusted-admin".into(),
+                subject: "user-1".into(),
+            })
+            .await
+            .unwrap();
+        let agent = store.ensure_agent(&owner, "chopin", "local").await.unwrap();
+
+        let outcome = kernel.ensure_runtime(agent.id).await;
+        assert!(matches!(outcome, Err(Error::UnsupportedCapabilities(_))));
+        assert_eq!(provider.plan_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_file(path);
+    }
 }

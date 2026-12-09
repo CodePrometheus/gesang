@@ -42,6 +42,17 @@ impl EngineConnector for Offline {
 
 #[async_trait]
 impl InstanceProvider for Offline {
+    fn capabilities(&self) -> gesang_core::RuntimeCapabilities {
+        gesang_core::RuntimeCapabilities {
+            isolation: gesang_core::IsolationLevel::ProcessNamespace,
+            survives_controller_restart: false,
+            fencing: std::collections::BTreeSet::from([
+                gesang_core::FencingCapability::ProcessTermination,
+            ]),
+            supports_scale_to_zero: false,
+        }
+    }
+
     async fn observe(&self, _: &Runtime) -> gesang_core::Result<InstanceObservation> {
         Ok(InstanceObservation::Unknown)
     }
@@ -91,6 +102,7 @@ fn kernel(store: Store) -> Arc<Kernel> {
                 delivery_lease: SignedDuration::from_secs(10),
                 retry_delay: SignedDuration::from_secs(1),
                 recovery_interval: SignedDuration::from_secs(5),
+                required_capabilities: gesang_core::RequiredCapabilities::default(),
             },
         )
         .unwrap(),

@@ -7,16 +7,16 @@
 
 # gesang
 
-A self-hosted personal cloud agent, starting with native Android chat.
+A self-hosted personal cloud agent.
 
-gesang is being built for work that continues after you leave the conversation. Give your agent a goal, return to its progress, answer when it needs you, and collect the result. Your server owns execution; your phone is the interface.
+gesang is being built for work that continues after you leave the conversation. Give your agent a goal, return to its progress, answer when it needs you, and collect the result. Your server owns execution; your client is the interface.
 
 ## Development status
 
 **`v0.1.0-rc1` is the first embeddable Rust release candidate.** It provides the
 kernel, platform contracts, and host adapters. Pin the release tag in a host's
 Cargo manifest and follow the [embedding guide](docs/embedding.md). Standalone
-server and Android distributions remain in development.
+server, CLI, and OpenAPI/SSE gateway distributions remain in development.
 
 The [standalone demo](apps/demo/README.md) runs a browser chat with a configured
 model and a Linux Docker workspace. It includes the chat, tool output, and file
@@ -30,7 +30,7 @@ The [verification guide](docs/verification.md) lists the deployment checks.
 - **Work that survives disconnection.** Goals remain in the cloud when a client closes. Restart recovery must continue the original work and reconcile uncertain actions before retrying them.
 - **A personal agent.** Each person has a separate execution service, workspace, conversations, permissions, and learning records. Users join a deployment through administrator-managed access.
 - **Continuous improvement.** Integrate [chopin-ai](https://github.com/CodePrometheus/chopin-ai) for durable execution and recursive self-improvement (RSI), including evidence, review, evaluation, adoption, budgets, and undo.
-- **Chat across clients.** Android is the first native client. Existing web interfaces can reach the same agent through an embedded host, with shared identity and task references within that deployment.
+- **Chat across clients.** Standalone CLI/SDK clients and existing web interfaces can reach the same agent through an embedded or standalone host, with shared identity and task references within that deployment.
 - **Capabilities through plugins.** Add tools and business integrations through explicit permissions and lifecycle contracts. A plugin's service scope and its process isolation are separate concerns.
 
 These are product requirements, not a list of completed features. Performance will be measured with equivalent durability, encryption, isolation, and workload; no benchmark or resource-capacity claim has been established.
@@ -41,7 +41,7 @@ The server has two intended host forms: a standalone service for self-hosting, o
 
 ```mermaid
 flowchart LR
-    A[Native Android client] --> H[Standalone or embedded host]
+    A[CLI or SDK client] --> H[Standalone or embedded host]
     W[Existing web client] --> H
     H --> K[gesang-core]
     K --> P[Platform metadata]
@@ -52,7 +52,7 @@ flowchart LR
 
 The kernel owns delegated authorization, durable command delivery, runtime coordination, wake records, and plugin lifecycles. The execution service owns goals, conversations, tool journals, completion evidence, and learning records. Platform metadata does not maintain a second execution state machine.
 
-The Android client combines a Rust client core, generated UniFFI bindings, and a Kotlin/Jetpack Compose interface. It handles drafts, device authentication, synchronization, and presentation; it does not keep cloud tasks alive.
+The pure-Rust client crate (`gesang-client`) handles drafts, device authentication, synchronization, and presentation; it does not keep cloud tasks alive.
 
 Applications can embed the kernel and add domain capabilities through plugins. Standalone deployments use gesang independently. Application-specific interfaces and data remain with their hosts.
 
@@ -72,8 +72,7 @@ These paths contain implementation work; their presence does not establish compl
 | [`crates/gesang-core`](crates/gesang-core/) | Embeddable kernel, host interfaces, and transactional platform storage |
 | [`crates/gesang-host`](crates/gesang-host/) | Internal control transport and shared execution connection adapters |
 | [`crates/gesang-plugins`](crates/gesang-plugins/) | Scoped service dependencies and plugin lifecycle coordination |
-| [`crates/gesang-client`](crates/gesang-client/) | Rust client transport and native binding interfaces |
-| [`apps/android`](apps/android/) | Native Android project, theme, and localized resources; application flow is unfinished |
+| [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust client transport, authorization, and state primitives |
 | [`xtask`](xtask/) | Shared development and verification entry points |
 | [`scripts`](scripts/README.md) | Platform build helpers called through the task entry points |
 | [`docs`](docs/) | [Architecture](docs/architecture.md), [API contracts](docs/api.md), [Rust conventions](docs/rust.md), and [verification requirements](docs/verification.md) |
@@ -86,9 +85,7 @@ The workspace pins `chopin-protocol` and `chopin-job-broker` to the immutable
 `0.7.0-rc2` source revision in `Cargo.toml` and `Cargo.lock`. Cargo retrieves that
 public source directly; a sibling development checkout is not required. The
 [source tag](https://github.com/CodePrometheus/chopin-ai/tree/v0.7.0-rc2) also contains
-the execution service packages. The [Android development notes](apps/android/README.md)
-describe its tooling. Debug application and instrumentation builds have passed;
-this does not establish release packaging or the complete cloud workflow.
+the execution service packages.
 
 For a configured development checkout, the Rust checks are:
 

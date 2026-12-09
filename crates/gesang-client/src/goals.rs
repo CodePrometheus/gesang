@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{Client, ClientError, GrantView, ReceiptView};
 
 /// Authoritative execution phase, independent of device connectivity and receipt state.
-#[derive(Clone, Copy, Debug, uniffi::Enum)]
+#[derive(Clone, Copy, Debug)]
 pub enum GoalPhase {
     /// Execution accepted the goal but has not begun advancing it.
     Accepted,
@@ -41,7 +41,7 @@ pub enum GoalPhase {
 }
 
 /// Execution evidence identifying a criterion and its successful source record.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct EvidenceView {
     /// Whether the verified source is an assistant delivery or a completed tool action.
     pub kind: EvidenceKind,
@@ -56,7 +56,7 @@ pub struct EvidenceView {
 }
 
 /// Kind of durable source supporting a completion decision.
-#[derive(Clone, Copy, Debug, uniffi::Enum)]
+#[derive(Clone, Copy, Debug)]
 pub enum EvidenceKind {
     /// Real assistant text delivered in the goal's own conversation.
     Assistant,
@@ -65,7 +65,7 @@ pub enum EvidenceKind {
 }
 
 /// Presentation projection of one upstream snapshot; no execution state is synthesized here.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct GoalView {
     /// Stable engine-local reference, scoped by the logical agent.
     pub goal_id: String,
@@ -96,7 +96,7 @@ pub struct GoalView {
 }
 
 /// One authoritative source page; a cursor can follow an empty page.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct GoalPageView {
     /// Observed goals from this page only.
     pub goals: Vec<GoalView>,
@@ -214,7 +214,6 @@ struct StoredCommand {
 }
 
 /// Immutable delivery data retained before submission and reused after a lost response.
-#[derive(uniffi::Object)]
 pub struct PendingCommand {
     agent_id: Uuid,
     submission: CommandSubmission,
@@ -228,7 +227,6 @@ impl std::fmt::Debug for PendingCommand {
     }
 }
 
-#[uniffi::export]
 impl PendingCommand {
     /// Original delivery identity; retrying must preserve it.
     pub fn request_id(&self) -> String {
@@ -249,7 +247,6 @@ impl PendingCommand {
         .map_err(|_| ClientError::InvalidResponse)
     }
 
-    #[uniffi::constructor]
     /// Restore the exact supported command instead of generating a new request identifier.
     pub fn restore(encoded: Vec<u8>) -> Result<Arc<Self>, ClientError> {
         let stored: StoredCommand =
@@ -269,7 +266,6 @@ impl PendingCommand {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Prepare a goal without network effects; persist the returned delivery before sending.
     pub fn prepare_goal(

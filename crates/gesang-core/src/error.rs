@@ -37,6 +37,9 @@ pub enum Error {
     /// The operation requires a different configured storage backend.
     #[error("operation requires a different storage backend")]
     StorageBackend,
+    /// The runtime provider does not satisfy required execution capabilities.
+    #[error("runtime provider does not satisfy required capabilities: {0}")]
+    UnsupportedCapabilities(String),
     /// A command violates its public contract before execution admission.
     #[error("invalid command: {0}")]
     InvalidCommand(String),

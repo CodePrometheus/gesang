@@ -10,7 +10,6 @@ use uuid::Uuid;
 use crate::{ClientError, GrantView, Permission, ReceiptView, Scope, SessionView};
 
 /// A deployment-scoped connection pool; dropping it does not stop cloud execution.
-#[derive(uniffi::Object)]
 pub struct Client {
     pub(crate) http: HttpClient,
     pub(crate) endpoint: Url,
@@ -26,7 +25,6 @@ impl std::fmt::Debug for Client {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Register the configured Firebase installation after explicit device consent.
     pub async fn register_device_push(
@@ -81,7 +79,6 @@ impl Client {
         Ok(())
     }
 
-    #[uniffi::constructor]
     /// Connect to an HTTPS deployment; plaintext is restricted to explicit local development.
     pub fn new(
         endpoint: String,

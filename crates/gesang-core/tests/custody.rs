@@ -367,6 +367,16 @@ struct Provider {
 
 #[async_trait]
 impl InstanceProvider for Provider {
+    fn capabilities(&self) -> gesang_core::RuntimeCapabilities {
+        gesang_core::RuntimeCapabilities {
+            isolation: gesang_core::IsolationLevel::ProcessNamespace,
+            survives_controller_restart: true,
+            fencing: std::collections::BTreeSet::from([
+                gesang_core::FencingCapability::ProcessTermination,
+            ]),
+            supports_scale_to_zero: true,
+        }
+    }
     async fn observe(&self, _: &Runtime) -> Result<InstanceObservation> {
         Ok(InstanceObservation::Unknown)
     }
@@ -419,6 +429,7 @@ fn kernel(store: &Store, provider: Arc<Provider>) -> Kernel {
             delivery_lease: SignedDuration::from_secs(10),
             retry_delay: SignedDuration::from_secs(1),
             recovery_interval: SignedDuration::from_secs(5),
+            required_capabilities: gesang_core::RequiredCapabilities::default(),
         },
     )
     .unwrap()

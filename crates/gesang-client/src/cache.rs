@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{ClientError, LiveView, TranscriptEntryView};
 
 /// Last-observed transcript membership; a cached window is never asserted to be current.
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TranscriptCacheMetadata {
     /// Authoritative source conversation identity, checked before displaying a cache.
     pub conversation_id: u64,
@@ -30,19 +30,16 @@ struct CacheRecord<T> {
 }
 
 /// Encode one presentation entry; the returned bytes require encrypted platform storage.
-#[uniffi::export]
 pub fn encode_transcript_entry(entry: TranscriptEntryView) -> Result<Vec<u8>, ClientError> {
     encode(entry)
 }
 
 /// Decode a supported cached entry without claiming a successful server synchronization.
-#[uniffi::export]
 pub fn decode_transcript_entry(encoded: Vec<u8>) -> Result<TranscriptEntryView, ClientError> {
     decode(&encoded)
 }
 
 /// Encode exact loaded membership and its original observation time for encrypted storage.
-#[uniffi::export]
 pub fn encode_transcript_metadata(
     metadata: TranscriptCacheMetadata,
 ) -> Result<Vec<u8>, ClientError> {
@@ -50,7 +47,6 @@ pub fn encode_transcript_metadata(
 }
 
 /// Decode cache metadata; callers must check the expected source conversation identity.
-#[uniffi::export]
 pub fn decode_transcript_metadata(
     encoded: Vec<u8>,
 ) -> Result<TranscriptCacheMetadata, ClientError> {

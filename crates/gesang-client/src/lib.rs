@@ -14,23 +14,6 @@ fn unix_milliseconds(value: jiff::Timestamp) -> i64 {
     value.as_nanosecond().div_euclid(1_000_000) as i64
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamps_keep_native_client_units_and_offset() {
-        let before_epoch = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
-        assert_eq!(unix_milliseconds(before_epoch), -1);
-        let revoked = "2026-11-20T16:00:00.120300+08:00".parse().unwrap();
-        assert_eq!(
-            gesang_api::timestamp::display_with_utc_offset(revoked).to_string(),
-            "2026-11-20T08:00:00.120300+00:00"
-        );
-    }
-}
-
 pub use authorization::{AuthorizationAttempt, ServerConfiguration, TokenSet};
 pub use cache::{
     TranscriptCacheMetadata, decode_transcript_entry, decode_transcript_metadata,
@@ -49,4 +32,19 @@ pub use transcript::{
 };
 pub use transport::Client;
 
-uniffi::setup_scaffolding!();
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_keep_native_client_units_and_offset() {
+        let before_epoch = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
+        assert_eq!(unix_milliseconds(before_epoch), -1);
+        let revoked = "2026-11-20T16:00:00.120300+08:00".parse().unwrap();
+        assert_eq!(
+            gesang_api::timestamp::display_with_utc_offset(revoked).to_string(),
+            "2026-11-20T08:00:00.120300+00:00"
+        );
+    }
+}

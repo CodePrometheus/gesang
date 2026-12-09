@@ -5,7 +5,7 @@ use chopin_protocol::{LoopSettings, LoopSettingsPatch};
 use crate::{Client, ClientError};
 
 /// One real evaluated learning change.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningChange {
     /// Source change identity, used for explicit undo.
     pub id: String,
@@ -20,7 +20,7 @@ pub struct LearningChange {
 }
 
 /// A recurring correction awaiting the owner's learning policy.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningCorrection {
     /// Source policy identity.
     pub key: String,
@@ -31,7 +31,7 @@ pub struct LearningCorrection {
 }
 
 /// A held candidate; approval only permits evaluation, not adoption.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningHeld {
     /// Source candidate identity.
     pub id: String,
@@ -50,7 +50,7 @@ pub struct LearningHeld {
 }
 
 /// Current upstream learning configuration.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningSettingsView {
     /// Configured weekly budget; absence does not authorize an evaluation to run.
     pub weekly_budget_usd: Option<f64>,
@@ -63,7 +63,7 @@ pub struct LearningSettingsView {
 }
 
 /// One refresh of actual RSI reads; these separate upstream calls are not an atomic transaction.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningView {
     /// Upstream learning version from the standing read.
     pub version: u64,
@@ -96,7 +96,7 @@ pub struct LearningView {
 }
 
 /// An explicit owner action; none of these operations is retried automatically.
-#[derive(Clone, Debug, uniffi::Enum)]
+#[derive(Clone, Debug)]
 pub enum LearningAction {
     /// Permit evaluation of a held candidate; evaluation may consume its configured budget.
     Approve {
@@ -123,7 +123,7 @@ pub enum LearningAction {
 }
 
 /// A nullable numeric setting edit; omission and clearing remain distinct.
-#[derive(Clone, Debug, uniffi::Enum)]
+#[derive(Clone, Debug)]
 pub enum NumberChange {
     /// Leave the setting unchanged.
     Unchanged,
@@ -137,7 +137,7 @@ pub enum NumberChange {
 }
 
 /// A nullable model reference edit.
-#[derive(Clone, Debug, uniffi::Enum)]
+#[derive(Clone, Debug)]
 pub enum TextChange {
     /// Leave the setting unchanged.
     Unchanged,
@@ -151,7 +151,7 @@ pub enum TextChange {
 }
 
 /// Explicit upstream configuration edits, without reset-by-omission behavior.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct LearningSettingsChange {
     /// Weekly budget edit; clearing does not cancel an evaluation already running.
     pub weekly_budget_usd: NumberChange,
@@ -174,7 +174,6 @@ impl From<LoopSettings> for LearningSettingsView {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Refresh real learning standing, changes, reviews, policies, and settings.
     pub async fn learning(&self, agent_id: String) -> Result<LearningView, ClientError> {
