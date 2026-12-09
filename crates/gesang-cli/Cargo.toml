@@ -1,0 +1,43 @@
+[package]
+name = "gesang-cli"
+description = "Single-binary CLI and self-hosted server for gesang"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gesang"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chopin-protocol.workspace = true
+clap.workspace = true
+gesang-api = { path = "../gesang-api" }
+gesang-client = { path = "../gesang-client" }
+gesang-core = { path = "../gesang-core" }
+gesang-host = { path = "../gesang-host" }
+gesang-services = { path = "../gesang-services" }
+getrandom.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "fs", "io-util", "io-std", "process"] }
+toml.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "net", "fs", "io-util"] }
+
+[lints]
+workspace = true

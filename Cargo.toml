@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gesang-api", "crates/gesang-core", "crates/gesang-plugins", "crates/gesang-client", "crates/gesang-host", "crates/gesang-services", "xtask"]
+members = ["crates/gesang-api", "crates/gesang-core", "crates/gesang-plugins", "crates/gesang-client", "crates/gesang-host", "crates/gesang-services", "crates/gesang-cli", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -13,9 +13,10 @@ repository = "https://github.com/CodePrometheus/gesang"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "original-uri"] }
 base64 = "0.23.1"
-chopin-protocol = { git = "https://github.com/CodePrometheus/chopin-ai.git", rev = "3de662a56a48aa6646db627cb1e5e54fa20a4fa7", version = "=0.7.0-rc2" }
-chopin-job-broker = { git = "https://github.com/CodePrometheus/chopin-ai.git", rev = "3de662a56a48aa6646db627cb1e5e54fa20a4fa7", version = "=0.7.0-rc2", features = ["transport"] }
+chopin-protocol = { git = "https://github.com/CodePrometheus/chopin-ai.git", rev = "8ab5a58bba3c40d3bd3b57d40e63bdfa7ad5db5e", version = "=0.7.0-rc2" }
+chopin-job-broker = { git = "https://github.com/CodePrometheus/chopin-ai.git", rev = "8ab5a58bba3c40d3bd3b57d40e63bdfa7ad5db5e", version = "=0.7.0-rc2", features = ["transport"] }
 chacha20poly1305 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-core = "0.3.34"
 getrandom = "0.4.3"
 hmac = "0.13.0"
@@ -32,6 +33,7 @@ sha2 = "0.11.1"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "uuid", "json", "migrate", "macros"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
 uuid = { version = "1.29.2", features = ["v4", "v5", "serde"] }
 webpki-roots = "1.0.12"
