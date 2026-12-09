@@ -2,6 +2,7 @@
 
 mod authorization;
 mod cache;
+mod events;
 mod goals;
 mod learning;
 mod observation;
@@ -19,6 +20,7 @@ pub use cache::{
     TranscriptCacheMetadata, decode_transcript_entry, decode_transcript_metadata,
     encode_transcript_entry, encode_transcript_metadata,
 };
+pub use events::EventStream;
 pub use goals::{EvidenceKind, EvidenceView, GoalPageView, GoalPhase, GoalView, PendingCommand};
 pub use learning::{
     LearningAction, LearningChange, LearningCorrection, LearningHeld, LearningSettingsChange,

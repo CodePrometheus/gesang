@@ -1,8 +1,12 @@
 //! Owner-driven RSI operations use the upstream project's existing loop contract.
 
-use chopin_protocol::{LoopSettings, LoopSettingsPatch};
+use chopin_protocol::{
+    CorrectionKind, HeldChange, LoopChange, LoopSettings, LoopSettingsPatch, LoopStanding,
+};
+use gesang_api::{RsiCorrectionAnswerRequest, RsiDecisionRequest, RsiUndoRequest};
+use reqwest::Method;
 
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, transport::checked_id};
 
 /// One real evaluated learning change.
 #[derive(Clone, Debug)]
@@ -177,60 +181,65 @@ impl From<LoopSettings> for LearningSettingsView {
 impl Client {
     /// Refresh real learning standing, changes, reviews, policies, and settings.
     pub async fn learning(&self, agent_id: String) -> Result<LearningView, ClientError> {
-        let mut channel = self.engine(&agent_id).await?;
-        let result = async {
-            let standing = channel.loop_standing().await?;
-            let changes = channel.loop_changes().await?;
-            let corrections = channel.loop_corrections().await?;
-            let held = channel.loop_held().await?;
-            let settings = channel.loop_settings().await?;
-            Ok::<_, chopin_protocol::ProtocolError>(LearningView {
-                version: standing.version,
-                in_use: standing.in_use,
-                archived: standing.archived,
-                kinds: standing.kinds,
-                recurring: standing.recurring,
-                shelved: standing.shelved,
-                corrections_count: standing.corrections,
-                held_count: standing.held,
-                spent_usd: standing.spent_usd,
-                settings: settings.into(),
-                changes: changes
-                    .into_iter()
-                    .map(|value| LearningChange {
-                        id: value.id,
-                        added: value.added,
-                        kind: value.kind,
-                        archived: value.archived,
-                        text: value.text,
-                    })
-                    .collect(),
-                corrections: corrections
-                    .into_iter()
-                    .map(|value| LearningCorrection {
-                        key: value.key,
-                        sessions: value.sessions,
-                        examples: value.examples,
-                    })
-                    .collect(),
-                held: held
-                    .into_iter()
-                    .map(|value| LearningHeld {
-                        id: value.id,
-                        failure: value.failure,
-                        kind: value.kind,
-                        skill: value.skill,
-                        text: value.text,
-                        prediction: value.prediction,
-                        reasons: value.reasons,
-                    })
-                    .collect(),
-                synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
-            })
-        }
-        .await;
-        let _ = channel.close().await;
-        result.map_err(crate::observation::protocol_error)
+        checked_id(&agent_id, "agentId")?;
+        let standing: LoopStanding = self
+            .get(&["v1", "agents", &agent_id, "rsi", "standing"])
+            .await?;
+        let changes: Vec<LoopChange> = self
+            .get(&["v1", "agents", &agent_id, "rsi", "changes"])
+            .await?;
+        let corrections: Vec<CorrectionKind> = self
+            .get(&["v1", "agents", &agent_id, "rsi", "corrections"])
+            .await?;
+        let held: Vec<HeldChange> = self
+            .get(&["v1", "agents", &agent_id, "rsi", "held"])
+            .await?;
+        let settings: LoopSettings = self
+            .get(&["v1", "agents", &agent_id, "rsi", "settings"])
+            .await?;
+        Ok(LearningView {
+            version: standing.version,
+            in_use: standing.in_use,
+            archived: standing.archived,
+            kinds: standing.kinds,
+            recurring: standing.recurring,
+            shelved: standing.shelved,
+            corrections_count: standing.corrections,
+            held_count: standing.held,
+            spent_usd: standing.spent_usd,
+            settings: settings.into(),
+            changes: changes
+                .into_iter()
+                .map(|value| LearningChange {
+                    id: value.id,
+                    added: value.added,
+                    kind: value.kind,
+                    archived: value.archived,
+                    text: value.text,
+                })
+                .collect(),
+            corrections: corrections
+                .into_iter()
+                .map(|value| LearningCorrection {
+                    key: value.key,
+                    sessions: value.sessions,
+                    examples: value.examples,
+                })
+                .collect(),
+            held: held
+                .into_iter()
+                .map(|value| LearningHeld {
+                    id: value.id,
+                    failure: value.failure,
+                    kind: value.kind,
+                    skill: value.skill,
+                    text: value.text,
+                    prediction: value.prediction,
+                    reasons: value.reasons,
+                })
+                .collect(),
+            synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
+        })
     }
 
     /// Apply the owner's explicit review or undo once; refresh after an uncertain response.
@@ -239,17 +248,49 @@ impl Client {
         agent_id: String,
         action: LearningAction,
     ) -> Result<(), ClientError> {
-        let mut channel = self.engine(&agent_id).await?;
-        let result = match action {
-            LearningAction::Approve { id } => channel.decide_loop_change(&id, true).await,
-            LearningAction::Reject { id } => channel.decide_loop_change(&id, false).await,
-            LearningAction::Undo { id } => channel.undo_loop_change(&id).await,
-            LearningAction::AnswerCorrection { key, learn } => {
-                channel.answer_loop_correction(&key, learn).await
+        checked_id(&agent_id, "agentId")?;
+        match action {
+            LearningAction::Approve { id } => {
+                self.send_json_no_content(
+                    Method::POST,
+                    &["v1", "agents", &agent_id, "rsi", "held", &id, "decide"],
+                    &RsiDecisionRequest { approve: true },
+                )
+                .await
             }
-        };
-        let _ = channel.close().await;
-        result.map_err(crate::observation::protocol_error)
+            LearningAction::Reject { id } => {
+                self.send_json_no_content(
+                    Method::POST,
+                    &["v1", "agents", &agent_id, "rsi", "held", &id, "decide"],
+                    &RsiDecisionRequest { approve: false },
+                )
+                .await
+            }
+            LearningAction::Undo { id } => {
+                self.send_json_no_content(
+                    Method::POST,
+                    &["v1", "agents", &agent_id, "rsi", "undo"],
+                    &RsiUndoRequest { id },
+                )
+                .await
+            }
+            LearningAction::AnswerCorrection { key, learn } => {
+                self.send_json_no_content(
+                    Method::POST,
+                    &[
+                        "v1",
+                        "agents",
+                        &agent_id,
+                        "rsi",
+                        "corrections",
+                        &key,
+                        "answer",
+                    ],
+                    &RsiCorrectionAnswerRequest { learn },
+                )
+                .await
+            }
+        }
     }
 
     /// Apply explicit learning settings once; no client background process starts evaluations.
@@ -258,6 +299,7 @@ impl Client {
         agent_id: String,
         change: LearningSettingsChange,
     ) -> Result<LearningSettingsView, ClientError> {
+        checked_id(&agent_id, "agentId")?;
         let weekly_budget_usd = match change.weekly_budget_usd {
             NumberChange::Unchanged => None,
             NumberChange::Clear => Some(None),
@@ -274,12 +316,14 @@ impl Client {
             strong_model: text_edit(change.strong_model)?,
             hold_for_review: change.hold_for_review,
         };
-        let mut channel = self.engine(&agent_id).await?;
-        let result = channel.set_loop_settings(&patch).await;
-        let _ = channel.close().await;
-        result
-            .map(Into::into)
-            .map_err(crate::observation::protocol_error)
+        let settings: LoopSettings = self
+            .send_json(
+                Method::PUT,
+                &["v1", "agents", &agent_id, "rsi", "settings"],
+                &patch,
+            )
+            .await?;
+        Ok(settings.into())
     }
 }
 

@@ -14,7 +14,7 @@ use gesang_services::{Authenticate, Caller, authentication_interface};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
-pub(super) struct HostAccess {
+pub(crate) struct HostAccess {
     pub(super) catalog: PluginCatalog,
     pub(super) graph: Graph,
     pub(super) configuration: ConfigurationAccess,
@@ -22,7 +22,7 @@ pub(super) struct HostAccess {
 }
 
 impl HostAccess {
-    pub(super) fn new(
+    pub(crate) fn new(
         catalog: PluginCatalog,
         graph: Graph,
         configuration: ConfigurationAccess,
@@ -41,7 +41,7 @@ impl HostAccess {
         })
     }
 
-    pub(super) async fn caller(&self, headers: &HeaderMap) -> Result<Caller, ApiFailure> {
+    pub(crate) async fn caller(&self, headers: &HeaderMap) -> Result<Caller, ApiFailure> {
         let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
         let value = credentials.next().ok_or_else(ApiFailure::unauthorized)?;
         if credentials.next().is_some() {
@@ -84,7 +84,7 @@ impl HostAccess {
         Ok(caller)
     }
 
-    pub(super) async fn owner(&self, headers: &HeaderMap) -> Result<(Owner, Caller), ApiFailure> {
+    pub(crate) async fn owner(&self, headers: &HeaderMap) -> Result<(Owner, Caller), ApiFailure> {
         let caller = self.caller(headers).await?;
         let Some(ResourceScope::Owner { owner_id }) = caller.authority().owner_scope() else {
             return Err(ApiFailure::forbidden());
@@ -93,21 +93,21 @@ impl HostAccess {
     }
 }
 
-pub(super) async fn no_store(mut response: Response) -> Response {
+pub(crate) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-pub(super) struct ApiFailure {
+pub(crate) struct ApiFailure {
     status: StatusCode,
     code: &'static str,
     message: &'static str,
 }
 
 impl ApiFailure {
-    pub(super) fn invalid() -> Self {
+    pub(crate) fn invalid() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_request",
@@ -115,21 +115,21 @@ impl ApiFailure {
         }
     }
 
-    pub(super) fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
             code: "unauthorized",
             message: "Authentication is required.",
         }
     }
-    pub(super) fn forbidden() -> Self {
+    pub(crate) fn forbidden() -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             code: "forbidden",
             message: "The operation is not permitted.",
         }
     }
-    pub(super) fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
@@ -143,7 +143,7 @@ impl ApiFailure {
             message: "The request conflicts with its original content.",
         }
     }
-    pub(super) fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "unavailable",
@@ -151,7 +151,7 @@ impl ApiFailure {
         }
     }
 
-    pub(super) fn artifact_too_large() -> Self {
+    pub(crate) fn artifact_too_large() -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: "artifact_too_large",

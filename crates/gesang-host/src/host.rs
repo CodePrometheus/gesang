@@ -1,0 +1,1124 @@
+//! Minimal, batteries-included public HTTP and SSE gateway builder.
+
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, OriginalUri, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use chopin_protocol::{
+    ConversationState, CorrectionKind, GoalPage, GoalSnapshot, HeldChange, LoopChange,
+    LoopSettings, LoopSettingsPatch, LoopStanding, ModelChoices, ModelSettingsSnapshot,
+    PublishedArtifact,
+};
+use gesang_api::{
+    CapabilityScope, CommandReceipt, CommandSubmission, GoalArtifactsResponse, Grant,
+    GrantSelection, JsonFieldRule, JsonMatchCondition, ModelSettingsUpdate,
+    RsiCorrectionAnswerRequest, RsiDecisionRequest, RsiUndoRequest, Schedule, ScheduleDefinition,
+    ScheduleSpec, ServerConfiguration, SessionSnapshot, WebhookFilter, WebhookIngestResponse,
+    WebhookIngestStatus, WebhookTrigger, WebhookTriggerDefinition,
+};
+use gesang_core::{
+    CommandAdmissionCheck, CoordinationTransaction, Error, Kernel, Runtime, WebhookOutcome,
+};
+use gesang_services::Caller;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    ArtifactDownloadPolicy, ArtifactRead, CommandGatewayPolicy, EngineAdapter,
+    PersonalCredentialChange, PersonalCredentialClaims, SseHub,
+    auth::{AuthenticatedCaller, CallerAuthenticator, authenticate_headers},
+    commands::{observe_command_scope, submit_command_scope},
+    goals::{attachment, observe_goal_scope},
+    openapi,
+    routes::{ApiFailure, no_store},
+};
+
+const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_CONCURRENT_DOWNLOADS: usize = 16;
+const DEFAULT_SSE_HEARTBEAT: Duration = Duration::from_secs(15);
+const DEFAULT_SSE_REPLAY_CAPACITY: usize = 256;
+
+/// Error returned when [`GesangHostBuilder::build`] receives an invalid configuration.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HostBuildError {
+    /// Download concurrency exceeds Tokio's semaphore capacity.
+    #[error("download concurrency exceeds semaphore capacity")]
+    DownloadConcurrencyExceeded,
+    /// SSE heartbeat interval must be positive.
+    #[error("SSE heartbeat interval must be positive")]
+    InvalidHeartbeatInterval,
+}
+
+/// Fluent builder for assembling a complete public [`GesangHost`] router.
+#[derive(Debug)]
+pub struct GesangHostBuilder {
+    kernel: Arc<Kernel>,
+    engine: Arc<EngineAdapter>,
+    authenticator: Arc<dyn CallerAuthenticator>,
+    artifact_policy: ArtifactDownloadPolicy,
+    max_body_bytes: NonZeroUsize,
+    public_metadata: Option<ServerConfiguration>,
+    command_policy: Option<Arc<dyn CommandGatewayPolicy>>,
+    personal_credential_claims: Option<PersonalCredentialClaims>,
+    sse_heartbeat_interval: Duration,
+    sse_replay_capacity: NonZeroUsize,
+}
+
+impl GesangHostBuilder {
+    /// Starts building a [`GesangHost`] from the core kernel, engine adapter, and authenticator.
+    #[must_use]
+    pub fn new(
+        kernel: Arc<Kernel>,
+        engine: Arc<EngineAdapter>,
+        authenticator: Arc<dyn CallerAuthenticator>,
+    ) -> Self {
+        Self {
+            kernel,
+            engine,
+            authenticator,
+            artifact_policy: ArtifactDownloadPolicy {
+                max_file_bytes: NonZeroUsize::new(DEFAULT_MAX_FILE_BYTES)
+                    .unwrap_or(NonZeroUsize::MIN),
+                concurrent_downloads: NonZeroUsize::new(DEFAULT_CONCURRENT_DOWNLOADS)
+                    .unwrap_or(NonZeroUsize::MIN),
+            },
+            max_body_bytes: NonZeroUsize::new(DEFAULT_MAX_BODY_BYTES).unwrap_or(NonZeroUsize::MIN),
+            public_metadata: None,
+            command_policy: None,
+            personal_credential_claims: None,
+            sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT,
+            sse_replay_capacity: NonZeroUsize::new(DEFAULT_SSE_REPLAY_CAPACITY)
+                .unwrap_or(NonZeroUsize::MIN),
+        }
+    }
+
+    /// Sets per-file and concurrency limits for artifact downloads.
+    #[must_use]
+    pub fn artifact_policy(mut self, policy: ArtifactDownloadPolicy) -> Self {
+        self.artifact_policy = policy;
+        self
+    }
+
+    /// Sets the maximum accepted JSON request body size in bytes.
+    #[must_use]
+    pub fn max_body_bytes(mut self, bytes: NonZeroUsize) -> Self {
+        self.max_body_bytes = bytes;
+        self
+    }
+
+    /// Sets the public discovery metadata served at `/.well-known/gesang-configuration`.
+    #[must_use]
+    pub fn public_metadata(mut self, metadata: ServerConfiguration) -> Self {
+        self.public_metadata = Some(metadata);
+        self
+    }
+
+    /// Attaches a transactional command admission policy (for example [`gesang_services::ServiceAccess`]).
+    #[must_use]
+    pub fn command_policy(mut self, policy: Arc<dyn CommandGatewayPolicy>) -> Self {
+        self.command_policy = Some(policy);
+        self
+    }
+
+    /// Attaches the private in-memory handoff used by `PUT /v1/agents/{agent_id}/model-settings`.
+    #[must_use]
+    pub fn personal_credential_claims(mut self, claims: PersonalCredentialClaims) -> Self {
+        self.personal_credential_claims = Some(claims);
+        self
+    }
+
+    /// Sets the keep-alive interval for SSE event streams.
+    #[must_use]
+    pub fn sse_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.sse_heartbeat_interval = interval;
+        self
+    }
+
+    /// Sets the per-agent bounded replay capacity for `Last-Event-ID` resumption.
+    #[must_use]
+    pub fn sse_replay_capacity(mut self, capacity: NonZeroUsize) -> Self {
+        self.sse_replay_capacity = capacity;
+        self
+    }
+
+    /// Validates configuration and builds the [`GesangHost`].
+    ///
+    /// # Errors
+    /// Returns [`HostBuildError`] if download concurrency or SSE heartbeat settings are invalid.
+    pub fn build(self) -> Result<GesangHost, HostBuildError> {
+        if self.artifact_policy.concurrent_downloads.get() > Semaphore::MAX_PERMITS {
+            return Err(HostBuildError::DownloadConcurrencyExceeded);
+        }
+        if self.sse_heartbeat_interval.is_zero() {
+            return Err(HostBuildError::InvalidHeartbeatInterval);
+        }
+        let sse_hub = SseHub::new(self.sse_replay_capacity, self.sse_heartbeat_interval);
+        let state = HostState {
+            kernel: self.kernel,
+            engine: self.engine,
+            authenticator: self.authenticator,
+            max_file_bytes: self.artifact_policy.max_file_bytes,
+            downloads: Arc::new(Semaphore::new(
+                self.artifact_policy.concurrent_downloads.get(),
+            )),
+            public_metadata: self.public_metadata,
+            command_policy: self.command_policy,
+            personal_credential_claims: self.personal_credential_claims,
+            sse_hub,
+            openapi: Arc::new(openapi::document()),
+        };
+        Ok(GesangHost {
+            state,
+            max_body_bytes: self.max_body_bytes,
+        })
+    }
+}
+
+/// Assembled public HTTP and SSE gateway ready to mount into an Axum server.
+#[derive(Clone, Debug)]
+pub struct GesangHost {
+    state: HostState,
+    max_body_bytes: NonZeroUsize,
+}
+
+impl GesangHost {
+    /// Returns a [`GesangHostBuilder`] with sensible defaults.
+    #[must_use]
+    pub fn builder(
+        kernel: Arc<Kernel>,
+        engine: Arc<EngineAdapter>,
+        authenticator: Arc<dyn CallerAuthenticator>,
+    ) -> GesangHostBuilder {
+        GesangHostBuilder::new(kernel, engine, authenticator)
+    }
+
+    /// Returns the generated OpenAPI 3.1.0 specification.
+    #[must_use]
+    pub fn openapi(&self) -> &Value {
+        &self.state.openapi
+    }
+
+    /// Returns the SSE hub used for `/v1/agents/{agent_id}/events`.
+    #[must_use]
+    pub fn sse_hub(&self) -> &SseHub {
+        &self.state.sse_hub
+    }
+
+    /// Builds a single Axum [`Router`] exposing all public HTTP, SSE, and OpenAPI routes.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route(
+                "/.well-known/gesang-configuration",
+                get(server_configuration),
+            )
+            .route("/v1/openapi.json", get(openapi_spec))
+            .route("/v1/self", get(session_snapshot))
+            .route("/v1/agents/{agent_id}/grant", put(select_grant))
+            .route(
+                "/v1/agents/{agent_id}/grant/{grant_id}",
+                delete(revoke_grant),
+            )
+            .route("/v1/agents/{agent_id}/commands", post(submit_command))
+            .route("/v1/requests/{request_id}", get(get_receipt))
+            .route("/v1/agents/{agent_id}/goals", get(list_goals))
+            .route("/v1/agents/{agent_id}/goals/{goal_id}", get(get_goal))
+            .route(
+                "/v1/agents/{agent_id}/goals/{goal_id}/conversation",
+                get(get_conversation),
+            )
+            .route(
+                "/v1/agents/{agent_id}/goals/{goal_id}/artifacts",
+                get(list_artifacts),
+            )
+            .route(
+                "/v1/agents/{agent_id}/goals/{goal_id}/artifacts/{artifact_id}",
+                get(download_artifact),
+            )
+            .route("/v1/agents/{agent_id}/events", get(stream_events))
+            .route("/v1/agents/{agent_id}/models", get(list_models))
+            .route(
+                "/v1/agents/{agent_id}/model-settings",
+                get(get_model_settings).put(update_model_settings),
+            )
+            .route("/v1/agents/{agent_id}/rsi/standing", get(rsi_standing))
+            .route("/v1/agents/{agent_id}/rsi/changes", get(rsi_changes))
+            .route("/v1/agents/{agent_id}/rsi/held", get(rsi_held))
+            .route(
+                "/v1/agents/{agent_id}/rsi/corrections",
+                get(rsi_corrections),
+            )
+            .route("/v1/agents/{agent_id}/rsi/undo", post(rsi_undo))
+            .route(
+                "/v1/agents/{agent_id}/rsi/held/{id}/decide",
+                post(rsi_decide),
+            )
+            .route(
+                "/v1/agents/{agent_id}/rsi/corrections/{key}/answer",
+                post(rsi_answer_correction),
+            )
+            .route(
+                "/v1/agents/{agent_id}/rsi/settings",
+                get(get_rsi_settings).put(rsi_settings),
+            )
+            .route(
+                "/v1/agents/{agent_id}/schedules",
+                get(list_schedules).post(create_schedule),
+            )
+            .route(
+                "/v1/agents/{agent_id}/schedules/{schedule_id}",
+                delete(delete_schedule),
+            )
+            .route(
+                "/v1/agents/{agent_id}/webhooks",
+                get(list_webhooks).post(create_webhook),
+            )
+            .route(
+                "/v1/agents/{agent_id}/webhooks/{webhook_id}",
+                delete(delete_webhook),
+            )
+            .route("/v1/webhooks/{webhook_id}", post(ingest_webhook))
+            .layer(DefaultBodyLimit::max(self.max_body_bytes.get()))
+            .layer(middleware::map_response(no_store))
+            .with_state(self.state.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HostState {
+    kernel: Arc<Kernel>,
+    engine: Arc<EngineAdapter>,
+    authenticator: Arc<dyn CallerAuthenticator>,
+    max_file_bytes: NonZeroUsize,
+    downloads: Arc<Semaphore>,
+    public_metadata: Option<ServerConfiguration>,
+    command_policy: Option<Arc<dyn CommandGatewayPolicy>>,
+    personal_credential_claims: Option<PersonalCredentialClaims>,
+    sse_hub: SseHub,
+    openapi: Arc<Value>,
+}
+
+impl HostState {
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthenticatedCaller, ApiFailure> {
+        authenticate_headers(&*self.authenticator, headers).await
+    }
+
+    async fn runtime_for(
+        &self,
+        headers: &HeaderMap,
+        agent_id: Uuid,
+        scope: CapabilityScope,
+        hidden_forbidden: bool,
+    ) -> Result<Runtime, ApiFailure> {
+        let caller = self.authenticate(headers).await?;
+        if !caller.scopes.allows(&scope) {
+            return Err(if hidden_forbidden {
+                ApiFailure::not_found()
+            } else {
+                ApiFailure::forbidden()
+            });
+        }
+        Ok(self
+            .kernel
+            .ensure_owner_runtime(&caller.owner, agent_id)
+            .await?)
+    }
+}
+
+struct CheckedAdmission<'a> {
+    policy: &'a dyn CommandGatewayPolicy,
+    caller: Caller,
+    scope: CapabilityScope,
+}
+
+#[async_trait]
+impl CommandAdmissionCheck for CheckedAdmission<'_> {
+    async fn authorize(&self, tx: &mut CoordinationTransaction<'_, '_>) -> gesang_core::Result<()> {
+        self.policy.authorize(tx, &self.caller, &self.scope).await
+    }
+}
+
+async fn server_configuration(
+    State(state): State<HostState>,
+) -> Result<Json<ServerConfiguration>, ApiFailure> {
+    state
+        .public_metadata
+        .clone()
+        .map(Json)
+        .ok_or_else(ApiFailure::not_found)
+}
+
+async fn openapi_spec(State(state): State<HostState>) -> Json<Value> {
+    Json((*state.openapi).clone())
+}
+
+async fn session_snapshot(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+) -> Result<Json<SessionSnapshot>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    Ok(Json(state.kernel.store().session(&caller.owner).await?))
+}
+
+async fn select_grant(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(selection): Json<GrantSelection>,
+) -> Result<Json<Grant>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    Ok(Json(
+        state
+            .kernel
+            .store()
+            .select_grant(&caller.owner, agent_id, &selection)
+            .await?,
+    ))
+}
+
+async fn revoke_grant(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, grant_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    state
+        .kernel
+        .store()
+        .revoke_grant(&caller.owner, agent_id, grant_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn submit_command(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Path(agent_id): Path<Uuid>,
+    Json(request): Json<CommandSubmission>,
+) -> Result<Response, ApiFailure> {
+    let scope = submit_command_scope(agent_id);
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&scope) {
+        return Err(ApiFailure::forbidden());
+    }
+    let receipt = match (state.command_policy.as_ref(), caller.service_caller) {
+        (Some(policy), Some(service_caller)) => {
+            let admission = CheckedAdmission {
+                policy: &**policy,
+                caller: service_caller,
+                scope,
+            };
+            state
+                .kernel
+                .submit_checked(&caller.owner, agent_id, &request, &admission)
+                .await
+        }
+        _ => state.kernel.submit(&caller.owner, agent_id, &request).await,
+    }
+    .map_err(|error| match error {
+        Error::InvalidCommand(_) => ApiFailure::invalid(),
+        _ => error.into(),
+    })?;
+
+    let (version_root, _) = uri
+        .path()
+        .rsplit_once("/agents/")
+        .ok_or_else(ApiFailure::unavailable)?;
+    let location =
+        HeaderValue::from_str(&format!("{version_root}/requests/{}", receipt.request_id))
+            .map_err(|_| ApiFailure::unavailable())?;
+    let status = match receipt.state {
+        gesang_api::DeliveryState::Pending => StatusCode::ACCEPTED,
+        gesang_api::DeliveryState::Accepted | gesang_api::DeliveryState::Rejected => StatusCode::OK,
+    };
+    Ok((status, [(header::LOCATION, location)], Json(receipt)).into_response())
+}
+
+async fn get_receipt(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+) -> Result<Json<CommandReceipt>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    let receipt = state
+        .kernel
+        .store()
+        .receipt(&caller.owner, request_id)
+        .await?;
+    if !caller
+        .scopes
+        .allows(&observe_command_scope(receipt.agent_id))
+    {
+        return Err(ApiFailure::not_found());
+    }
+    Ok(Json(receipt))
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: NonZeroU64,
+    cursor: Option<String>,
+}
+
+async fn list_goals(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<GoalPage>, ApiFailure> {
+    let cursor = query
+        .cursor
+        .map(|cursor| serde_json::from_str::<serde_json::Map<String, Value>>(&cursor))
+        .transpose()
+        .map_err(|_| ApiFailure::invalid())?
+        .map(Value::Object);
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(
+        state
+            .engine
+            .goals(&runtime, query.limit, cursor)
+            .await
+            .map_err(|error| match error {
+                Error::InvalidCommand(_) => ApiFailure::invalid(),
+                _ => error.into(),
+            })?,
+    ))
+}
+
+async fn get_goal(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, goal_id)): Path<(Uuid, String)>,
+) -> Result<Json<GoalSnapshot>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.goal(&runtime, &goal_id).await?))
+}
+
+async fn get_conversation(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, goal_id)): Path<(Uuid, String)>,
+) -> Result<Json<ConversationState>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    let goal = state.engine.goal(&runtime, &goal_id).await?;
+    Ok(Json(
+        state
+            .engine
+            .conversation(&runtime, goal.conversation_id)
+            .await?,
+    ))
+}
+
+async fn list_artifacts(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, goal_id)): Path<(Uuid, String)>,
+) -> Result<Json<GoalArtifactsResponse<PublishedArtifact>>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(GoalArtifactsResponse {
+        artifacts: state.engine.goal_artifacts(&runtime, &goal_id).await?,
+    }))
+}
+
+async fn download_artifact(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, goal_id, artifact_id)): Path<(Uuid, String, Uuid)>,
+) -> Result<Response, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    let slot = state
+        .downloads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiFailure::unavailable())?;
+    let file = match state
+        .engine
+        .goal_artifact(&runtime, &goal_id, artifact_id, state.max_file_bytes)
+        .await?
+    {
+        ArtifactRead::Complete(file) => file,
+        ArtifactRead::Missing => return Err(ApiFailure::not_found()),
+        ArtifactRead::TooLarge => return Err(ApiFailure::artifact_too_large()),
+    };
+    attachment(file, slot)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventsQuery {
+    goal_id: Option<String>,
+    conversation_id: Option<u64>,
+}
+
+async fn stream_events(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Response, ApiFailure> {
+    let last_event_id = headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(ApiFailure::invalid)
+        })
+        .transpose()?;
+    let runtime = if query.goal_id.is_some() || query.conversation_id.is_some() {
+        Some(
+            state
+                .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+                .await?,
+        )
+    } else {
+        let caller = state.authenticate(&headers).await?;
+        if !caller.scopes.allows(&observe_goal_scope(agent_id)) {
+            return Err(ApiFailure::not_found());
+        }
+        state.kernel.store().agent(&caller.owner, agent_id).await?;
+        None
+    };
+    let sse = state
+        .sse_hub
+        .stream(
+            state.engine.clone(),
+            runtime,
+            agent_id,
+            last_event_id,
+            query.goal_id,
+            query.conversation_id,
+        )
+        .await?;
+    Ok(sse.into_response())
+}
+
+async fn list_models(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<ModelChoices>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.models(&runtime).await?))
+}
+
+async fn get_model_settings(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<ModelSettingsSnapshot>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.model_settings(&runtime).await?))
+}
+
+async fn update_model_settings(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(update): Json<ModelSettingsUpdate>,
+) -> Result<StatusCode, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    let claims = state
+        .personal_credential_claims
+        .as_ref()
+        .ok_or_else(ApiFailure::unavailable)?;
+    let change = match update {
+        ModelSettingsUpdate::Set { provider, key } => {
+            if provider.trim().is_empty() || key.trim().is_empty() {
+                return Err(ApiFailure::invalid());
+            }
+            PersonalCredentialChange::Set {
+                provider,
+                key: Zeroizing::new(key),
+            }
+        }
+        ModelSettingsUpdate::Remove { provider } => {
+            if provider.trim().is_empty() {
+                return Err(ApiFailure::invalid());
+            }
+            PersonalCredentialChange::Remove { provider }
+        }
+    };
+    state
+        .engine
+        .apply_personal_credential_change(&runtime, claims, change)
+        .await
+        .map_err(|error| match error {
+            Error::InvalidCommand(_) => ApiFailure::invalid(),
+            _ => error.into(),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rsi_standing(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<LoopStanding>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.loop_standing(&runtime).await?))
+}
+
+async fn rsi_changes(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<LoopChange>>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.loop_changes(&runtime).await?))
+}
+
+async fn rsi_held(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<HeldChange>>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.loop_held(&runtime).await?))
+}
+
+async fn rsi_corrections(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<CorrectionKind>>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.loop_corrections(&runtime).await?))
+}
+
+async fn rsi_undo(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(request): Json<RsiUndoRequest>,
+) -> Result<StatusCode, ApiFailure> {
+    if request.id.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state.engine.undo_loop_change(&runtime, &request.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rsi_decide(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, id)): Path<(Uuid, String)>,
+    Json(request): Json<RsiDecisionRequest>,
+) -> Result<StatusCode, ApiFailure> {
+    if id.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state
+        .engine
+        .decide_loop_change(&runtime, &id, request.approve)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rsi_answer_correction(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, key)): Path<(Uuid, String)>,
+    Json(request): Json<RsiCorrectionAnswerRequest>,
+) -> Result<StatusCode, ApiFailure> {
+    if key.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state
+        .engine
+        .answer_loop_correction(&runtime, &key, request.learn)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RsiSettingsPatchRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    weekly_budget_usd: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    regular_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    strong_model: Option<Option<String>>,
+    hold_for_review: Option<bool>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+async fn get_rsi_settings(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<LoopSettings>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.loop_settings(&runtime).await?))
+}
+
+async fn rsi_settings(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(request): Json<RsiSettingsPatchRequest>,
+) -> Result<Json<LoopSettings>, ApiFailure> {
+    if let Some(Some(budget)) = request.weekly_budget_usd
+        && (!budget.is_finite() || budget < 0.0)
+    {
+        return Err(ApiFailure::invalid());
+    }
+    if let Some(Some(ref model)) = request.regular_model
+        && model.trim().is_empty()
+    {
+        return Err(ApiFailure::invalid());
+    }
+    if let Some(Some(ref model)) = request.strong_model
+        && model.trim().is_empty()
+    {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    let patch = LoopSettingsPatch {
+        weekly_budget_usd: request.weekly_budget_usd,
+        regular_model: request.regular_model,
+        strong_model: request.strong_model,
+        hold_for_review: request.hold_for_review,
+    };
+    Ok(Json(
+        state.engine.set_loop_settings(&runtime, &patch).await?,
+    ))
+}
+
+async fn list_schedules(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<Schedule>>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&observe_goal_scope(agent_id)) {
+        return Err(ApiFailure::not_found());
+    }
+    let schedules = state
+        .kernel
+        .store()
+        .list_schedules(&caller.owner, agent_id)
+        .await?;
+    Ok(Json(schedules.into_iter().map(schedule_to_api).collect()))
+}
+
+async fn create_schedule(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(definition): Json<ScheduleDefinition>,
+) -> Result<(StatusCode, Json<Schedule>), ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&submit_command_scope(agent_id)) {
+        return Err(ApiFailure::forbidden());
+    }
+    let core_def = gesang_core::ScheduleDefinition {
+        name: definition.name,
+        spec: match definition.spec {
+            ScheduleSpec::Cron { expression } => gesang_core::ScheduleSpec::Cron { expression },
+            ScheduleSpec::EveryMs { interval_ms } => {
+                gesang_core::ScheduleSpec::EveryMs { interval_ms }
+            }
+        },
+        authorization: definition.authorization,
+        payload: definition.payload,
+        enabled: definition.enabled,
+    };
+    let created = state
+        .kernel
+        .create_schedule(&caller.owner, agent_id, &core_def)
+        .await
+        .map_err(|error| match error {
+            Error::InvalidCommand(_) => ApiFailure::invalid(),
+            _ => error.into(),
+        })?;
+    Ok((StatusCode::CREATED, Json(schedule_to_api(created))))
+}
+
+async fn delete_schedule(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, schedule_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&submit_command_scope(agent_id)) {
+        return Err(ApiFailure::forbidden());
+    }
+    state
+        .kernel
+        .store()
+        .delete_schedule(&caller.owner, agent_id, schedule_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_webhooks(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<Vec<WebhookTrigger>>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&observe_goal_scope(agent_id)) {
+        return Err(ApiFailure::not_found());
+    }
+    let triggers = state
+        .kernel
+        .store()
+        .list_webhook_triggers(&caller.owner, agent_id)
+        .await?;
+    Ok(Json(triggers.into_iter().map(webhook_to_api).collect()))
+}
+
+async fn create_webhook(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(definition): Json<WebhookTriggerDefinition>,
+) -> Result<(StatusCode, Json<WebhookTrigger>), ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&submit_command_scope(agent_id)) {
+        return Err(ApiFailure::forbidden());
+    }
+    let core_def = gesang_core::WebhookTriggerDefinition {
+        name: definition.name,
+        secret: definition.secret,
+        filter: filter_to_core(definition.filter),
+        authorization: definition.authorization,
+        payload: definition.payload,
+        enabled: definition.enabled,
+    };
+    let created = state
+        .kernel
+        .create_webhook_trigger(&caller.owner, agent_id, &core_def)
+        .await
+        .map_err(|error| match error {
+            Error::InvalidCommand(_) => ApiFailure::invalid(),
+            _ => error.into(),
+        })?;
+    Ok((StatusCode::CREATED, Json(webhook_to_api(created))))
+}
+
+async fn delete_webhook(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, webhook_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows(&submit_command_scope(agent_id)) {
+        return Err(ApiFailure::forbidden());
+    }
+    state
+        .kernel
+        .store()
+        .delete_webhook_trigger(&caller.owner, agent_id, webhook_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ingest_webhook(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(webhook_id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<WebhookIngestResponse>), ApiFailure> {
+    let delivery_id = first_header(
+        &headers,
+        &["x-gesang-delivery", "x-github-delivery", "x-delivery-id"],
+    )
+    .ok_or_else(ApiFailure::invalid)?;
+    let signature = first_header(&headers, &["x-gesang-signature-256", "x-hub-signature-256"])
+        .ok_or_else(ApiFailure::forbidden)?;
+
+    let mut header_map = BTreeMap::new();
+    for (name, value) in &headers {
+        if let Ok(text) = value.to_str() {
+            header_map.insert(name.as_str().to_owned(), text.to_owned());
+        }
+    }
+
+    let outcome = state
+        .kernel
+        .store()
+        .ingest_webhook(webhook_id, &delivery_id, &signature, &header_map, &body)
+        .await
+        .map_err(|error| match error {
+            Error::InvalidCommand(_) => ApiFailure::invalid(),
+            _ => error.into(),
+        })?;
+
+    let response = match outcome {
+        WebhookOutcome::Accepted(receipt) => WebhookIngestResponse {
+            status: WebhookIngestStatus::Accepted,
+            delivery_id,
+            receipt: Some(receipt),
+        },
+        WebhookOutcome::Filtered => WebhookIngestResponse {
+            status: WebhookIngestStatus::Filtered,
+            delivery_id,
+            receipt: None,
+        },
+        WebhookOutcome::Disabled => WebhookIngestResponse {
+            status: WebhookIngestStatus::Disabled,
+            delivery_id,
+            receipt: None,
+        },
+    };
+    Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+fn first_header(headers: &HeaderMap, candidates: &[&str]) -> Option<String> {
+    for name in candidates {
+        if let Some(value) = headers.get(*name)
+            && let Ok(text) = value.to_str()
+            && !text.trim().is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn schedule_to_api(value: gesang_core::Schedule) -> Schedule {
+    Schedule {
+        id: value.id,
+        agent_id: value.agent_id,
+        owner_id: value.owner_id,
+        name: value.name,
+        spec: match value.spec {
+            gesang_core::ScheduleSpec::Cron { expression } => ScheduleSpec::Cron { expression },
+            gesang_core::ScheduleSpec::EveryMs { interval_ms } => {
+                ScheduleSpec::EveryMs { interval_ms }
+            }
+        },
+        authorization: value.authorization,
+        payload: value.payload,
+        enabled: value.enabled,
+        next_fire_at: value.next_fire_at,
+        last_fired_at: value.last_fired_at,
+        last_request_id: value.last_request_id,
+        fire_count: value.fire_count,
+        created_at: value.created_at,
+        updated_at: value.updated_at,
+    }
+}
+
+fn filter_to_core(value: WebhookFilter) -> gesang_core::WebhookFilter {
+    gesang_core::WebhookFilter {
+        headers: value.headers,
+        json_rules: value
+            .json_rules
+            .into_iter()
+            .map(|rule| gesang_core::JsonFieldRule {
+                path: rule.path,
+                condition: match rule.condition {
+                    JsonMatchCondition::Exists => gesang_core::JsonMatchCondition::Exists,
+                    JsonMatchCondition::Equals { value } => {
+                        gesang_core::JsonMatchCondition::Equals { value }
+                    }
+                    JsonMatchCondition::In { values } => {
+                        gesang_core::JsonMatchCondition::In { values }
+                    }
+                },
+            })
+            .collect(),
+    }
+}
+
+fn webhook_to_api(value: gesang_core::WebhookTrigger) -> WebhookTrigger {
+    WebhookTrigger {
+        id: value.id,
+        agent_id: value.agent_id,
+        owner_id: value.owner_id,
+        name: value.name,
+        filter: WebhookFilter {
+            headers: value.filter.headers,
+            json_rules: value
+                .filter
+                .json_rules
+                .into_iter()
+                .map(|rule| JsonFieldRule {
+                    path: rule.path,
+                    condition: match rule.condition {
+                        gesang_core::JsonMatchCondition::Exists => JsonMatchCondition::Exists,
+                        gesang_core::JsonMatchCondition::Equals { value } => {
+                            JsonMatchCondition::Equals { value }
+                        }
+                        gesang_core::JsonMatchCondition::In { values } => {
+                            JsonMatchCondition::In { values }
+                        }
+                    },
+                })
+                .collect(),
+        },
+        authorization: value.authorization,
+        payload: value.payload,
+        enabled: value.enabled,
+        created_at: value.created_at,
+        updated_at: value.updated_at,
+    }
+}

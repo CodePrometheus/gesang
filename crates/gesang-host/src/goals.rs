@@ -226,7 +226,10 @@ async fn download(
     attachment(file, slot)
 }
 
-fn attachment(file: ArtifactDownload, slot: OwnedSemaphorePermit) -> Result<Response, ApiFailure> {
+pub(crate) fn attachment(
+    file: ArtifactDownload,
+    slot: OwnedSemaphorePermit,
+) -> Result<Response, ApiFailure> {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

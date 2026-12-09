@@ -11,23 +11,27 @@ repository.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
-chopin-protocol.workspace = true
+chopin-protocol = { workspace = true, features = ["schema"] }
 chopin-job-broker.workspace = true
-gesang-api = { path = "../gesang-api" }
+futures-core.workspace = true
+gesang-api = { path = "../gesang-api", features = ["schema"] }
 gesang-core = { path = "../gesang-core" }
 gesang-plugins = { path = "../gesang-plugins" }
 gesang-services = { path = "../gesang-services" }
 hmac.workspace = true
 jiff.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gesang-client = { path = "../gesang-client" }
 reqwest.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "fs", "net"] }

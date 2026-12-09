@@ -1,20 +1,23 @@
 # Platform API
 
-These paths are the transport contract under implementation. Shared request and
-response types exist; a complete independently deployable server is not delivered yet.
+These paths form the public OpenAPI 3.1 and Server-Sent Events (SSE) platform contract.
+The gateway exports an authoritative specification at `GET /v1/openapi.json` directly
+from the Rust contract types using `schemars`, preventing manual schema drift.
+Execution payloads retain the execution protocol's schema and validation; the platform
+does not duplicate that state machine.
+`CommandSubmission<C>` lets hosts embed the upstream command type in their public
+schema while the core stores its authenticated JSON representation.
 
-Embedding hosts may enable the `gesang-api` crate's `schema` feature to generate
-schemas from the same contract types. Execution payloads retain the execution
-protocol's schema and validation; the platform does not reproduce that protocol.
-`CommandSubmission<C>` lets hosts use the upstream command type in their public
-schema while the core stores its authenticated JSON representation. Strict execution
-request schemas are supplied by the execution protocol's canonical contract export.
-
-The platform API uses versioned paths and camelCase JSON fields. Authentication is required except for public discovery metadata. Resource ownership is taken from a verified identity, never a client-supplied owner field.
+The platform API uses versioned paths, camelCase JSON fields, `Cache-Control: no-store`,
+and unified `ApiProblem` error responses. Authentication is required except for public
+discovery metadata (`/.well-known/gesang-configuration`) and the OpenAPI specification
+(`/v1/openapi.json`). Resource ownership is taken from a verified identity, never a
+client-supplied owner field.
 
 | Endpoint | Contract |
 | --- | --- |
 | `GET /.well-known/gesang-configuration` | Native authorization metadata: `apiVersion`, `issuer`, `authorizationEndpoint`, `tokenEndpoint`, `clientId`, `redirectUri`, `scopes` |
+| `GET /v1/openapi.json` | Authoritative OpenAPI 3.1.0 JSON document generated from Rust contract schemas |
 | `GET /v1/self` | The authenticated owner's agent and optional current task grant |
 | `PUT /v1/agents/{id}/grant` | Explicit permission selection; atomically replaces and revokes the prior grant |
 | `DELETE /v1/agents/{id}/grant/{grantId}` | Idempotent grant revocation for the authenticated owner |
@@ -25,6 +28,35 @@ The platform API uses versioned paths and camelCase JSON fields. Authentication 
 | `GET /v1/agents/{id}/goals/{goalId}/conversation` | Current bounded conversation window for the goal's original conversation |
 | `GET /v1/agents/{id}/goals/{goalId}/artifacts` | The goal's published attachment metadata under `artifacts` |
 | `GET /v1/agents/{id}/goals/{goalId}/artifacts/{artifactId}` | Verified original attachment bytes and a SHA-256 HTTP content digest |
+| `GET /v1/agents/{id}/events` | Standard SSE event stream (`text/event-stream`) with `Last-Event-ID` cursor replay and keep-alive; accepts optional `goalId` and `conversationId` query filters |
+| `GET /v1/agents/{id}/models` | Available execution models and the deployment's default selection |
+| `GET /v1/agents/{id}/model-settings` | Configured providers, stored credential metadata, and usable models |
+| `PUT /v1/agents/{id}/model-settings` | Stage and apply a personal model provider credential update (`set` or `remove`) |
+| `GET /v1/agents/{id}/rsi/standing` | Recursive self-improvement summary and budget spending |
+| `GET /v1/agents/{id}/rsi/changes` | Evaluated recursive self-improvement changes |
+| `GET /v1/agents/{id}/rsi/held` | Held improvement candidates awaiting an explicit owner decision |
+| `GET /v1/agents/{id}/rsi/corrections` | Recurring corrections awaiting an owner learning policy |
+| `POST /v1/agents/{id}/rsi/undo` | Archive a previously adopted improvement change |
+| `POST /v1/agents/{id}/rsi/held/{id}/decide` | Approve or reject evaluation of a held candidate |
+| `POST /v1/agents/{id}/rsi/corrections/{key}/answer` | Set the owner's learning policy for a recurring correction kind |
+| `GET /v1/agents/{id}/rsi/settings` | Read current recursive self-improvement settings |
+| `PUT /v1/agents/{id}/rsi/settings` | Patch recursive self-improvement budget, model references, and review policy |
+| `GET /v1/agents/{id}/schedules` | List durable 7x24 cron and interval schedules for the agent |
+| `POST /v1/agents/{id}/schedules` | Create a durable 7x24 schedule |
+| `DELETE /v1/agents/{id}/schedules/{scheduleId}` | Delete a durable 7x24 schedule |
+| `GET /v1/agents/{id}/webhooks` | List HMAC-SHA256 webhook triggers (signing secrets are never returned) |
+| `POST /v1/agents/{id}/webhooks` | Create an HMAC-SHA256 webhook trigger with declarative pre-filtering |
+| `DELETE /v1/agents/{id}/webhooks/{webhookId}` | Delete a webhook trigger |
+| `POST /v1/webhooks/{webhookId}` | External webhook ingestion verified by HMAC-SHA256 (`X-Gesang-Signature-256` / `X-Hub-Signature-256`) and `X-Gesang-Delivery` deduplication; noise events are dropped in the control plane (`status: filtered`) without waking the workspace |
+
+Mount `gesang_host::GesangHost::builder(kernel, engine, authenticator).build()?.router()`
+to expose all public endpoints in one router. Lower-level `CommandGateway` and
+`GoalGateway` remain available when a host mounts subsets separately.
+
+For `GET /v1/agents/{id}/events`, clients pass `Last-Event-ID` on reconnection.
+The server replays buffered events after that cursor and emits a `resync_required`
+event if the cursor has fallen outside the bounded replay window so the client can
+reload authoritative snapshots without missing state.
 
 The command routes are implemented by `gesang_host::CommandGateway`. The host
 registers an authenticator in its service catalog and supplies a

@@ -2,6 +2,8 @@
 
 pub mod timestamp;
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -251,6 +253,328 @@ pub struct DevicePushRegistration {
     pub device_id: Uuid,
     /// Actual persisted registration status.
     pub status: PushRegistrationStatus,
+}
+
+/// Published attachment metadata for one goal.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalArtifactsResponse<T = Value> {
+    /// Immutable publications belonging to the goal.
+    pub artifacts: Vec<T>,
+}
+
+/// Explicit owner update for a personal model provider credential.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelSettingsUpdate {
+    /// Install or replace the owner's credential for a provider.
+    Set {
+        /// Provider identifier from the model settings catalog.
+        provider: String,
+        /// Provider credential secret; never echoed in logs or errors.
+        key: String,
+    },
+    /// Remove the owner's stored credential for a provider.
+    Remove {
+        /// Provider identifier from the model settings catalog.
+        provider: String,
+    },
+}
+
+impl std::fmt::Debug for ModelSettingsUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set { provider, .. } => f
+                .debug_struct("ModelSettingsUpdate::Set")
+                .field("provider", provider)
+                .finish_non_exhaustive(),
+            Self::Remove { provider } => f
+                .debug_struct("ModelSettingsUpdate::Remove")
+                .field("provider", provider)
+                .finish(),
+        }
+    }
+}
+
+/// Request to archive a previously adopted improvement change.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RsiUndoRequest {
+    /// Source change identifier to undo.
+    pub id: String,
+}
+
+/// Owner decision on a held improvement candidate.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RsiDecisionRequest {
+    /// Whether to permit evaluation of the held candidate.
+    pub approve: bool,
+}
+
+/// Owner policy decision for a recurring correction kind.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RsiCorrectionAnswerRequest {
+    /// Whether the execution service may learn from this correction kind.
+    pub learn: bool,
+}
+
+/// Target stream event kind for an agent's Server-Sent Events subscription.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEventKind {
+    /// Initial snapshot or full resynchronization payload.
+    Snapshot,
+    /// Incremental state change from the execution observer.
+    Update,
+    /// Cursor fell outside the server replay window; client should reload snapshots.
+    ResyncRequired,
+}
+
+/// Typed envelope carried in each SSE `data` frame on `/v1/agents/{agent_id}/events`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEvent {
+    /// Monotonic per-agent event sequence used as the SSE `id` and `Last-Event-ID`.
+    pub id: u64,
+    /// Event classification.
+    pub kind: AgentEventKind,
+    /// Target goal identifier, when observing a goal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Target conversation identifier, when observing a conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<u64>,
+    /// Connection-local observer revision, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Producer-merged state snapshot (present on `snapshot` events).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    /// Changed JSON paths grouped by member (present on `update` events).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<Value>,
+    /// Retired member names (present on `update` events).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_members: Vec<String>,
+}
+
+/// Recurrence specification for a durable 7x24 agent schedule.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ScheduleSpec {
+    /// Standard 5-field UTC cron expression (`minute hour day-of-month month day-of-week`).
+    Cron {
+        /// Five whitespace-separated cron fields evaluated in UTC.
+        expression: String,
+    },
+    /// Fixed interval in positive milliseconds.
+    EveryMs {
+        /// Positive interval between consecutive fires in milliseconds.
+        #[serde(rename = "intervalMs")]
+        interval_ms: i64,
+    },
+}
+
+/// Persisted 7x24 recurring schedule bound to one agent.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Schedule {
+    /// Stable schedule identifier.
+    pub id: Uuid,
+    /// Target agent woken and commanded when the schedule fires.
+    pub agent_id: Uuid,
+    /// Authenticated platform owner that owns this schedule.
+    pub owner_id: Uuid,
+    /// Stable unique name within the agent scope.
+    pub name: String,
+    /// Cron or fixed-interval recurrence specification.
+    pub spec: ScheduleSpec,
+    /// Authorization attached to each scheduled command submission.
+    pub authorization: CommandAuthorization,
+    /// Validated command payload submitted on each fire.
+    pub payload: Value,
+    /// Whether this schedule is currently active.
+    pub enabled: bool,
+    /// Next UTC timestamp at which the schedule is due.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub next_fire_at: Timestamp,
+    /// Most recent fire timestamp, if the schedule has fired at least once.
+    #[serde(serialize_with = "timestamp::serialize_optional")]
+    pub last_fired_at: Option<Timestamp>,
+    /// Deterministic request identifier of the most recent scheduled fire.
+    pub last_request_id: Option<Uuid>,
+    /// Number of completed fire transitions.
+    pub fire_count: i64,
+    /// Creation timestamp.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub updated_at: Timestamp,
+}
+
+/// Input specification to create a durable 7x24 schedule.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleDefinition {
+    /// Stable unique name within the agent scope.
+    pub name: String,
+    /// Cron or fixed-interval recurrence specification.
+    pub spec: ScheduleSpec,
+    /// Authorization attached to each scheduled command submission.
+    pub authorization: CommandAuthorization,
+    /// Command payload submitted when due.
+    pub payload: Value,
+    /// Whether the schedule starts enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Predicate condition for [`JsonFieldRule`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum JsonMatchCondition {
+    /// Field must exist at the resolved path.
+    Exists,
+    /// Resolved field value must equal `value` exactly.
+    Equals {
+        /// Expected JSON value.
+        value: Value,
+    },
+    /// Resolved field value must match at least one element in `values`.
+    In {
+        /// Allowed JSON values.
+        values: Vec<Value>,
+    },
+}
+
+/// Single predicate over a dot-separated JSON path.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JsonFieldRule {
+    /// Dot-separated path into the JSON payload (supports numeric array indices).
+    pub path: String,
+    /// Condition that the resolved JSON value must satisfy.
+    pub condition: JsonMatchCondition,
+}
+
+/// Declarative pre-filter evaluated in the control plane before waking a workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebhookFilter {
+    /// Required HTTP headers (header names matched case-insensitively; values exact).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Required JSON payload field predicates (all must match).
+    #[serde(default)]
+    pub json_rules: Vec<JsonFieldRule>,
+}
+
+/// Persisted webhook trigger metadata (the HMAC signing secret is never returned).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookTrigger {
+    /// Stable webhook trigger identifier.
+    pub id: Uuid,
+    /// Target agent woken and commanded on matching deliveries.
+    pub agent_id: Uuid,
+    /// Authenticated platform owner that owns this trigger.
+    pub owner_id: Uuid,
+    /// Stable unique name within the agent scope.
+    pub name: String,
+    /// Declarative pre-filter evaluated before waking the workspace.
+    pub filter: WebhookFilter,
+    /// Authorization attached to each admitted command submission.
+    pub authorization: CommandAuthorization,
+    /// Validated command payload submitted on match.
+    pub payload: Value,
+    /// Whether this trigger accepts incoming deliveries.
+    pub enabled: bool,
+    /// Creation timestamp.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub updated_at: Timestamp,
+}
+
+/// Input specification to create a durable webhook trigger.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebhookTriggerDefinition {
+    /// Stable unique name within the agent scope.
+    pub name: String,
+    /// Non-empty shared secret used to verify incoming HMAC-SHA256 signatures.
+    pub secret: String,
+    /// Declarative pre-filter evaluated before waking the workspace.
+    #[serde(default)]
+    pub filter: WebhookFilter,
+    /// Authorization attached to each admitted command submission.
+    pub authorization: CommandAuthorization,
+    /// Command payload submitted when a delivery passes signature and pre-filter checks.
+    pub payload: Value,
+    /// Whether the trigger starts enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for WebhookTriggerDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookTriggerDefinition")
+            .field("name", &self.name)
+            .field("filter", &self.filter)
+            .field("authorization", &self.authorization)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of ingesting an external webhook delivery in the control plane.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookIngestStatus {
+    /// Signature and pre-filter passed; command was enqueued (or deduplicated).
+    Accepted,
+    /// Signature was valid, but pre-filter dropped the event as noise without waking.
+    Filtered,
+    /// Trigger exists but is disabled; delivery was ignored without waking.
+    Disabled,
+}
+
+/// Public response returned by `POST /v1/webhooks/{webhook_id}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookIngestResponse {
+    /// Control-plane ingestion outcome.
+    pub status: WebhookIngestStatus,
+    /// Delivery identifier used for idempotent deduplication.
+    pub delivery_id: String,
+    /// Enqueued command receipt when `status` is `accepted`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<CommandReceipt>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]

@@ -58,24 +58,35 @@ Gesang build if your environment provides an unrelated `DATABASE_URL`.
 use std::sync::Arc;
 
 use gesang_core::{InstanceProvider, Kernel, RuntimePolicy, Store};
-use gesang_host::{EngineAdapter, EngineConnectionPolicy, EngineConnector};
+use gesang_host::{
+    CallerAuthenticator, EngineAdapter, EngineConnectionPolicy, EngineConnector, GesangHost,
+};
 
 fn assemble(
     store: Store,
     instances: Arc<dyn InstanceProvider>,
     connector: Arc<dyn EngineConnector>,
+    authenticator: Arc<dyn CallerAuthenticator>,
     runtime_policy: RuntimePolicy,
     connection_policy: EngineConnectionPolicy,
-) -> gesang_core::Result<(Kernel, Arc<EngineAdapter>)> {
+) -> gesang_core::Result<(Arc<Kernel>, Arc<EngineAdapter>, axum::Router)> {
     let engine = Arc::new(EngineAdapter::new(
         store.clone(),
         connector,
         connection_policy,
     )?);
-    let kernel = Kernel::new(store, instances, engine.clone(), runtime_policy)?;
-    Ok((kernel, engine))
+    let kernel = Arc::new(Kernel::new(store, instances, engine.clone(), runtime_policy)?);
+    let router = GesangHost::builder(kernel.clone(), engine.clone(), authenticator)
+        .build()
+        .map_err(|_| gesang_core::Error::InvalidCommand("invalid host configuration".into()))?
+        .router();
+    Ok((kernel, engine, router))
 }
 ```
+
+Implement `CallerAuthenticator` to map bearer tokens directly to an `AuthenticatedCaller`
+without assembling a full plugin catalog, or use `ServiceAccessAuthenticator` /
+`PluginAuthenticator` when integrating with `gesang-services` and `gesang-plugins`.
 
 ## Submit and resume a task
 
@@ -113,8 +124,9 @@ use `Kernel::snapshot` with the original owner, agent, and goal ID. For a live
 view, use `EngineAdapter::observe_goal` with the host-verified runtime. Retain
 Chopin's original operation IDs and output cursors when reading command output.
 
-Mount `CommandGateway` and `GoalGateway` to expose admission, receipt lookup, and
-the original goal's conversation and artifacts through the same kernel and engine.
+Mount `GesangHost::builder(...).build()?.router()` (or `CommandGateway` and
+`GoalGateway` individually) to expose admission, receipt lookup, OpenAPI 3.1,
+SSE event streaming, models, and RSI endpoints through the same kernel and engine.
 The [API contracts](api.md) describe the owner scopes and attachment download policy.
 Run the [deployment checks](verification.md) in the target environment before
 enabling live model and workspace access.

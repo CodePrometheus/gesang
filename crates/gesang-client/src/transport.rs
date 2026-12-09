@@ -180,6 +180,133 @@ impl Client {
             self.get(&["v1", "requests", &request_id]).await?;
         receipt.try_into()
     }
+
+    /// Fetch the authoritative OpenAPI 3.1 document from the server.
+    pub async fn openapi(&self) -> Result<serde_json::Value, ClientError> {
+        self.get(&["v1", "openapi.json"]).await
+    }
+
+    /// List available models and the deployment's default selection for `agent_id`.
+    pub async fn models(
+        &self,
+        agent_id: &str,
+    ) -> Result<chopin_protocol::ModelChoices, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.get(&["v1", "agents", agent_id, "models"]).await
+    }
+
+    /// Read personal model settings and configured providers for `agent_id`.
+    pub async fn model_settings(
+        &self,
+        agent_id: &str,
+    ) -> Result<chopin_protocol::ModelSettingsSnapshot, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.get(&["v1", "agents", agent_id, "model-settings"])
+            .await
+    }
+
+    /// Update a personal model provider credential for `agent_id`.
+    pub async fn update_model_settings(
+        &self,
+        agent_id: &str,
+        update: &gesang_api::ModelSettingsUpdate,
+    ) -> Result<(), ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.send_json_no_content(
+            Method::PUT,
+            &["v1", "agents", agent_id, "model-settings"],
+            update,
+        )
+        .await
+    }
+
+    /// List durable 7x24 schedules for `agent_id`.
+    pub async fn list_schedules(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<gesang_api::Schedule>, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.get(&["v1", "agents", agent_id, "schedules"]).await
+    }
+
+    /// Create a durable 7x24 cron or interval schedule for `agent_id`.
+    pub async fn create_schedule(
+        &self,
+        agent_id: &str,
+        definition: &gesang_api::ScheduleDefinition,
+    ) -> Result<gesang_api::Schedule, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.send_json(
+            Method::POST,
+            &["v1", "agents", agent_id, "schedules"],
+            definition,
+        )
+        .await
+    }
+
+    /// Delete a durable 7x24 schedule for `agent_id`.
+    pub async fn delete_schedule(
+        &self,
+        agent_id: &str,
+        schedule_id: &str,
+    ) -> Result<(), ClientError> {
+        checked_id(agent_id, "agentId")?;
+        checked_id(schedule_id, "scheduleId")?;
+        let response = self
+            .request(
+                Method::DELETE,
+                self.url(&["v1", "agents", agent_id, "schedules", schedule_id])?,
+            )
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        check_response(response).await?;
+        Ok(())
+    }
+
+    /// List HMAC-SHA256 webhook triggers for `agent_id`.
+    pub async fn list_webhooks(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<gesang_api::WebhookTrigger>, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.get(&["v1", "agents", agent_id, "webhooks"]).await
+    }
+
+    /// Create an HMAC-SHA256 webhook trigger with pre-filtering for `agent_id`.
+    pub async fn create_webhook(
+        &self,
+        agent_id: &str,
+        definition: &gesang_api::WebhookTriggerDefinition,
+    ) -> Result<gesang_api::WebhookTrigger, ClientError> {
+        checked_id(agent_id, "agentId")?;
+        self.send_json(
+            Method::POST,
+            &["v1", "agents", agent_id, "webhooks"],
+            definition,
+        )
+        .await
+    }
+
+    /// Delete a webhook trigger for `agent_id`.
+    pub async fn delete_webhook(
+        &self,
+        agent_id: &str,
+        webhook_id: &str,
+    ) -> Result<(), ClientError> {
+        checked_id(agent_id, "agentId")?;
+        checked_id(webhook_id, "webhookId")?;
+        let response = self
+            .request(
+                Method::DELETE,
+                self.url(&["v1", "agents", agent_id, "webhooks", webhook_id])?,
+            )
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        check_response(response).await?;
+        Ok(())
+    }
 }
 
 impl Client {
@@ -256,6 +383,22 @@ impl Client {
             .map_err(|_| ClientError::ConnectionUnavailable)?;
         decode_response(response).await
     }
+
+    pub(crate) async fn send_json_no_content(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &impl Serialize,
+    ) -> Result<(), ClientError> {
+        let response = self
+            .request(method, self.url(segments)?)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        check_response(response).await?;
+        Ok(())
+    }
 }
 
 pub(crate) fn checked_id(value: &str, field: &str) -> Result<Uuid, ClientError> {
@@ -274,7 +417,9 @@ pub(crate) async fn decode_response<T: DeserializeOwned>(
         .map_err(|_| ClientError::InvalidResponse)
 }
 
-async fn check_response(response: reqwest::Response) -> Result<reqwest::Response, ClientError> {
+pub(crate) async fn check_response(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, ClientError> {
     match response.status() {
         status if status.is_success() => Ok(response),
         StatusCode::UNAUTHORIZED => Err(ClientError::AuthenticationRequired),

@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chopin_protocol::{
     ChordClient, ConversationState, ConversationSummary, CorrectionKind, EngineCommand,
-    GoalCommand, GoalPage, GoalSnapshot, HeldChange, LoopChange, LoopSettings, LoopStanding,
-    ModelChoices, ModelSettingsSnapshot, ProtocolError, PublishedArtifact, StateObserver,
-    TranscriptPage,
+    GoalCommand, GoalPage, GoalSnapshot, HeldChange, LoopChange, LoopSettings, LoopSettingsPatch,
+    LoopStanding, ModelChoices, ModelSettingsSnapshot, ProtocolError, PublishedArtifact,
+    StateObserver, TranscriptPage,
 };
 use gesang_api::{ApiProblem, CommandAuthorization};
 use gesang_core::{
@@ -581,6 +581,66 @@ impl EngineAdapter {
         self.call(runtime, |client| Box::pin(client.loop_settings()))
             .await
             .map_err(Error::from)
+    }
+
+    /// Permits or rejects evaluation of a held improvement candidate.
+    pub async fn decide_loop_change(
+        &self,
+        runtime: &Runtime,
+        id: &str,
+        approve: bool,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        self.call(runtime, move |client| {
+            Box::pin(async move { client.decide_loop_change(&id, approve).await })
+        })
+        .await
+        .map_err(Error::from)?;
+        self.store.verify_generation(runtime).await
+    }
+
+    /// Archives a previously adopted improvement change.
+    pub async fn undo_loop_change(&self, runtime: &Runtime, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.call(runtime, move |client| {
+            Box::pin(async move { client.undo_loop_change(&id).await })
+        })
+        .await
+        .map_err(Error::from)?;
+        self.store.verify_generation(runtime).await
+    }
+
+    /// Sets the owner's learning policy for one recurring correction kind.
+    pub async fn answer_loop_correction(
+        &self,
+        runtime: &Runtime,
+        key: &str,
+        learn: bool,
+    ) -> Result<()> {
+        let key = key.to_owned();
+        self.call(runtime, move |client| {
+            Box::pin(async move { client.answer_loop_correction(&key, learn).await })
+        })
+        .await
+        .map_err(Error::from)?;
+        self.store.verify_generation(runtime).await
+    }
+
+    /// Applies explicit improvement settings edits on the execution service.
+    pub async fn set_loop_settings(
+        &self,
+        runtime: &Runtime,
+        patch: &LoopSettingsPatch,
+    ) -> Result<LoopSettings> {
+        let patch = patch.clone();
+        let settings = self
+            .call(runtime, move |client| {
+                Box::pin(async move { client.set_loop_settings(&patch).await })
+            })
+            .await
+            .map_err(Error::from)?;
+        self.store.verify_generation(runtime).await?;
+        Ok(settings)
     }
 
     /// Removes one exact writer's cached connection without affecting its replacement.
