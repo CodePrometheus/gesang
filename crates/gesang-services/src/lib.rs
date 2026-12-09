@@ -2,6 +2,7 @@
 
 mod access;
 mod error;
+mod runtime;
 mod sandbox;
 
 pub use access::{
@@ -9,6 +10,11 @@ pub use access::{
     authentication_interface,
 };
 pub use error::{Error, Result};
+pub use runtime::{
+    ContainerCliExecutor, KubernetesRuntimeClass, KubernetesRuntimeConfig,
+    KubernetesRuntimeProvider, LocalExecutor, LocalExecutorKind, LocalInstanceSpec,
+    LocalInstanceState, LocalRuntimeConfig, LocalRuntimeProvider,
+};
 pub use sandbox::{
     ContainerConnection, ContainerId, ContainerProfile, ContainerRuntime, ContainerState,
     PhysicalContainer, Termination,
