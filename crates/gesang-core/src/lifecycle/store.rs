@@ -271,6 +271,13 @@ impl Store {
         event(&mut tx.coordination(), &updated, json!({})).await?;
         if next == InstancePhase::Ready {
             crate::store::schedule(&mut tx.coordination(), runtime.agent_id, None).await?;
+            query(
+                tx.executor(),
+                "UPDATE gesang_agents SET idle_since=NULL WHERE id=$1 AND idle_since IS NOT NULL",
+            )
+            .bind(runtime.agent_id)
+            .execute()
+            .await?;
         }
         tx.commit().await?;
         Ok(updated)

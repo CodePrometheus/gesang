@@ -13,7 +13,9 @@ mod lifecycle;
 mod pins;
 mod postgres_timestamp;
 mod resources;
+mod schedule;
 mod store;
+mod triggers;
 
 pub use anchor::{Anchor, AnchorHead, PendingAnchor};
 pub use catalog::{CatalogError, CatalogResult, InstalledPlugin, PluginCatalog, ServiceSelection};
@@ -30,11 +32,19 @@ pub use custody::{
 };
 pub use error::{Error, Result};
 pub use host::*;
-pub use kernel::{Kernel, RecoveryLane, RuntimePolicy};
+pub use kernel::{IdleReclaimPolicy, Kernel, RecoveryLane, RuntimePolicy};
 pub use lifecycle::{
     CompletedMigration, InstanceIntent, InstancePhase, InstancePlan, InstancePurpose,
     InstanceRecord, PreparationProgress,
 };
 pub use postgres_timestamp::PostgresTimestamp;
 pub use resources::ResourceBinding;
-pub use store::{CoordinationTransaction, GrantRequirement, PendingCommand, Store, WakeClaim};
+pub use schedule::{CronExpression, ScheduleSpec};
+pub use store::{
+    CoordinationTransaction, GrantRequirement, PendingCommand, ScheduleFire, Store, WakeClaim,
+};
+pub use triggers::{
+    JsonFieldRule, JsonMatchCondition, Schedule, ScheduleDefinition, WebhookFilter, WebhookOutcome,
+    WebhookTrigger, WebhookTriggerDefinition, schedule_fire_request_id, sign_hmac_sha256,
+    verify_hmac_sha256,
+};

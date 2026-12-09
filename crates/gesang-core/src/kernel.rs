@@ -12,9 +12,9 @@ use uuid::Uuid;
 use crate::{
     AdoptionBoundary, Configuration, ConfigurationAccess, ConfigurationCenter, ConfigurationScope,
     CoordinationStore, Dispatch, EngineBridge, EnginePreparation, Error, ExecutionResponse,
-    InstanceObservation, InstancePhase, InstanceProvider, InstancePurpose, Owner,
+    InstanceIntent, InstanceObservation, InstancePhase, InstanceProvider, InstancePurpose, Owner,
     PreparationProgress, PreviousWriter, RequiredAuthority, RequiredCapabilities, Result, Runtime,
-    Store,
+    Schedule, ScheduleDefinition, Store, WebhookTrigger, WebhookTriggerDefinition,
 };
 
 /// The source of a failure while recovering persisted work.
@@ -28,6 +28,10 @@ pub enum RecoveryLane {
     Wake,
     /// A prior execution instance could not be verified retired.
     Retirement,
+    /// A due 7x24 schedule could not be fired.
+    Schedule,
+    /// An idle runtime could not be evaluated or reclaimed.
+    Reclaim,
 }
 
 /// Explicit deployment timing policy; no hidden lease, retry, or history limits are supplied.
@@ -96,6 +100,92 @@ impl Configuration for RuntimePolicy {
             return Err(Error::Forbidden);
         }
         self.validate()
+    }
+}
+
+/// Optional idle scale-to-zero policy published via [`ConfigurationCenter`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IdleReclaimPolicy {
+    /// Continuous inactive duration after which an idle runtime may be reclaimed.
+    #[serde(
+        default,
+        rename = "idleReclaimAfterMs",
+        with = "optional_duration_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idle_reclaim_after: Option<SignedDuration>,
+}
+
+impl IdleReclaimPolicy {
+    /// Rejects nonpositive or sub-millisecond reclamation durations.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(duration) = self.idle_reclaim_after {
+            validate_positive_ms(duration)?;
+        }
+        Ok(())
+    }
+}
+
+impl Configuration for IdleReclaimPolicy {
+    const COMPONENT: &'static str = "host.runtime.idle";
+    const SCHEMA_VERSION: u32 = 1;
+    const ADOPTION_BOUNDARY: AdoptionBoundary = AdoptionBoundary::Live;
+
+    fn validate(
+        &self,
+        scope: &ConfigurationScope,
+        secrets: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if scope != &ConfigurationScope::Deployment || !secrets.is_empty() {
+            return Err(Error::Forbidden);
+        }
+        self.validate()
+    }
+}
+
+fn validate_positive_ms(duration: SignedDuration) -> Result<()> {
+    if duration.as_millis() <= 0
+        || duration.subsec_nanos() % 1_000_000 != 0
+        || Timestamp::now().checked_add(duration).is_err()
+    {
+        return Err(Error::InvalidCommand(
+            "runtime policy durations must be positive exact milliseconds with representable deadlines".into(),
+        ));
+    }
+    Ok(())
+}
+
+mod optional_duration_ms {
+    use jiff::SignedDuration;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<SignedDuration>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            Some(duration) => {
+                let millis =
+                    i64::try_from(duration.as_millis()).map_err(serde::ser::Error::custom)?;
+                if millis == i64::MIN {
+                    return Err(serde::ser::Error::custom("duration is out of range"));
+                }
+                serializer.serialize_some(&millis)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<SignedDuration>, D::Error> {
+        let value = Option::<i64>::deserialize(deserializer)?;
+        match value {
+            Some(i64::MIN) => Err(serde::de::Error::custom("duration is out of range")),
+            Some(millis) => Ok(Some(SignedDuration::from_millis(millis))),
+            None => Ok(None),
+        }
     }
 }
 
@@ -188,6 +278,7 @@ pub struct Kernel<S: CoordinationStore + ?Sized = Store> {
     engine: Arc<dyn EngineBridge>,
     controller_id: Uuid,
     policy: PolicySource,
+    idle_reclaim_after: Option<SignedDuration>,
     admission_locks: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -246,6 +337,36 @@ impl Kernel {
             access,
         )
         .await
+    }
+
+    /// Validates command authorization and creates a durable 7x24 schedule for `agent_id`.
+    pub async fn create_schedule(
+        &self,
+        owner: &Owner,
+        agent_id: Uuid,
+        definition: &ScheduleDefinition,
+    ) -> Result<Schedule> {
+        let requirements = self
+            .engine
+            .authorize_command(&definition.payload, &definition.authorization)?;
+        self.store
+            .create_schedule(owner, agent_id, definition, &requirements)
+            .await
+    }
+
+    /// Validates command authorization and creates a durable HMAC-SHA256 webhook trigger.
+    pub async fn create_webhook_trigger(
+        &self,
+        owner: &Owner,
+        agent_id: Uuid,
+        definition: &WebhookTriggerDefinition,
+    ) -> Result<WebhookTrigger> {
+        let requirements = self
+            .engine
+            .authorize_command(&definition.payload, &definition.authorization)?;
+        self.store
+            .create_webhook_trigger(owner, agent_id, definition, &requirements)
+            .await
     }
 }
 
@@ -306,7 +427,53 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
             engine,
             controller_id,
             policy,
+            idle_reclaim_after: None,
             admission_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Configures continuous idle scale-to-zero reclamation after `duration` of inactivity.
+    pub fn with_idle_reclaim_after(mut self, duration: SignedDuration) -> Result<Self> {
+        validate_positive_ms(duration)?;
+        self.idle_reclaim_after = Some(duration);
+        Ok(self)
+    }
+
+    async fn effective_idle_reclaim_after(&self) -> Result<Option<SignedDuration>> {
+        if self.idle_reclaim_after.is_some() {
+            return Ok(self.idle_reclaim_after);
+        }
+        match &self.policy {
+            PolicySource::Fixed(_) => Ok(None),
+            PolicySource::Published { center, access } => {
+                match center
+                    .current_for_consumer::<IdleReclaimPolicy>(
+                        access,
+                        &ConfigurationScope::Deployment,
+                        self.controller_id,
+                    )
+                    .await
+                {
+                    Ok(revision) => Ok(revision.values.idle_reclaim_after),
+                    Err(Error::NotFound) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn admission_lock(&self, agent_id: Uuid) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self
+            .admission_locks
+            .lock()
+            .map_err(|_| Error::Uncertain("admission coordination is unavailable".into()))?;
+        if let Some(lock) = locks.get(&agent_id).and_then(Weak::upgrade) {
+            Ok(lock)
+        } else {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(agent_id, Arc::downgrade(&lock));
+            Ok(lock)
         }
     }
 
@@ -357,20 +524,7 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
         self.provider
             .capabilities()
             .validate_against(&policy.required_capabilities)?;
-        let admission_lock = {
-            let mut locks = self
-                .admission_locks
-                .lock()
-                .map_err(|_| Error::Uncertain("admission coordination is unavailable".into()))?;
-            if let Some(lock) = locks.get(&agent_id).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(agent_id, Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let admission_lock = self.admission_lock(agent_id).await?;
         let _guard = admission_lock.lock().await;
         let claim = self
             .store
@@ -579,10 +733,12 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
                     if recovery_stopped(&shutdown) {
                         break;
                     }
-                    let (delivery, wake, retirement) = tokio::join!(
+                    let (delivery, wake, retirement, schedule, reclaim) = tokio::join!(
                         self.dispatch_one_with_policy(&policy),
                         self.wake_one_with_policy(&policy),
-                        self.retire_one_with_policy(&policy)
+                        self.retire_one_with_policy(&policy),
+                        self.fire_due_schedule_one(),
+                        self.reclaim_idle_one_with_policy(&policy),
                     );
                     let mut progress = false;
                     let mut failed = false;
@@ -590,6 +746,8 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
                         (RecoveryLane::Delivery, delivery),
                         (RecoveryLane::Wake, wake),
                         (RecoveryLane::Retirement, retirement),
+                        (RecoveryLane::Schedule, schedule),
+                        (RecoveryLane::Reclaim, reclaim),
                     ] {
                         match outcome {
                             Ok(worked) => progress |= worked,
@@ -770,13 +928,124 @@ impl<S: CoordinationStore + ?Sized> Kernel<S> {
         self.store.verify_generation(&runtime).await?;
         self.engine.resume(&runtime).await?;
         let wake = self.engine.wake(&runtime).await?;
+        self.store
+            .record_wake_activity(agent_id, wake.active)
+            .await?;
         let recovery = Timestamp::now() + policy.recovery_interval;
         let next = if wake.active {
             Some(wake.at.map_or(recovery, |at| at.min(recovery)))
         } else {
-            wake.at.map(|at| at.min(recovery))
+            wake.at
         };
         Ok(next)
+    }
+
+    /// Atomically fires at most one due enabled 7x24 schedule and enqueues its wake.
+    pub async fn fire_due_schedule_one(&self) -> Result<bool> {
+        Ok(self.store.fire_due_schedule().await?.is_some())
+    }
+
+    /// Reclaims at most one continuously idle runtime when scale-to-zero is enabled and safe.
+    ///
+    /// Unknown provider activity or failed engine observations never count as idle.
+    pub async fn reclaim_idle_one(&self) -> Result<bool> {
+        let policy = self.runtime_policy().await?;
+        self.reclaim_idle_one_with_policy(&policy).await
+    }
+
+    async fn reclaim_idle_one_with_policy(&self, policy: &RuntimePolicy) -> Result<bool> {
+        let Some(idle_after) = self.effective_idle_reclaim_after().await? else {
+            return Ok(false);
+        };
+        if !self.provider.capabilities().supports_scale_to_zero {
+            return Ok(false);
+        }
+        let safety_window = policy.recovery_interval;
+        let Some(agent_id) = self
+            .store
+            .next_idle_candidate(idle_after, safety_window)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let admission_lock = self.admission_lock(agent_id).await?;
+        let _guard = admission_lock.lock().await;
+
+        if !self
+            .store
+            .is_idle_reclaim_eligible(agent_id, idle_after, safety_window)
+            .await?
+        {
+            return Ok(false);
+        }
+
+        let claim = self
+            .store
+            .claim_runtime(agent_id, self.controller_id, policy.lease)
+            .await?;
+        let Some(intent) = self.store.instance_intent(&claim).await? else {
+            return Ok(false);
+        };
+        if intent.phase != InstancePhase::Ready {
+            return Ok(false);
+        }
+        let Some(runtime) = intent.runtime.as_ref() else {
+            return Ok(false);
+        };
+
+        match self.provider.observe(runtime).await? {
+            InstanceObservation::Stopped => {
+                self.finish_stopped_intent(&intent).await?;
+                self.store.clear_idle(agent_id).await?;
+                Ok(true)
+            }
+            InstanceObservation::Unknown => {
+                Err(Error::Uncertain("runtime liveness is unknown".into()))
+            }
+            InstanceObservation::Live(crate::Activity::Unknown) => {
+                Err(Error::Uncertain("runtime activity is unknown".into()))
+            }
+            InstanceObservation::Live(crate::Activity::Active) => {
+                self.store.clear_idle(agent_id).await?;
+                Ok(false)
+            }
+            InstanceObservation::Live(crate::Activity::Waiting) => {
+                let wake = self.engine.wake(runtime).await?;
+                if wake.active {
+                    self.store.clear_idle(agent_id).await?;
+                    return Ok(false);
+                }
+                if let Some(at) = wake.at {
+                    self.store.schedule(agent_id, at).await?;
+                    if at <= Timestamp::now() + safety_window {
+                        return Ok(false);
+                    }
+                }
+                let draining = self
+                    .store
+                    .transition_instance(&intent, InstancePhase::Draining)
+                    .await?;
+                self.provider.stop(runtime).await?;
+                if self.provider.observe(runtime).await? != InstanceObservation::Stopped {
+                    return Err(Error::FencingRequired);
+                }
+                self.finish_stopped_intent(&draining).await?;
+                self.store.clear_idle(agent_id).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn finish_stopped_intent(&self, intent: &InstanceIntent) -> Result<()> {
+        let stopped_intent = self
+            .store
+            .finish_instance(intent, &PreviousWriter::Terminated(intent.id), None, None)
+            .await?;
+        let mut stopped = stopped_intent.claim.clone();
+        stopped.previous = stopped_intent.runtime.clone().or(stopped.previous);
+        self.store.advance_fenced_generation(&stopped).await?;
+        Ok(())
     }
 
     /// Reads the authenticated owner's goal directly from the execution authority.

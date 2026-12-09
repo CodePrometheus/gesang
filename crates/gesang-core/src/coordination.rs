@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     Admission, AnchorHead, CommandRequirements, InstanceIntent, InstancePhase, InstancePlan, Owner,
-    PendingCommand, PreviousWriter, Result, Runtime, RuntimeClaim, RuntimeRetirement, Store,
-    WakeClaim,
+    PendingCommand, PreviousWriter, Result, Runtime, RuntimeClaim, RuntimeRetirement, ScheduleFire,
+    Store, WakeClaim,
 };
 
 /// Durable coordination operations used by the kernel controller.
@@ -132,6 +132,40 @@ pub trait CoordinationStore: Send + Sync {
 
     /// Settles the exact wake revision without erasing newer work.
     async fn settle_wake(&self, claim: &WakeClaim, next: Option<Timestamp>) -> Result<()>;
+
+    /// Atomically fires at most one due enabled 7x24 schedule.
+    async fn fire_due_schedule(&self) -> Result<Option<ScheduleFire>> {
+        Ok(None)
+    }
+
+    /// Updates continuous idle tracking for an agent based on observed wake activity.
+    async fn record_wake_activity(&self, _agent_id: Uuid, _active: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Clears any continuous idle timestamp for `agent_id`.
+    async fn clear_idle(&self, _agent_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns one candidate agent eligible for idle scale-to-zero reclamation.
+    async fn next_idle_candidate(
+        &self,
+        _idle_after: SignedDuration,
+        _safety_window: SignedDuration,
+    ) -> Result<Option<Uuid>> {
+        Ok(None)
+    }
+
+    /// Re-verifies inside an admission lock that `agent_id` remains eligible for idle reclamation.
+    async fn is_idle_reclaim_eligible(
+        &self,
+        _agent_id: Uuid,
+        _idle_after: SignedDuration,
+        _safety_window: SignedDuration,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -269,5 +303,34 @@ impl CoordinationStore for Store {
 
     async fn settle_wake(&self, claim: &WakeClaim, next: Option<Timestamp>) -> Result<()> {
         Store::settle_wake(self, claim, next).await
+    }
+
+    async fn fire_due_schedule(&self) -> Result<Option<ScheduleFire>> {
+        Store::fire_due_schedule(self).await
+    }
+
+    async fn record_wake_activity(&self, agent_id: Uuid, active: bool) -> Result<()> {
+        Store::record_wake_activity(self, agent_id, active).await
+    }
+
+    async fn clear_idle(&self, agent_id: Uuid) -> Result<()> {
+        Store::clear_idle(self, agent_id).await
+    }
+
+    async fn next_idle_candidate(
+        &self,
+        idle_after: SignedDuration,
+        safety_window: SignedDuration,
+    ) -> Result<Option<Uuid>> {
+        Store::next_idle_candidate(self, idle_after, safety_window).await
+    }
+
+    async fn is_idle_reclaim_eligible(
+        &self,
+        agent_id: Uuid,
+        idle_after: SignedDuration,
+        safety_window: SignedDuration,
+    ) -> Result<bool> {
+        Store::is_idle_reclaim_eligible(self, agent_id, idle_after, safety_window).await
     }
 }

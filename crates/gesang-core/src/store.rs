@@ -1,4 +1,7 @@
 pub(crate) mod database;
+mod triggers;
+
+pub use triggers::ScheduleFire;
 
 use std::{path::Path, sync::Arc};
 
@@ -644,6 +647,7 @@ impl Store {
         {
             return Err(Error::RequestConflict);
         }
+        triggers::clear_idle_in_tx(&mut tx, agent_id).await?;
         schedule(&mut tx.coordination(), agent_id, None).await?;
         let receipt = self.read_receipt(&row)?;
         tx.commit().await?;
@@ -791,6 +795,7 @@ impl Store {
         if let Some(due) = due {
             schedule(&mut tx.coordination(), runtime.agent_id, Some(due)).await?;
         }
+        triggers::set_idle_in_tx(&mut tx, runtime.agent_id, wake.active).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1091,7 +1096,7 @@ pub(crate) fn read_runtime(row: &Row) -> Result<Option<Runtime>> {
     }))
 }
 
-fn read_grant(row: &Row) -> Result<Grant> {
+pub(crate) fn read_grant(row: &Row) -> Result<Grant> {
     let mode = match row.try_get::<&str, _>("mode")? {
         "full_access" => PermissionMode::FullAccess,
         "scoped" => PermissionMode::Scoped,
@@ -1113,7 +1118,7 @@ fn read_grant(row: &Row) -> Result<Grant> {
     })
 }
 
-fn check_scopes(grant: &Grant, scopes: &[CapabilityScope]) -> Result<()> {
+pub(crate) fn check_scopes(grant: &Grant, scopes: &[CapabilityScope]) -> Result<()> {
     if grant.mode == PermissionMode::FullAccess
         || scopes
             .iter()
@@ -1150,7 +1155,7 @@ pub(crate) fn positive_duration(duration: SignedDuration) -> Result<i64> {
         })
 }
 
-fn command_aad(agent_id: Uuid, request_id: Uuid) -> Vec<u8> {
+pub(crate) fn command_aad(agent_id: Uuid, request_id: Uuid) -> Vec<u8> {
     [
         b"gesang:command:v1".as_slice(),
         agent_id.as_bytes(),
