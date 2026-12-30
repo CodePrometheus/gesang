@@ -561,18 +561,43 @@ impl MultiHostState {
         &self,
         headers: &HeaderMap,
     ) -> Result<crate::auth::AuthenticatedCaller, ApiFailure> {
-        authenticate_headers(&*self.authenticator, headers).await
+        if let Ok(caller) = authenticate_headers(&*self.authenticator, headers).await {
+            return Ok(caller);
+        }
+        if let Some(cookie_token) = crate::biometric_auth::extract_cookie_token(headers)
+            && let Ok(Some(session)) = self.store.authenticate_device_token(&cookie_token).await
+        {
+            return Ok(crate::auth::AuthenticatedCaller::owner(session.owner)
+                .with_device_id(session.device_id));
+        }
+        Err(ApiFailure::unauthorized())
     }
 
     pub(crate) async fn authenticate_owner_write(
         &self,
         headers: &HeaderMap,
     ) -> Result<Owner, ApiFailure> {
-        let caller = authenticate_headers(&*self.authenticator, headers).await?;
-        if !caller.scopes.allows_owner_write() {
-            return Err(ApiFailure::forbidden());
+        let has_bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
+        if has_bearer {
+            let caller = authenticate_headers(&*self.authenticator, headers).await?;
+            if !caller.scopes.allows_owner_write() {
+                return Err(ApiFailure::forbidden());
+            }
+            return Ok(caller.owner);
         }
-        Ok(caller.owner)
+        if let Some(cookie_token) = crate::biometric_auth::extract_cookie_token(headers) {
+            crate::biometric_auth::check_csrf_for_cookie_request(headers)?;
+            if let Ok(Some(session)) = self.store.authenticate_device_token(&cookie_token).await {
+                return Ok(session.owner);
+            }
+            if let Ok(caller) = self.authenticator.authenticate(&cookie_token).await {
+                if !caller.scopes.allows_owner_write() {
+                    return Err(ApiFailure::forbidden());
+                }
+                return Ok(caller.owner);
+            }
+        }
+        Err(ApiFailure::unauthorized())
     }
 }
 

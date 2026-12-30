@@ -219,6 +219,55 @@ async fn argon2id_password_login_rate_limit_cookie_and_android_p256_step_up_flow
         .unwrap();
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+    // Pure cookie session (NO Authorization header!) works on GET /v1/nodes and same-origin POST.
+    let cookie_nodes = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/nodes")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_nodes.status(), StatusCode::OK);
+
+    let cookie_enroll_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/nodes/enrollments")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(r#"{"name":"cookie-node","tags":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_enroll_ok.status(), StatusCode::CREATED);
+
+    // Cross-site mutating request authenticated via cookie MUST be rejected with 403 CSRF.
+    let cookie_csrf_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/nodes/enrollments")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from(r#"{"name":"evil-node","tags":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_csrf_blocked.status(), StatusCode::FORBIDDEN);
 
     // 3. Register an Android ECDSA P-256 hardware key (SPKI DER).
     let mut seed = [0u8; 32];

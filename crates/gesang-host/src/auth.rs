@@ -145,16 +145,24 @@ pub trait CallerAuthenticator: std::fmt::Debug + Send + Sync {
     async fn authenticate(&self, bearer_token: &str) -> Result<AuthenticatedCaller, AuthError>;
 }
 
-/// Extracts and verifies the `Authorization: Bearer <token>` header.
+/// Extracts and verifies either `Authorization: Bearer <token>` or the `HttpOnly` session cookie.
 pub(crate) async fn authenticate_headers(
     authenticator: &dyn CallerAuthenticator,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedCaller, ApiFailure> {
-    let token = extract_bearer(headers)?;
-    authenticator
-        .authenticate(token)
-        .await
-        .map_err(ApiFailure::from)
+    if let Ok(token) = extract_bearer(headers) {
+        return authenticator
+            .authenticate(token)
+            .await
+            .map_err(ApiFailure::from);
+    }
+    if let Some(cookie_token) = crate::biometric_auth::extract_cookie_token(headers) {
+        return authenticator
+            .authenticate(&cookie_token)
+            .await
+            .map_err(ApiFailure::from);
+    }
+    Err(ApiFailure::unauthorized())
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Result<&str, ApiFailure> {
