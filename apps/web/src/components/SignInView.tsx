@@ -1,5 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { GesangClient } from "@gesang/sdk";
+
+interface WebAuthnSignalStatic {
+  signalUnknownCredential?: (options: { rpId: string; credentialId: string }) => Promise<void>;
+}
 
 interface SignInViewProps {
   logoSrc: string;
@@ -43,6 +47,7 @@ export function SignInView({
   const [legacyToken, setLegacyToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const webAuthnAbortRef = useRef<AbortController | null>(null);
 
   const normalizedOrigin = () =>
     (baseUrl.trim() || window.location.origin).replace(/\/+$/, "");
@@ -81,10 +86,15 @@ export function SignInView({
       setError("Passkeys are not supported in this browser.");
       return;
     }
+    webAuthnAbortRef.current?.abort();
+    const abortController = new AbortController();
+    webAuthnAbortRef.current = abortController;
     setBusy(true);
     setError(null);
     const origin = normalizedOrigin();
     const client = new GesangClient({ baseUrl: origin });
+    let lastRpId: string | undefined;
+    let lastCredId: string | undefined;
     try {
       const { challengeId, options } = await client.passkeyLoginOptions();
       const pubKey = (options as { publicKey?: Record<string, unknown> }).publicKey ?? options;
@@ -93,7 +103,9 @@ export function SignInView({
           ? base64UrlToBuffer(pubKey.challenge)
           : (pubKey.challenge as ArrayBuffer);
       const rpId = typeof pubKey.rpId === "string" ? pubKey.rpId : undefined;
+      lastRpId = rpId;
       const requestOptions: CredentialRequestOptions = {
+        signal: abortController.signal,
         publicKey: {
           challenge: challengeRaw,
           rpId,
@@ -107,6 +119,7 @@ export function SignInView({
         setError("Passkey verification was canceled.");
         return;
       }
+      lastCredId = cred.id;
       const assertion = cred.response as AuthenticatorAssertionResponse;
       const payload = {
         id: cred.id,
@@ -127,11 +140,20 @@ export function SignInView({
     } catch (err) {
       const status = (err as { status?: number })?.status;
       if (status === 404) {
+        const pkStatic = window.PublicKeyCredential as unknown as WebAuthnSignalStatic;
+        if (pkStatic.signalUnknownCredential && lastRpId && lastCredId) {
+          void pkStatic
+            .signalUnknownCredential({ rpId: lastRpId, credentialId: lastCredId })
+            .catch(() => undefined);
+        }
         setError("This passkey is no longer recognized by the hub.");
       } else {
         setError(err instanceof Error ? err.message : "Passkey sign-in failed.");
       }
     } finally {
+      if (webAuthnAbortRef.current === abortController) {
+        webAuthnAbortRef.current = null;
+      }
       setBusy(false);
     }
   }

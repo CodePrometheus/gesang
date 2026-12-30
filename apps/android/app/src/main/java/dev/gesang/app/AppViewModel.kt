@@ -1630,7 +1630,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         stateFlow.update { it.copy(revokingMemoryIds = it.revokingMemoryIds + memoryId) }
         accountScope.launch {
             try {
-                current.revokeMemory(memoryId)
+                current.revokeMemory(memoryId, stepUpReceipt = null)
                 stateFlow.update { old ->
                     old.copy(
                         memories = old.memories.filterNot { it.memoryId == memoryId },
@@ -1849,6 +1849,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                             freeText = freeText?.takeIf { it.isNotBlank() },
                             approved = approved,
                             reason = reason,
+                            stepUpReceipt = null,
                         )
                 ) {
                     is DecisionResolveOutcome.Settled -> {
@@ -2047,7 +2048,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         stateFlow.update { it.copy(revokingNodeId = nodeId) }
         accountScope.launch {
             try {
-                current.revokeNode(nodeId)
+                current.revokeNode(nodeId, stepUpReceipt = null)
                 stateFlow.update { old ->
                     old.copy(
                         revokingNodeId = null,
@@ -2134,6 +2135,145 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                 stateFlow.update {
                     it.copy(otaDownloading = false, otaMessageRes = R.string.ota_update_failed)
                 }
+            }
+        }
+    }
+
+    fun signInWithPassword(password: String) {
+        val endpoint = stateFlow.value.endpoint.trim().trimEnd('/')
+        if (endpoint.isEmpty() || password.isEmpty()) return
+        stateFlow.update { it.copy(busy = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val session =
+                    dev.gesang.nativeclient.loginWithPassword(
+                        endpoint = endpoint,
+                        password = password,
+                        deviceName = android.os.Build.MODEL ?: "android",
+                    )
+                val tokenSet =
+                    TokenSet(
+                        accessToken = session.accessToken,
+                        refreshToken = null,
+                        expiresAtMs = null,
+                    )
+                storage.saveToken(endpoint, session.ownerId, tokenSet)
+                account = Account(endpoint = endpoint, ownerId = session.ownerId)
+                stateFlow.update { it.copy(busy = false, error = null) }
+                refresh()
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                stateFlow.update { it.copy(busy = false) }
+                report(failure, R.string.error_authentication)
+            }
+        }
+    }
+
+    fun signInWithFingerprint(context: android.content.Context) {
+        val endpoint = stateFlow.value.endpoint.trim().trimEnd('/')
+        val activity = context as? androidx.fragment.app.FragmentActivity ?: return
+        val keyId = dev.gesang.app.platform.BiometricKeyManager.KEY_ALIAS
+        if (!dev.gesang.app.platform.BiometricKeyManager.hasEnrolledKey() || endpoint.isEmpty()) {
+            return
+        }
+        stateFlow.update { it.copy(busy = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val challenge =
+                    dev.gesang.nativeclient.requestAndroidLoginChallenge(
+                        endpoint = endpoint,
+                        keyId = keyId,
+                    )
+                val signature = dev.gesang.app.platform.BiometricKeyManager.prepareSignature()
+                val promptInfo =
+                    androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(context.getString(R.string.auth_biometrics_prompt_title))
+                        .setSubtitle(context.getString(R.string.auth_biometrics_prompt_subtitle))
+                        .setNegativeButtonText(context.getString(R.string.auth_biometrics_cancel))
+                        .build()
+                val prompt =
+                    androidx.biometric.BiometricPrompt(
+                        activity,
+                        androidx.core.content.ContextCompat.getMainExecutor(context),
+                        object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(
+                                result: androidx.biometric.BiometricPrompt.AuthenticationResult
+                            ) {
+                                val sigObj = result.cryptoObject?.signature ?: return
+                                val payload =
+                                    android.util.Base64.decode(
+                                        challenge.challengeB64,
+                                        android.util.Base64.DEFAULT,
+                                    )
+                                val sigB64 =
+                                    dev.gesang.app.platform.BiometricKeyManager.signMessage(
+                                        sigObj,
+                                        payload,
+                                    )
+                                viewModelScope.launch {
+                                    try {
+                                        val outcome =
+                                            dev.gesang.nativeclient.verifyAndroidBiometricChallenge(
+                                                endpoint = endpoint,
+                                                challengeId = challenge.challengeId,
+                                                keyId = keyId,
+                                                purpose = "login",
+                                                signatureDerB64 = sigB64,
+                                            )
+                                        val accessToken = outcome.accessToken ?: throw IllegalStateException()
+                                        storage.saveToken(
+                                            endpoint,
+                                            "owner",
+                                            TokenSet(
+                                                accessToken = accessToken,
+                                                refreshToken = null,
+                                                expiresAtMs = null,
+                                            ),
+                                        )
+                                        stateFlow.update { it.copy(busy = false, error = null) }
+                                        refresh()
+                                    } catch (failure: Exception) {
+                                        if (failure is CancellationException) throw failure
+                                        stateFlow.update { it.copy(busy = false) }
+                                        report(failure, R.string.auth_biometrics_failed)
+                                    }
+                                }
+                            }
+
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                stateFlow.update {
+                                    it.copy(busy = false, error = R.string.auth_biometrics_failed)
+                                }
+                            }
+                        },
+                    )
+                prompt.authenticate(
+                    promptInfo,
+                    androidx.biometric.BiometricPrompt.CryptoObject(signature),
+                )
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                stateFlow.update { it.copy(busy = false) }
+                report(failure, R.string.auth_biometrics_failed)
+            }
+        }
+    }
+
+    fun enrollFingerprintKey(context: android.content.Context) {
+        val current = client ?: return
+        val deviceName = android.os.Build.MODEL ?: "android"
+        accountScope.launch {
+            try {
+                val publicKeyDerB64 =
+                    dev.gesang.app.platform.BiometricKeyManager.generateKeyPair()
+                current.registerAndroidBiometricKey(
+                    keyId = dev.gesang.app.platform.BiometricKeyManager.KEY_ALIAS,
+                    publicKeyDerB64 = publicKeyDerB64,
+                    deviceName = deviceName,
+                )
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                report(failure, R.string.auth_biometrics_failed)
             }
         }
     }

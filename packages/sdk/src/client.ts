@@ -896,6 +896,23 @@ export class GesangClient {
     await this.requestEmpty("POST", "/v1/auth/logout", { signal });
   }
 
+  async changePassword(
+    newPassword: string,
+    options?: { currentPassword?: string; stepUpReceipt?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    const headers: Record<string, string> = {};
+    if (options?.stepUpReceipt) headers["X-Gesang-Step-Up"] = options.stepUpReceipt;
+    return this.requestJson<{ ok: boolean }>("POST", "/v1/auth/change-password", {
+      body: {
+        currentPassword: options?.currentPassword,
+        newPassword,
+      },
+      headers,
+      signal,
+    });
+  }
+
   async listPasskeys(signal?: AbortSignal): Promise<PasskeySummary[]> {
     return this.requestJson<PasskeySummary[]>("GET", "/v1/auth/passkeys", { signal });
   }

@@ -34,6 +34,12 @@ pub enum ClientError {
     #[error("The server returned an invalid response.")]
     /// A response violates the supported public contract.
     InvalidResponse,
+    #[error("Biometric verification is required for this action: {action_scope}")]
+    /// The server returned HTTP 428 requiring a single-use step-up receipt.
+    StepUpRequired {
+        /// High-risk action scope bound to the step-up verification.
+        action_scope: String,
+    },
     #[error("The server rejected the operation: {code}")]
     /// A public server error code identifies an explicitly rejected operation.
     Rejected {

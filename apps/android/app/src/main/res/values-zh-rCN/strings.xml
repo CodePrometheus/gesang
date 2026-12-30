@@ -262,4 +262,15 @@
     <string name="ota_update_downloading">正在下载并校验…</string>
     <string name="ota_update_install_permission">请在系统设置中允许 Gesang 安装更新包，返回后再次点击更新。</string>
     <string name="ota_update_failed">更新包校验未通过，已保留当前版本。</string>
+    <string name="auth_password_label">主密码</string>
+    <string name="auth_password_show">显示</string>
+    <string name="auth_password_hide">隐藏</string>
+    <string name="auth_sign_in_password">使用主密码登录</string>
+    <string name="auth_sign_in_fingerprint">使用指纹登录</string>
+    <string name="auth_enable_biometrics">启用指纹登录与高危审批</string>
+    <string name="auth_biometrics_enrolled">当前设备已绑定指纹硬件密钥</string>
+    <string name="auth_biometrics_prompt_title">验证指纹</string>
+    <string name="auth_biometrics_prompt_subtitle">请验证身份以解锁 Gesang Hub</string>
+    <string name="auth_biometrics_cancel">取消</string>
+    <string name="auth_biometrics_failed">指纹验证失败。</string>
 </resources>

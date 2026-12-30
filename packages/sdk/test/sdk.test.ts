@@ -986,3 +986,46 @@ test("streamHubEvents resumes Last-Event-ID and invokes onReset callback", async
   assert.equal(events[0]?.kind, "decision.created");
   assert.equal(events[1]?.kind, "reset");
 });
+
+test("streamHubEvents omits Authorization header and sends credentials include for cookie sessions", async () => {
+  let seenAuth: string | null = "UNSET";
+  let seenCredentials: RequestCredentials | undefined;
+  const controller = new AbortController();
+
+  const fakeFetch: typeof globalThis.fetch = async (_input, init) => {
+    const hdrs = new Headers(init?.headers);
+    seenAuth = hdrs.get("Authorization");
+    seenCredentials = init?.credentials;
+    const encoder = new TextEncoder();
+    const payload = `id: boot1:1\nevent: node.updated\ndata: {"id":"boot1:1","kind":"node.updated","nodeId":"n1","data":{"nodeId":"n1"}}\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(encoder.encode(payload));
+          stream.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  };
+
+  const client = new GesangClient({
+    baseUrl: "http://127.0.0.1:8787",
+    token: "",
+    fetch: fakeFetch,
+  });
+
+  const events = [];
+  for await (const ev of client.streamHubEvents({
+    signal: controller.signal,
+    reconnect: false,
+  })) {
+    events.push(ev);
+    controller.abort();
+  }
+
+  assert.equal(seenAuth, null);
+  assert.equal(seenCredentials, "include");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.kind, "node.updated");
+});

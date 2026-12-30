@@ -31,7 +31,7 @@ pub use hub::{
     DecisionStatusView, HubEventKindView, HubEventView, HubObservation, NodeCommandAcceptedView,
     NodeOsView, NodeStatusView, NodeView, PasswordLoginSession, RemoteSessionMessageView,
     RemoteSessionStatusView, RemoteSessionView, SessionAdapterView, login_with_password,
-    verify_android_biometric_challenge,
+    request_android_login_challenge, verify_android_biometric_challenge,
 };
 pub use learning::{
     LearningAction, LearningChange, LearningCorrection, LearningHeld, LearningSettingsChange,

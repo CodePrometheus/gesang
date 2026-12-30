@@ -289,6 +289,23 @@ internal fun SettingsScreen(
                 }
             }
 
+            item {
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val enrolled = remember {
+                    runCatching { dev.gesang.app.platform.BiometricKeyManager.hasEnrolledKey() }
+                        .getOrDefault(false)
+                }
+                SettingsSection(title = stringResource(R.string.auth_enable_biometrics)) {
+                    SettingsRow(
+                        title = stringResource(R.string.auth_enable_biometrics),
+                        subtitle =
+                            if (enrolled) stringResource(R.string.auth_biometrics_enrolled)
+                            else null,
+                        onClick = { model.enrollFingerprintKey(context) },
+                    )
+                }
+            }
+
             item { Spacer(Modifier.height(16.dp)) }
         }
     }

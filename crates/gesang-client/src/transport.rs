@@ -463,6 +463,18 @@ pub(crate) async fn check_response(
         StatusCode::FORBIDDEN => Err(ClientError::PermissionDenied),
         StatusCode::NOT_FOUND => Err(ClientError::NotFound),
         StatusCode::CONFLICT => Err(ClientError::Conflict),
+        StatusCode::PRECONDITION_REQUIRED => {
+            let val: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|_| ClientError::InvalidResponse)?;
+            let action_scope = val
+                .get("actionScope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("security_settings")
+                .to_owned();
+            Err(ClientError::StepUpRequired { action_scope })
+        }
         _ => {
             let problem = response
                 .json::<ApiProblem>()

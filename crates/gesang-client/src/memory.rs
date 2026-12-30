@@ -322,12 +322,19 @@ impl Client {
     }
 
     /// Immediately revokes an owner's memory entry.
-    pub async fn revoke_memory(&self, memory_id: String) -> Result<MemoryRecordView, ClientError> {
+    pub async fn revoke_memory(
+        &self,
+        memory_id: String,
+        step_up_receipt: Option<String>,
+    ) -> Result<MemoryRecordView, ClientError> {
         let id = checked_id(&memory_id, "memoryId")?;
         let id_str = id.to_string();
         let url = self.url(&["v1", "memory", &id_str, "revoke"])?;
-        let response = self
-            .request(Method::POST, url)
+        let mut req = self.request(Method::POST, url);
+        if let Some(receipt) = step_up_receipt.filter(|s| !s.is_empty()) {
+            req = req.header("X-Gesang-Step-Up", receipt);
+        }
+        let response = req
             .send()
             .await
             .map_err(|_| ClientError::ConnectionUnavailable)?;

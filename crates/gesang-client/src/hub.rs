@@ -634,6 +634,43 @@ pub async fn login_with_password(
     })
 }
 
+/// Requests an unauthenticated Android Keystore P-256 login challenge before creating a `Client`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn request_android_login_challenge(
+    endpoint: String,
+    key_id: String,
+) -> Result<AndroidBiometricChallenge, ClientError> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/auth/android-keys/challenge");
+    let client = reqwest::Client::new();
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "keyId": key_id,
+            "purpose": "login",
+        }))
+        .send()
+        .await
+        .map_err(|_| ClientError::ConnectionUnavailable)?;
+    let response = check_response(response).await?;
+    let val: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    Ok(AndroidBiometricChallenge {
+        challenge_id: val
+            .get("challengeId")
+            .and_then(|v| v.as_str())
+            .ok_or(ClientError::InvalidResponse)?
+            .to_owned(),
+        challenge_b64: val
+            .get("challengeB64")
+            .and_then(|v| v.as_str())
+            .ok_or(ClientError::InvalidResponse)?
+            .to_owned(),
+    })
+}
+
 /// Verifies an Android Keystore ECDSA P-256 signature for biometric login or high-risk step-up.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn verify_android_biometric_challenge(
@@ -853,10 +890,17 @@ impl Client {
     }
 
     /// Immediately revokes a host node and disconnects any active WebSocket tunnel.
-    pub async fn revoke_node(&self, node_id: String) -> Result<(), ClientError> {
+    pub async fn revoke_node(
+        &self,
+        node_id: String,
+        step_up_receipt: Option<String>,
+    ) -> Result<(), ClientError> {
         checked_id(&node_id, "nodeId")?;
-        let response = self
-            .request(Method::DELETE, self.url(&["v1", "nodes", &node_id])?)
+        let mut req = self.request(Method::DELETE, self.url(&["v1", "nodes", &node_id])?);
+        if let Some(receipt) = step_up_receipt.filter(|s| !s.is_empty()) {
+            req = req.header("X-Gesang-Step-Up", receipt);
+        }
+        let response = req
             .send()
             .await
             .map_err(|_| ClientError::ConnectionUnavailable)?;
@@ -1045,6 +1089,7 @@ impl Client {
     }
 
     /// Resolves a decision card, handling both `200 OK` (settled) and `202 Accepted` (dispatched).
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_decision(
         &self,
         decision_id: String,
@@ -1053,6 +1098,7 @@ impl Client {
         free_text: Option<String>,
         approved: Option<bool>,
         reason: Option<String>,
+        step_up_receipt: Option<String>,
     ) -> Result<DecisionResolveOutcome, ClientError> {
         checked_id(&decision_id, "decisionId")?;
         let request_uuid = checked_id(&request_id, "requestId")?;
@@ -1064,9 +1110,11 @@ impl Client {
             reason,
         };
         let url = self.url(&["v1", "decisions", &decision_id, "resolve"])?;
-        let response = self
-            .request(Method::POST, url)
-            .json(&body)
+        let mut req = self.request(Method::POST, url).json(&body);
+        if let Some(receipt) = step_up_receipt.filter(|s| !s.is_empty()) {
+            req = req.header("X-Gesang-Step-Up", receipt);
+        }
+        let response = req
             .send()
             .await
             .map_err(|_| ClientError::ConnectionUnavailable)?;

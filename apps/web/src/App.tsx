@@ -116,14 +116,19 @@ export function App() {
   const [cookieAuthenticated, setCookieAuthenticated] = useState(false);
 
   const hubRefreshTimer = useRef<number | null>(null);
+  const stepUpAbortRef = useRef<AbortController | null>(null);
 
   const connected = (cookieAuthenticated || token.trim().length > 0) && !switchingHub;
   const performPasskeyStepUp = useCallback(
     async (actionScope: string): Promise<string> => {
+      stepUpAbortRef.current?.abort();
+      const abortController = new AbortController();
+      stepUpAbortRef.current = abortController;
       const origin = (baseUrl || window.location.origin).replace(/\/+$/, "");
       const probe = new GesangClient({ baseUrl: origin, token: token.trim() || undefined });
       const { challengeId, options } = await probe.passkeyReauthOptions(actionScope);
       const pubKey = (options as { publicKey?: Record<string, unknown> }).publicKey ?? options;
+      const rpId = typeof pubKey.rpId === "string" ? pubKey.rpId : undefined;
       const toBuf = (b64u: string): ArrayBuffer => {
         const padded = b64u.replace(/-/g, "+").replace(/_/g, "/");
         const bin = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, "="));
@@ -140,34 +145,55 @@ export function App() {
       const allowRaw = Array.isArray(pubKey.allowCredentials)
         ? (pubKey.allowCredentials as Array<{ id: string; type: PublicKeyCredentialType }>)
         : [];
-      const cred = (await navigator.credentials.get({
-        publicKey: {
-          challenge: toBuf(String(pubKey.challenge)),
-          rpId: typeof pubKey.rpId === "string" ? pubKey.rpId : undefined,
-          allowCredentials: allowRaw.map((c) => ({
-            type: c.type,
-            id: toBuf(c.id),
-          })),
-          userVerification: "preferred",
-          timeout: 60_000,
-        },
-      })) as PublicKeyCredential | null;
-      if (!cred) {
-        throw new Error("Biometric verification was canceled.");
+      let cred: PublicKeyCredential | null = null;
+      try {
+        cred = (await navigator.credentials.get({
+          signal: abortController.signal,
+          publicKey: {
+            challenge: toBuf(String(pubKey.challenge)),
+            rpId,
+            allowCredentials: allowRaw.map((c) => ({
+              type: c.type,
+              id: toBuf(c.id),
+            })),
+            userVerification: "preferred",
+            timeout: 60_000,
+          },
+        })) as PublicKeyCredential | null;
+        if (!cred) {
+          throw new Error("Biometric verification was canceled.");
+        }
+        const assertion = cred.response as AuthenticatorAssertionResponse;
+        const res = await probe.passkeyReauthVerify(challengeId, {
+          id: cred.id,
+          rawId: toB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            authenticatorData: toB64u(assertion.authenticatorData),
+            clientDataJSON: toB64u(assertion.clientDataJSON),
+            signature: toB64u(assertion.signature),
+            userHandle: assertion.userHandle ? toB64u(assertion.userHandle) : null,
+          },
+        });
+        return res.stepUpReceipt;
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 404 && rpId && cred) {
+          const pkStatic = window.PublicKeyCredential as unknown as {
+            signalUnknownCredential?: (opts: { rpId: string; credentialId: string }) => Promise<void>;
+          };
+          if (pkStatic?.signalUnknownCredential) {
+            void pkStatic
+              .signalUnknownCredential({ rpId, credentialId: cred.id })
+              .catch(() => undefined);
+          }
+        }
+        throw err;
+      } finally {
+        if (stepUpAbortRef.current === abortController) {
+          stepUpAbortRef.current = null;
+        }
       }
-      const assertion = cred.response as AuthenticatorAssertionResponse;
-      const res = await probe.passkeyReauthVerify(challengeId, {
-        id: cred.id,
-        rawId: toB64u(cred.rawId),
-        type: cred.type,
-        response: {
-          authenticatorData: toB64u(assertion.authenticatorData),
-          clientDataJSON: toB64u(assertion.clientDataJSON),
-          signature: toB64u(assertion.signature),
-          userHandle: assertion.userHandle ? toB64u(assertion.userHandle) : null,
-        },
-      });
-      return res.stepUpReceipt;
     },
     [baseUrl, token],
   );

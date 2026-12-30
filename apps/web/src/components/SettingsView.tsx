@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AndroidKeySummary,
   GesangClient,
@@ -8,6 +8,11 @@ import type {
 } from "@gesang/sdk";
 import { formatRelativeTime, type ThemePreference } from "../state/storage.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
+
+interface WebAuthnCapabilitiesStatic {
+  getClientCapabilities?: () => Promise<Record<string, boolean>>;
+  signalUnknownCredential?: (options: { rpId: string; credentialId: string }) => Promise<void>;
+}
 
 interface SettingsViewProps {
   client: GesangClient;
@@ -44,7 +49,18 @@ export function SettingsView({
   const [upgradingAll, setUpgradingAll] = useState(false);
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
   const [androidKeys, setAndroidKeys] = useState<AndroidKeySummary[]>([]);
+  const [passkeySupported, setPasskeySupported] = useState<boolean>(
+    typeof window !== "undefined" && Boolean(window.PublicKeyCredential),
+  );
   const [addingPasskey, setAddingPasskey] = useState(false);
+  const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const passkeyAbortRef = useRef<AbortController | null>(null);
+  const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -55,15 +71,48 @@ export function SettingsView({
       setPasskeys(pks);
       setAndroidKeys(aks);
     });
+    const pkStatic = (typeof window !== "undefined"
+      ? window.PublicKeyCredential
+      : undefined) as unknown as WebAuthnCapabilitiesStatic | undefined;
+    if (!pkStatic) {
+      setPasskeySupported(false);
+    } else if (typeof pkStatic.getClientCapabilities === "function") {
+      void pkStatic
+        .getClientCapabilities()
+        .then((caps) => {
+          const supported =
+            caps.passkeyPlatformAuthenticator !== false &&
+            caps.userVerifyingPlatformAuthenticator !== false;
+          setPasskeySupported(supported);
+        })
+        .catch(() => {
+          setPasskeySupported(true);
+        });
+    }
   }, [client]);
+
+  useEffect(() => {
+    const dlg = passwordDialogRef.current;
+    if (!dlg) return;
+    if (passwordDialogOpen && !dlg.open) {
+      dlg.showModal();
+    } else if (!passwordDialogOpen && dlg.open) {
+      dlg.close();
+    }
+  }, [passwordDialogOpen]);
 
   async function handleAddPasskey() {
     if (!window.PublicKeyCredential) {
       setError("Passkeys are not supported in this browser.");
       return;
     }
+    passkeyAbortRef.current?.abort();
+    const abortController = new AbortController();
+    passkeyAbortRef.current = abortController;
     setAddingPasskey(true);
     setError(null);
+    let lastRpId: string | undefined;
+    let lastCredId: string | undefined;
     try {
       const { challengeId, options } = await client.passkeyRegisterOptions();
       const pubKey = (options as { publicKey?: Record<string, unknown> }).publicKey ?? options;
@@ -82,11 +131,13 @@ export function SettingsView({
       };
       const userObj = (pubKey.user ?? {}) as Record<string, unknown>;
       const rpObj = (pubKey.rp ?? {}) as Record<string, unknown>;
+      lastRpId = typeof rpObj.id === "string" ? rpObj.id : undefined;
       const cred = (await navigator.credentials.create({
+        signal: abortController.signal,
         publicKey: {
           challenge: toBuf(String(pubKey.challenge)),
           rp: {
-            id: typeof rpObj.id === "string" ? rpObj.id : undefined,
+            id: lastRpId,
             name: typeof rpObj.name === "string" ? rpObj.name : "Gesang",
           },
           user: {
@@ -103,6 +154,7 @@ export function SettingsView({
         },
       })) as PublicKeyCredential | null;
       if (!cred) return;
+      lastCredId = cred.id;
       const att = cred.response as AuthenticatorAttestationResponse;
       await client.passkeyRegisterVerify(
         challengeId,
@@ -120,9 +172,48 @@ export function SettingsView({
       onAnnounce("Passkey registered.");
       setPasskeys(await client.listPasskeys());
     } catch (err) {
+      const pkStatic = window.PublicKeyCredential as unknown as WebAuthnCapabilitiesStatic;
+      if (pkStatic.signalUnknownCredential && lastRpId && lastCredId) {
+        void pkStatic
+          .signalUnknownCredential({ rpId: lastRpId, credentialId: lastCredId })
+          .catch(() => undefined);
+      }
       setError(err instanceof Error ? err.message : "Failed to register passkey.");
     } finally {
+      if (passkeyAbortRef.current === abortController) {
+        passkeyAbortRef.current = null;
+      }
       setAddingPasskey(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newPassword) {
+      setPasswordError("New master password is required.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("New passwords do not match.");
+      return;
+    }
+    setChangingPassword(true);
+    setPasswordError(null);
+    try {
+      await client.changePassword(newPassword, {
+        currentPassword: currentPassword || undefined,
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordDialogOpen(false);
+      onAnnounce("Master password updated.");
+    } catch (err) {
+      setPasswordError(
+        err instanceof Error ? err.message : "Failed to update master password.",
+      );
+    } finally {
+      setChangingPassword(false);
     }
   }
 
@@ -343,14 +434,28 @@ export function SettingsView({
         <section className="card">
           <div className="row-between mb-2">
             <h2 className="card-title">Security &amp; biometrics</h2>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={addingPasskey}
-              onClick={() => void handleAddPasskey()}
-            >
-              {addingPasskey ? "Waiting..." : "Add Passkey"}
-            </button>
+            <div className="row-gap">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setPasswordError(null);
+                  setPasswordDialogOpen(true);
+                }}
+              >
+                Change master password
+              </button>
+              {passkeySupported && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={addingPasskey}
+                  onClick={() => void handleAddPasskey()}
+                >
+                  {addingPasskey ? "Waiting..." : "Add Passkey"}
+                </button>
+              )}
+            </div>
           </div>
           <p className="muted text-xs mb-3">
             High-risk approvals (freezing specs, approving rules, upgrading or revoking hosts,
@@ -456,6 +561,75 @@ export function SettingsView({
         }}
         onCancel={() => setSignOutOpen(false)}
       />
+
+      <dialog
+        ref={passwordDialogRef}
+        className="dialog"
+        aria-labelledby="change-password-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setPasswordDialogOpen(false);
+        }}
+      >
+        <form className="dialog-form" onSubmit={(e) => void handleChangePassword(e)}>
+          <h2 id="change-password-title" className="card-title">
+            Change master password
+          </h2>
+          {passwordError && (
+            <div className="callout callout-err" role="alert">
+              {passwordError}
+            </div>
+          )}
+          <div className="field">
+            <label htmlFor="current-master-password">Current password (if no passkey)</label>
+            <input
+              id="current-master-password"
+              type="password"
+              className="input"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="new-master-password">New master password</label>
+            <input
+              id="new-master-password"
+              type="password"
+              className="input"
+              autoComplete="new-password"
+              required
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="confirm-master-password">Confirm new password</label>
+            <input
+              id="confirm-master-password"
+              type="password"
+              className="input"
+              autoComplete="new-password"
+              required
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+          </div>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPasswordDialogOpen(false)}
+              disabled={changingPassword}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={changingPassword}>
+              {changingPassword ? "Saving..." : "Save password"}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 }

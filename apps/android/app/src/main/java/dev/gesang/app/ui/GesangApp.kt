@@ -482,13 +482,45 @@ private fun ConnectScreen(state: AppState, model: AppViewModel) {
                 label = { Text(stringResource(R.string.server_address)) },
                 placeholder = { Text(stringResource(R.string.server_hint)) },
                 keyboardOptions =
-                    KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                    KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                singleLine = true,
+                enabled = !state.busy,
+                shape = RoundedCornerShape(12.dp),
+            )
+            var masterPassword by rememberSaveable { mutableStateOf("") }
+            var showPassword by rememberSaveable { mutableStateOf(false) }
+            val hasBioKey = remember { runCatching { dev.gesang.app.platform.BiometricKeyManager.hasEnrolledKey() }.getOrDefault(false) }
+            val context = LocalContext.current
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = masterPassword,
+                onValueChange = { masterPassword = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.auth_password_label)) },
+                visualTransformation =
+                    if (showPassword) androidx.compose.ui.text.input.VisualTransformation.None
+                    else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(onClick = { showPassword = !showPassword }) {
+                        Text(
+                            stringResource(
+                                if (showPassword) R.string.auth_password_hide
+                                else R.string.auth_password_show
+                            )
+                        )
+                    }
+                },
+                keyboardOptions =
+                    KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
                 keyboardActions =
                     KeyboardActions(
-                        onGo = {
-                            if (!state.busy) {
+                        onDone = {
+                            if (!state.busy && state.endpoint.isNotBlank() && masterPassword.isNotEmpty()) {
                                 keyboard?.hide()
-                                model.beginSignIn()
+                                model.signInWithPassword(masterPassword)
                             }
                         }
                     ),
@@ -497,14 +529,14 @@ private fun ConnectScreen(state: AppState, model: AppViewModel) {
                 shape = RoundedCornerShape(12.dp),
             )
             state.error?.let { InlineError(it) }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
             Button(
                 onClick = {
                     keyboard?.hide()
-                    model.beginSignIn()
+                    model.signInWithPassword(masterPassword)
                 },
-                enabled = state.endpoint.isNotBlank() && !state.busy,
-                modifier = Modifier.heightIn(min = 48.dp),
+                enabled = state.endpoint.isNotBlank() && masterPassword.isNotEmpty() && !state.busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) {
                 if (state.busy)
                     CircularProgressIndicator(
@@ -512,7 +544,20 @@ private fun ConnectScreen(state: AppState, model: AppViewModel) {
                         color = MaterialTheme.colorScheme.onPrimary,
                         strokeWidth = 2.dp,
                     )
-                else Text(stringResource(R.string.connect_action))
+                else Text(stringResource(R.string.auth_sign_in_password))
+            }
+            if (hasBioKey) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        keyboard?.hide()
+                        model.signInWithFingerprint(context)
+                    },
+                    enabled = state.endpoint.isNotBlank() && !state.busy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.auth_sign_in_fingerprint))
+                }
             }
         }
     }
