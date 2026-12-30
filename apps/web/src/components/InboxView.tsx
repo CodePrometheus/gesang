@@ -56,11 +56,19 @@ function winnerLabel(winner: string): string {
   }
 }
 
-function shouldShowSessionTag(sessionId: string): boolean {
-  if (!sessionId) return false;
-  if (sessionId === "memory-hub") return false;
-  if (sessionId.startsWith("orca-item:")) return false;
-  return true;
+const RAW_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatSessionLabel(sessionId: string): string | null {
+  if (!sessionId) return null;
+  if (sessionId === "memory-hub") return null;
+  if (sessionId.startsWith("orca-item:") || sessionId.startsWith("orca:item:")) return null;
+  if (sessionId.startsWith("council-")) return "Spec review";
+  if (sessionId === "transcript-distill") return "Session review";
+  if (RAW_UUID_RE.test(sessionId)) return null;
+  if (sessionId.includes("-") && sessionId.length >= 24 && /[0-9a-f]{8}/i.test(sessionId)) {
+    return null;
+  }
+  return sessionId;
 }
 
 function statusTagClass(status: DecisionCardView["status"]): string {
@@ -92,7 +100,11 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function extractStructuredDetail(detail: unknown, summary: string): StructuredDetail {
+function extractStructuredDetail(
+  detail: unknown,
+  summary: string,
+  title: string,
+): StructuredDetail {
   const empty: StructuredDetail = {
     command: null,
     context: null,
@@ -105,15 +117,28 @@ function extractStructuredDetail(detail: unknown, summary: string): StructuredDe
   if (!detail || typeof detail !== "object") return empty;
   const record = detail as Record<string, unknown>;
   const summaryTrimmed = summary.trim();
+  const titleTrimmed = title.trim();
 
   const command = asNonEmptyString(record.command) ?? asNonEmptyString(record.commandPreview);
   const rawContext =
     asNonEmptyString(record.context) ?? asNonEmptyString(record.questionText);
-  const context = rawContext && rawContext !== summaryTrimmed ? rawContext : null;
+  const context =
+    rawContext &&
+    rawContext !== summaryTrimmed &&
+    rawContext !== titleTrimmed &&
+    !titleTrimmed.includes(rawContext) &&
+    !summaryTrimmed.includes(rawContext)
+      ? rawContext
+      : null;
 
   const rawBody = asNonEmptyString(record.body);
   const proseBody =
-    rawBody && rawBody !== summaryTrimmed && rawBody !== rawContext ? rawBody : null;
+    rawBody &&
+    rawBody !== summaryTrimmed &&
+    rawBody !== rawContext &&
+    !titleTrimmed.includes(rawBody)
+      ? rawBody
+      : null;
 
   const doneMeans = asNonEmptyString(record.doneMeans);
   const cwd = asNonEmptyString(record.cwd);
@@ -401,7 +426,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
       ) : (
         <div className="card-stack">
           {visible.map((card) => {
-            const detail = extractStructuredDetail(card.detail, card.summary);
+            const detail = extractStructuredDetail(card.detail, card.summary, card.title);
+            const sessionLabel = formatSessionLabel(card.sessionId);
             const snippet = detail.command;
             const isLong =
               snippet !== null && (snippet.length > 180 || snippet.split("\n").length > 6);
@@ -423,9 +449,7 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                   <span>{decisionKindLabel(card.kind)}</span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular">{formatRelativeTime(card.createdAt)}</span>
-                  {shouldShowSessionTag(card.sessionId) && (
-                    <span className="tag mono">{card.sessionId}</span>
-                  )}
+                  {sessionLabel && <span className="tag">{sessionLabel}</span>}
                   {card.status !== "pending" && (
                     <span className={statusTagClass(card.status)}>
                       {decisionStatusLabel(card.status)}

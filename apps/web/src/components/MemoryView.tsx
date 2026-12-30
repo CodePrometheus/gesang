@@ -24,6 +24,19 @@ interface MemoryViewProps {
 
 type MemorySegment = "rules" | "lineage";
 
+function lineageStageLabel(kind: LineageDocKind): string {
+  switch (kind) {
+    case "idea":
+      return "Idea";
+    case "spec":
+      return "Spec";
+    case "plan":
+      return "Plan";
+    case "pr":
+      return "Release / PR";
+  }
+}
+
 function memoryCategoryLabel(category: MemoryCategory): string {
   switch (category) {
     case "rule":
@@ -504,9 +517,13 @@ export function MemoryView({
                         </span>
                         {doc.drifted && <span className="tag tag-warn">Drifted</span>}
                       </span>
-                      <span className="muted text-xs mono">
-                        {doc.kind} · {doc.slug} · r{doc.revision}
-                        {doc.parentPinnedRevision ? ` <- r${doc.parentPinnedRevision}` : ""}
+                      <span className="muted text-xs">
+                        {lineageStageLabel(doc.kind)} · Rev {doc.revision}
+                        {doc.parentDocId
+                          ? doc.drifted
+                            ? " · Parent updated"
+                            : " · Synced"
+                          : ""}
                       </span>
                     </button>
                   );
@@ -533,16 +550,14 @@ export function MemoryView({
                       Back to Lineage
                     </button>
                     <div className="card-meta">
-                      <span className="tag mono">{selectedDoc.kind}</span>
-                      <span className="mono">{selectedDoc.slug}</span>
+                      <span className="tag">{lineageStageLabel(selectedDoc.kind)}</span>
                       <span
                         className={selectedDoc.status === "frozen" ? "tag tag-ok" : "tag"}
                       >
                         {selectedDoc.status === "frozen" ? "Frozen" : "Draft"}
                       </span>
-                      <span className="mono tabular">r{selectedDoc.revision}</span>
-                      <span className="mono muted" title={selectedDoc.contentSha256}>
-                        sha256:{selectedDoc.contentSha256.slice(0, 10)}
+                      <span className="muted text-xs tabular">
+                        Revision {selectedDoc.revision}
                       </span>
                     </div>
                     <h2>{selectedDoc.title}</h2>

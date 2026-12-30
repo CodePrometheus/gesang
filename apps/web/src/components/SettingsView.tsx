@@ -325,7 +325,12 @@ export function SettingsView({
           </div>
         </section>
 
-        <section className="data-table-wrap">
+        <section
+          className="data-table-wrap"
+          tabIndex={0}
+          role="region"
+          aria-label="Connected hosts"
+        >
           {hasOutdatedNodes && (
             <div className="row-between p-3">
               <span className="text-xs muted">
