@@ -119,12 +119,34 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
 
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), geolocation=(), microphone=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        ),
     );
     response
 }
@@ -168,6 +190,69 @@ mod tests {
         assert!(dir.resolve("/workspace").await.is_none());
         assert!(dir.resolve("/leak.txt").await.is_none());
         assert!(dir.resolve("/../outside.txt").await.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn serve_static_web_sets_security_headers_and_handles_spa_fallback() {
+        let base = std::env::temp_dir().join(format!("gesang-web-hdr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("index.html"), b"<html><body>ok</body></html>").unwrap();
+
+        let dir = StaticWebDir::open(&base).unwrap();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/fleet")
+            .body(Body::empty())
+            .unwrap();
+        let resp = serve_static_web(State(dir.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+
+        let api_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/unknown")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            serve_static_web(State(dir.clone()), api_req).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let missing_js = Request::builder()
+            .method(Method::GET)
+            .uri("/assets/missing.js")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            serve_static_web(State(dir), missing_js).await.status(),
+            StatusCode::NOT_FOUND
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -140,6 +140,9 @@ pub struct HttpServerConfig {
     /// Optional push delivery configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushConfig>,
+    /// Optional built static web console directory served as SPA fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_dir: Option<PathBuf>,
 }
 
 /// Supported runtime driver backends.

@@ -424,3 +424,286 @@ export interface WebhookIngestResponse {
   deliveryId: string;
   receipt?: CommandReceipt;
 }
+
+// --- Multi-Host Nodes & Remote Sessions ---
+
+export type NodeOs = "macos" | "linux";
+export type NodeStatus = "online" | "offline";
+
+export interface NodeRecord {
+  nodeId: string;
+  ownerId: string;
+  name: string;
+  os: NodeOs;
+  status: NodeStatus;
+  tags: string[];
+  capabilities: string[];
+  version: string;
+  lastSeenAt?: string | null;
+  createdAt: string;
+  activeSessionCount: number;
+}
+
+export interface CreateNodeEnrollmentRequest {
+  name: string;
+  tags?: string[];
+  ttlSecs?: number;
+}
+
+export interface NodeEnrollmentResponse {
+  enrollmentId: string;
+  enrollmentToken: string;
+  name: string;
+  tags: string[];
+  expiresAt: string;
+}
+
+export type SessionAdapter = "orca_chat" | "orca_terminal" | "claude_linux" | "cloud_chopin";
+export type RemoteSessionStatus = "working" | "needs_decision" | "idle" | "done" | "failed";
+
+export interface RemoteSessionView {
+  sessionId: string;
+  nodeId: string;
+  nodeName: string;
+  adapter: SessionAdapter;
+  title: string;
+  workspace: string;
+  branch?: string | null;
+  status: RemoteSessionStatus;
+  lastMessagePreview?: string | null;
+  pendingDecisionCount: number;
+  updatedAt: string;
+}
+
+export interface RemoteSessionMessageView {
+  id: string;
+  role: string;
+  text: string;
+  createdAt?: string | null;
+}
+
+export interface SendRemoteMessageRequest {
+  requestId: string;
+  text: string;
+}
+
+export interface SpawnRemoteSessionRequest {
+  requestId: string;
+  adapter: SessionAdapter;
+  workspace: string;
+  prompt: string;
+  title?: string;
+}
+
+export interface NodeCommandAccepted {
+  commandId: string;
+  requestId: string;
+  nodeId: string;
+  sessionId?: string | null;
+  status: string;
+}
+
+// --- Unified Decisions ---
+
+export type DecisionKind = "tool_permission" | "choice" | "freeform" | "approval_freeze";
+export type DecisionStatus = "pending" | "resolved" | "expired" | "superseded" | "canceled";
+export type DecisionOptionStyle = "primary" | "secondary" | "destructive";
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  style: DecisionOptionStyle;
+}
+
+export interface DecisionSettlement {
+  winner: string;
+  optionId?: string | null;
+  freeText?: string | null;
+  approved?: boolean | null;
+  reason?: string | null;
+}
+
+export interface DecisionCardView {
+  decisionId: string;
+  ownerId: string;
+  nodeId: string;
+  nodeName: string;
+  sessionId: string;
+  kind: DecisionKind;
+  status: DecisionStatus;
+  title: string;
+  summary: string;
+  detail: unknown;
+  options: DecisionOption[];
+  recommendedOptionId?: string | null;
+  allowFreeText: boolean;
+  expiresAt?: string | null;
+  createdAt: string;
+  resolvedAt?: string | null;
+  resolution?: DecisionSettlement | null;
+}
+
+export interface ResolveDecisionRequest {
+  requestId: string;
+  optionId?: string | null;
+  freeText?: string | null;
+  approved?: boolean | null;
+  reason?: string | null;
+}
+
+export type DecisionResolveOutcome =
+  | { kind: "settled"; card: DecisionCardView }
+  | { kind: "dispatched"; accepted: NodeCommandAccepted };
+
+// --- Hub SSE ---
+
+export type HubSseEventKind =
+  | "node.updated"
+  | "session.updated"
+  | "decision.created"
+  | "decision.updated"
+  | "command.updated"
+  | "reset";
+
+export interface HubSseEvent {
+  id: string;
+  kind: HubSseEventKind;
+  nodeId?: string | null;
+  data: unknown;
+}
+
+// --- Global Memory Hub ---
+
+export type MemoryStatus = "candidate" | "approved" | "superseded" | "revoked";
+export type MemoryCategory = "rule" | "preference" | "pitfall" | "decision";
+
+export interface MemoryRecord {
+  memoryId: string;
+  ownerId: string;
+  category: MemoryCategory;
+  scope: string;
+  title: string;
+  body: string;
+  status: MemoryStatus;
+  revision: number;
+  sourceNodeId?: string | null;
+  sourceSessionId?: string | null;
+  supersedesMemoryId?: string | null;
+  decisionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  approvedAt?: string | null;
+  revokedAt?: string | null;
+  validAt?: string | null;
+  invalidAt?: string | null;
+}
+
+export interface ProposeMemoryRequest {
+  category: MemoryCategory;
+  scope?: string;
+  title: string;
+  body: string;
+  sourceSessionId?: string;
+  supersedesMemoryId?: string;
+}
+
+export interface ProposeMemoryResponse {
+  memory: MemoryRecord;
+  decision: DecisionCardView;
+}
+
+export interface MemorySnapshotResponse {
+  revision: number;
+  estimatedTokens: number;
+  maxTokens: number;
+  truncated: boolean;
+  omittedCount: number;
+  renderedChars: number;
+  memories: MemoryRecord[];
+  renderedPrefix: string;
+}
+
+export interface DistillMemoriesRequest {
+  maxCandidates?: number;
+  lookbackHours?: number;
+}
+
+export interface DistillMemoriesResponse {
+  runId: string;
+  decisionsScanned: number;
+  candidatesProposed: number;
+  skippedDuplicates: number;
+  weeklyRemaining: number;
+  watermarkMicros: number;
+  proposed: MemoryRecord[];
+}
+
+export interface MemorySearchHit {
+  memory: MemoryRecord;
+  rank: number;
+  snippet: string;
+}
+
+// --- Document Lineage DAG ---
+
+export type LineageDocKind = "idea" | "spec" | "plan" | "pr";
+export type LineageDocStatus = "draft" | "frozen" | "superseded" | "archived";
+
+export interface LineageDocRecord {
+  docId: string;
+  ownerId: string;
+  parentDocId?: string | null;
+  parentPinnedRevision?: number | null;
+  kind: LineageDocKind;
+  slug: string;
+  title: string;
+  bodyMarkdown: string;
+  status: LineageDocStatus;
+  revision: number;
+  contentSha256: string;
+  decisionId?: string | null;
+  validAt: string;
+  invalidAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  frozenAt?: string | null;
+  drifted: boolean;
+  driftReasons: string[];
+}
+
+export interface UpsertLineageDocRequest {
+  slug: string;
+  kind: LineageDocKind;
+  title: string;
+  bodyMarkdown: string;
+  parentDocId?: string | null;
+  expectedRevision?: number | null;
+}
+
+export interface SyncLineageParentRequest {
+  expectedRevision: number;
+}
+
+export interface LineageAncestorStatus {
+  docId: string;
+  slug: string;
+  kind: LineageDocKind;
+  status: LineageDocStatus;
+  revision: number;
+  pinnedRevision?: number | null;
+}
+
+export interface LineageDriftReport {
+  docId: string;
+  slug: string;
+  revision: number;
+  status: LineageDocStatus;
+  drifted: boolean;
+  reasons: string[];
+  ancestors: LineageAncestorStatus[];
+}
+
+export interface ProposeLineageFreezeResponse {
+  doc: LineageDocRecord;
+  decision: DecisionCardView;
+}

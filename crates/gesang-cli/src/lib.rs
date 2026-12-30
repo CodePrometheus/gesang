@@ -76,6 +76,9 @@ pub enum Command {
         /// Socket bind address override (for example `127.0.0.1:8787`).
         #[arg(long)]
         bind: Option<String>,
+        /// Built static web console directory (for example `apps/web/dist`).
+        #[arg(long)]
+        web_dir: Option<PathBuf>,
     },
     /// Issue single-use invite codes for built-in OAuth2 PKCE device login.
     Invite(InviteArgs),
@@ -559,7 +562,18 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             })
             .await
         }
-        Command::Serve { config, bind } => server::run_serve(ServeOptions { config, bind }).await,
+        Command::Serve {
+            config,
+            bind,
+            web_dir,
+        } => {
+            server::run_serve(ServeOptions {
+                config,
+                bind,
+                web_dir,
+            })
+            .await
+        }
         Command::Invite(args) => match args.command {
             InviteCommand::Issue {
                 config,

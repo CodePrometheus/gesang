@@ -2,6 +2,7 @@
 
 pub mod oauth;
 pub mod process;
+pub mod web;
 
 use std::{
     fs,
@@ -70,6 +71,8 @@ pub struct ServeOptions {
     pub config: PathBuf,
     /// Optional bind address override (for example `127.0.0.1:8787` or `127.0.0.1:0`).
     pub bind: Option<String>,
+    /// Optional built static web console directory override.
+    pub web_dir: Option<PathBuf>,
 }
 
 /// Options for `gesang doctor`.
@@ -360,6 +363,7 @@ pub async fn run_init(options: InitOptions) -> Result<(), CliError> {
             internal_bind: Some("127.0.0.1:0".into()),
             public_issuer: None,
             push: None,
+            web_dir: None,
         },
         runtime,
     };
@@ -637,6 +641,24 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024));
         router = router.merge(oauth_router);
     }
+    let resolved_web_dir = options
+        .web_dir
+        .or_else(|| {
+            std::env::var("GESANG_WEB_DIR")
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| config.server.web_dir.clone());
+    let has_web_console = if let Some(dir) = resolved_web_dir {
+        let static_web =
+            web::StaticWebDir::open(&dir).map_err(|source| CliError::Io { path: dir, source })?;
+        router = router.fallback(axum::routing::get(web::serve_static_web).with_state(static_web));
+        true
+    } else {
+        false
+    };
 
     let mut internal_shutdown_rx = shutdown_rx.clone();
     let internal_server_handle = tokio::spawn(async move {
@@ -681,6 +703,9 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
     });
 
     println!("listening on http://{local_addr}");
+    if has_web_console {
+        println!("web console: http://{local_addr}");
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
@@ -1544,6 +1569,7 @@ mod env_override_tests {
                 internal_bind: None,
                 public_issuer: None,
                 push: None,
+                web_dir: None,
             },
             runtime: RuntimeConfig {
                 driver: DriverKind::Local,
