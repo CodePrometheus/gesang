@@ -9,9 +9,8 @@ use axum::{
 };
 use gesang_api::{
     BatchGetMemoriesRequest, DistillMemoriesRequest, DistillMemoriesResponse, HubSseEventKind,
-    MemoryCategory, MemoryRecord, MemorySearchHit, MemorySnapshotMode, MemorySnapshotResponse,
-    MemoryStatus, NodeTunnelServerFrame, ProposeMemoryRequest, ProposeMemoryResponse,
-    PushNotificationKind,
+    MemoryCategory, MemoryRecord, MemorySnapshotMode, MemorySnapshotResponse, MemoryStatus,
+    NodeTunnelServerFrame, ProposeMemoryRequest, ProposeMemoryResponse, PushNotificationKind,
 };
 use gesang_core::{Error as CoreError, Owner};
 use serde::Deserialize;
@@ -156,14 +155,16 @@ async fn search_memories(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<MemorySearchHit>>, ApiFailure> {
+) -> Result<Response, ApiFailure> {
     let (owner, _) = authenticate_owner_or_node(&state, &headers).await?;
     let hits = state
         .store
         .search_memories(&owner, &query.q, query.limit)
         .await
         .map_err(map_multi_host_error)?;
-    Ok(Json(hits))
+    let mut resp = Json(hits).into_response();
+    crate::lineage::attach_drift_header(&state, owner.id, &headers, &mut resp).await;
+    Ok(resp)
 }
 
 async fn propose_memory(

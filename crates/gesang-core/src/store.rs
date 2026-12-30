@@ -2,6 +2,7 @@ mod auth;
 mod biometric;
 pub(crate) mod database;
 mod lineage;
+pub mod lineage_sections;
 mod memory;
 mod multi_host;
 mod triggers;
@@ -16,6 +17,7 @@ pub use biometric::{
     StoredAuthChallenge, StoredWebauthnCredential, hash_master_password,
     verify_master_password_phc,
 };
+pub use lineage::SectionPatchOutcome;
 pub use memory::SettledDecisionForRsi;
 pub use multi_host::{
     AuthenticatedNode, CreateNodeCommandResult, DEFAULT_NODE_ENROLLMENT_TTL, EnrolledNode,

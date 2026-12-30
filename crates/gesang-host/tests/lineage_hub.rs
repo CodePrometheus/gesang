@@ -733,7 +733,7 @@ async fn gesang_client_memory_and_lineage_methods_end_to_end() {
     assert_eq!(single_doc.slug, "client-root-idea");
 
     let revoked = client
-        .revoke_memory(prop.memory.memory_id.to_string())
+        .revoke_memory(prop.memory.memory_id.to_string(), None)
         .await
         .unwrap();
     assert_eq!(revoked.status, gesang_client::MemoryStatusView::Revoked);

@@ -213,6 +213,22 @@ impl Store {
         let mut updated_map = by_id;
         updated_map.insert(doc.doc_id, doc.clone());
         let record = enrich_doc(&doc, &updated_map);
+        query(
+            tx.executor(),
+            "INSERT OR REPLACE INTO gesang_lineage_revisions \
+                (owner_id, doc_id, revision, body_markdown, content_sha256, summary, actor, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(owner.id)
+        .bind(doc.doc_id)
+        .bind(doc.revision)
+        .bind(&doc.body_markdown)
+        .bind(&doc.content_sha256)
+        .bind(if created { "initial revision" } else { "updated document" })
+        .bind(if from_node { "node" } else { "owner" })
+        .bind(now_micros)
+        .execute()
+        .await?;
         tx.commit().await?;
         Ok((record, created))
     }
@@ -824,4 +840,471 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn timestamp_micros(ts: Timestamp) -> i64 {
     ts.as_nanosecond().div_euclid(1_000) as i64
+}
+
+/// Outcome of patching a single section of a lineage document.
+#[derive(Clone, Debug)]
+pub enum SectionPatchOutcome {
+    /// Patch applied cleanly (either exact revision or safe non-overlapping rebase).
+    Applied(Box<gesang_api::PatchLineageSectionResponse>),
+    /// Overlapping edit or deletion detected on the target section.
+    Conflict(gesang_api::LineageSectionConflict),
+}
+
+impl Store {
+    async fn load_revision_body(
+        &self,
+        owner_id: Uuid,
+        doc: &RawLineageDoc,
+        revision: i64,
+    ) -> Result<String> {
+        if revision == doc.revision {
+            return Ok(doc.body_markdown.clone());
+        }
+        let row = query(
+            self.database.executor(),
+            "SELECT body_markdown FROM gesang_lineage_revisions \
+             WHERE owner_id = $1 AND doc_id = $2 AND revision = $3",
+        )
+        .bind(owner_id)
+        .bind(doc.doc_id)
+        .bind(revision)
+        .fetch_optional()
+        .await?;
+        if let Some(r) = row {
+            Ok(r.try_get("body_markdown")?)
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+
+    /// Returns a compact section table of contents for `doc_id` without full body text.
+    pub async fn lineage_toc(
+        &self,
+        owner: &Owner,
+        doc_id: Uuid,
+        revision: Option<i64>,
+    ) -> Result<gesang_api::LineageTocResponse> {
+        let all_docs = load_owner_docs(self.database.executor(), owner.id).await?;
+        let doc = all_docs
+            .iter()
+            .find(|d| d.doc_id == doc_id)
+            .ok_or(Error::NotFound)?;
+        let target_rev = revision.unwrap_or(doc.revision);
+        let body = self.load_revision_body(owner.id, doc, target_rev).await?;
+        let sections = crate::store::lineage_sections::parse_markdown_sections(&body);
+        let total_estimated_tokens = crate::store::lineage_sections::estimate_tokens(&body);
+        Ok(gesang_api::LineageTocResponse {
+            doc_id: doc.doc_id,
+            slug: doc.slug.clone(),
+            title: doc.title.clone(),
+            kind: doc.kind,
+            status: doc.status,
+            revision: target_rev,
+            parent_doc_id: doc.parent_doc_id,
+            parent_revision: doc.parent_pinned_revision,
+            total_estimated_tokens,
+            sections,
+        })
+    }
+
+    /// Reads a single section slice of `doc_id` by deterministic `section_slug`.
+    pub async fn lineage_read_section(
+        &self,
+        owner: &Owner,
+        doc_id: Uuid,
+        section_slug: &str,
+        include_children: bool,
+        revision: Option<i64>,
+    ) -> Result<gesang_api::LineageSectionRead> {
+        let all_docs = load_owner_docs(self.database.executor(), owner.id).await?;
+        let doc = all_docs
+            .iter()
+            .find(|d| d.doc_id == doc_id)
+            .ok_or(Error::NotFound)?;
+        let target_rev = revision.unwrap_or(doc.revision);
+        let body = self.load_revision_body(owner.id, doc, target_rev).await?;
+        let sections = crate::store::lineage_sections::parse_markdown_sections(&body);
+        let section = sections
+            .into_iter()
+            .find(|s| s.section_slug == section_slug)
+            .ok_or(Error::NotFound)?;
+        let markdown =
+            crate::store::lineage_sections::slice_section(&body, &section, include_children);
+        Ok(gesang_api::LineageSectionRead {
+            doc_id: doc.doc_id,
+            slug: doc.slug.clone(),
+            doc_revision: target_rev,
+            parent_doc_id: doc.parent_doc_id,
+            parent_revision: doc.parent_pinned_revision,
+            section,
+            include_children,
+            markdown,
+        })
+    }
+
+    /// Computes a section-level diff between two revisions of `doc_id`.
+    pub async fn lineage_diff_revisions(
+        &self,
+        owner: &Owner,
+        doc_id: Uuid,
+        from_revision: i64,
+        to_revision: Option<i64>,
+    ) -> Result<gesang_api::LineageRevisionDiff> {
+        let all_docs = load_owner_docs(self.database.executor(), owner.id).await?;
+        let doc = all_docs
+            .iter()
+            .find(|d| d.doc_id == doc_id)
+            .ok_or(Error::NotFound)?;
+        let target_rev = to_revision.unwrap_or(doc.revision);
+        let from_body = self
+            .load_revision_body(owner.id, doc, from_revision)
+            .await?;
+        let to_body = self.load_revision_body(owner.id, doc, target_rev).await?;
+        Ok(crate::store::lineage_sections::diff_markdown_revisions(
+            doc.doc_id,
+            &doc.slug,
+            from_revision,
+            &from_body,
+            target_rev,
+            &to_body,
+        ))
+    }
+
+    /// Patches a single section of `doc_id` with smart non-overlapping rebase vs `409` conflict.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lineage_patch_section(
+        &self,
+        owner: &Owner,
+        doc_id: Uuid,
+        section_slug: &str,
+        expected_revision: i64,
+        new_section_markdown: &str,
+        summary: Option<&str>,
+        include_children: bool,
+        actor: &str,
+        from_node: bool,
+    ) -> Result<SectionPatchOutcome> {
+        if new_section_markdown.trim().is_empty() {
+            return Err(Error::InvalidCommand(
+                "section content must not be empty".into(),
+            ));
+        }
+        let now = Timestamp::now();
+        let now_micros = timestamp_micros(now);
+        let mut tx = self.database.begin().await?;
+        let all_docs = load_owner_docs(tx.executor(), owner.id).await?;
+        let by_id: HashMap<Uuid, RawLineageDoc> =
+            all_docs.iter().map(|d| (d.doc_id, d.clone())).collect();
+        let prev = all_docs
+            .iter()
+            .find(|d| d.doc_id == doc_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if from_node && (prev.status == LineageDocStatus::Frozen || prev.decision_id.is_some()) {
+            return Err(Error::Forbidden);
+        }
+
+        let current_sections =
+            crate::store::lineage_sections::parse_markdown_sections(&prev.body_markdown);
+        let mut concurrently_changed_sections = Vec::new();
+
+        let target_section = if prev.revision == expected_revision {
+            match current_sections
+                .iter()
+                .find(|s| s.section_slug == section_slug)
+            {
+                Some(sec) => sec.clone(),
+                None => return Err(Error::NotFound),
+            }
+        } else {
+            let expected_row = query(
+                tx.executor(),
+                "SELECT body_markdown FROM gesang_lineage_revisions \
+                 WHERE owner_id = $1 AND doc_id = $2 AND revision = $3",
+            )
+            .bind(owner.id)
+            .bind(doc_id)
+            .bind(expected_revision)
+            .fetch_optional()
+            .await?;
+            let Some(expected_row) = expected_row else {
+                return Ok(SectionPatchOutcome::Conflict(
+                    gesang_api::LineageSectionConflict {
+                        code: "revision_conflict".to_owned(),
+                        current_revision: prev.revision,
+                        changed_sections: current_sections
+                            .iter()
+                            .map(|s| s.section_slug.clone())
+                            .collect(),
+                        target_section_diff: None,
+                    },
+                ));
+            };
+            let expected_body: String = expected_row.try_get("body_markdown")?;
+            let expected_sections =
+                crate::store::lineage_sections::parse_markdown_sections(&expected_body);
+            let exp_sec = expected_sections
+                .iter()
+                .find(|s| s.section_slug == section_slug);
+            let cur_sec = current_sections
+                .iter()
+                .find(|s| s.section_slug == section_slug);
+
+            let diff = crate::store::lineage_sections::diff_markdown_revisions(
+                doc_id,
+                &prev.slug,
+                expected_revision,
+                &expected_body,
+                prev.revision,
+                &prev.body_markdown,
+            );
+            let changed_slugs: Vec<String> = diff
+                .added_sections
+                .iter()
+                .chain(diff.removed_sections.iter())
+                .map(|s| s.section_slug.clone())
+                .chain(
+                    diff.modified_sections
+                        .iter()
+                        .map(|s| s.section_slug.clone()),
+                )
+                .collect();
+
+            match (exp_sec, cur_sec) {
+                (Some(e), Some(c)) if e.content_sha256 == c.content_sha256 => {
+                    concurrently_changed_sections = changed_slugs;
+                    c.clone()
+                }
+                _ => {
+                    let target_diff = diff
+                        .modified_sections
+                        .iter()
+                        .find(|m| m.section_slug == section_slug)
+                        .map(|m| m.unified_diff.clone());
+                    return Ok(SectionPatchOutcome::Conflict(
+                        gesang_api::LineageSectionConflict {
+                            code: "section_conflict".to_owned(),
+                            current_revision: prev.revision,
+                            changed_sections: changed_slugs,
+                            target_section_diff: target_diff,
+                        },
+                    ));
+                }
+            }
+        };
+
+        let new_body = crate::store::lineage_sections::splice_section(
+            &prev.body_markdown,
+            &target_section,
+            include_children,
+            new_section_markdown,
+        );
+        if new_body.chars().count() > MAX_BODY_CHARS {
+            return Err(Error::InvalidCommand(
+                "patched lineage body exceeds 65536 characters".into(),
+            ));
+        }
+        let new_sha = sha256_hex(new_body.as_bytes());
+        let new_revision = prev.revision + 1;
+
+        query(
+            tx.executor(),
+            "UPDATE gesang_lineage_docs \
+             SET body_markdown = $1, status = 'draft', revision = $2, content_sha256 = $3, \
+                 decision_id = NULL, valid_at = $4, updated_at = $4, frozen_at = NULL \
+             WHERE owner_id = $5 AND doc_id = $6",
+        )
+        .bind(&new_body)
+        .bind(new_revision)
+        .bind(&new_sha)
+        .bind(now_micros)
+        .bind(owner.id)
+        .bind(doc_id)
+        .execute()
+        .await?;
+
+        query(
+            tx.executor(),
+            "INSERT OR REPLACE INTO gesang_lineage_revisions \
+                (owner_id, doc_id, revision, body_markdown, content_sha256, summary, actor, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(owner.id)
+        .bind(doc_id)
+        .bind(new_revision)
+        .bind(&new_body)
+        .bind(&new_sha)
+        .bind(summary.unwrap_or("patched section"))
+        .bind(actor)
+        .bind(now_micros)
+        .execute()
+        .await?;
+
+        let updated = RawLineageDoc {
+            body_markdown: new_body,
+            status: LineageDocStatus::Draft,
+            revision: new_revision,
+            content_sha256: new_sha,
+            decision_id: None,
+            valid_at: now,
+            updated_at: now,
+            frozen_at: None,
+            ..prev
+        };
+        let mut updated_map = by_id;
+        updated_map.insert(updated.doc_id, updated.clone());
+        let record = enrich_doc(&updated, &updated_map);
+        tx.commit().await?;
+        Ok(SectionPatchOutcome::Applied(Box::new(
+            gesang_api::PatchLineageSectionResponse {
+                doc: record,
+                concurrently_changed_sections,
+            },
+        )))
+    }
+
+    /// Upserts a session's read lease on `doc_id` (and records its parent revision if linked).
+    pub async fn record_lineage_lease(
+        &self,
+        owner_id: Uuid,
+        session_key: &str,
+        doc_id: Uuid,
+        acked_revision: i64,
+        parent_doc_id: Option<Uuid>,
+        parent_revision_at_read: Option<i64>,
+    ) -> Result<()> {
+        if session_key.trim().is_empty() {
+            return Ok(());
+        }
+        let now_micros = timestamp_micros(Timestamp::now());
+        query(
+            self.database.executor(),
+            "INSERT INTO gesang_lineage_session_leases \
+                (owner_id, session_key, doc_id, acked_revision, parent_doc_id, parent_revision_at_read, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT(owner_id, session_key, doc_id) DO UPDATE SET \
+                acked_revision = excluded.acked_revision, \
+                parent_doc_id = excluded.parent_doc_id, \
+                parent_revision_at_read = excluded.parent_revision_at_read, \
+                updated_at = excluded.updated_at",
+        )
+        .bind(owner_id)
+        .bind(session_key)
+        .bind(doc_id)
+        .bind(acked_revision)
+        .bind(parent_doc_id)
+        .bind(parent_revision_at_read)
+        .bind(now_micros)
+        .execute()
+        .await?;
+        Ok(())
+    }
+
+    /// Computes active drift alerts for all lineage documents (and parents) leased by `session_key`.
+    pub async fn active_lineage_drifts(
+        &self,
+        owner_id: Uuid,
+        session_key: &str,
+    ) -> Result<Vec<gesang_api::LineageDriftAlert>> {
+        if session_key.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = query(
+            self.database.executor(),
+            "SELECT doc_id, acked_revision, parent_doc_id, parent_revision_at_read \
+             FROM gesang_lineage_session_leases \
+             WHERE owner_id = $1 AND session_key = $2",
+        )
+        .bind(owner_id)
+        .bind(session_key)
+        .fetch_all()
+        .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all_docs = load_owner_docs(self.database.executor(), owner_id).await?;
+        let by_id: HashMap<Uuid, &RawLineageDoc> = all_docs.iter().map(|d| (d.doc_id, d)).collect();
+        let mut alerts = Vec::new();
+        let mut seen = HashSet::new();
+
+        let mut push_alert = |doc: &RawLineageDoc, acked_rev: i64, from_body: &str| {
+            if !seen.insert(doc.doc_id) {
+                return;
+            }
+            let diff = crate::store::lineage_sections::diff_markdown_revisions(
+                doc.doc_id,
+                &doc.slug,
+                acked_rev,
+                from_body,
+                doc.revision,
+                &doc.body_markdown,
+            );
+            let mut changed_titles: Vec<String> = diff
+                .added_sections
+                .iter()
+                .chain(diff.removed_sections.iter())
+                .map(|s| s.title.clone())
+                .chain(diff.modified_sections.iter().map(|s| s.title.clone()))
+                .collect();
+            changed_titles.dedup();
+            alerts.push(gesang_api::LineageDriftAlert {
+                doc_id: doc.doc_id,
+                doc_title: doc.title.clone(),
+                stage: doc.kind,
+                acked_revision: acked_rev,
+                current_revision: doc.revision,
+                changed_section_titles: changed_titles,
+            });
+        };
+
+        for row in rows {
+            let doc_id: Uuid = row.try_get("doc_id")?;
+            let acked_rev: i64 = row.try_get("acked_revision")?;
+            if let Some(doc) = by_id.get(&doc_id)
+                && doc.revision > acked_rev
+            {
+                let from_body = self
+                    .load_revision_body(owner_id, doc, acked_rev)
+                    .await
+                    .unwrap_or_default();
+                push_alert(doc, acked_rev, &from_body);
+            }
+            let parent_doc_id: Option<Uuid> = row.try_get("parent_doc_id")?;
+            let parent_rev: Option<i64> = row.try_get("parent_revision_at_read")?;
+            if let (Some(pid), Some(prev_rev)) = (parent_doc_id, parent_rev)
+                && let Some(parent) = by_id.get(&pid)
+                && parent.revision > prev_rev
+            {
+                let from_body = self
+                    .load_revision_body(owner_id, parent, prev_rev)
+                    .await
+                    .unwrap_or_default();
+                push_alert(parent, prev_rev, &from_body);
+            }
+        }
+        Ok(alerts)
+    }
+
+    /// Returns distinct active session keys that hold a stale lease on `doc_id` (or its children).
+    pub async fn stale_lease_session_keys_for_doc(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+        current_revision: i64,
+    ) -> Result<Vec<String>> {
+        let rows = query(
+            self.database.executor(),
+            "SELECT DISTINCT session_key FROM gesang_lineage_session_leases \
+             WHERE owner_id = $1 AND ((doc_id = $2 AND acked_revision < $3) OR (parent_doc_id = $2 AND parent_revision_at_read < $3))",
+        )
+        .bind(owner_id)
+        .bind(doc_id)
+        .bind(current_revision)
+        .fetch_all()
+        .await?;
+        rows.into_iter()
+            .map(|r| r.try_get("session_key").map_err(Into::into))
+            .collect()
+    }
 }

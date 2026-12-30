@@ -7,8 +7,11 @@ pub mod multi_host;
 pub mod timestamp;
 
 pub use lineage::{
-    LineageAncestorStatus, LineageDocKind, LineageDocRecord, LineageDocStatus, LineageDriftReport,
-    ProposeLineageFreezeResponse, SyncLineageParentRequest, UpsertLineageDocRequest,
+    LineageAncestorStatus, LineageDocKind, LineageDocRecord, LineageDocStatus, LineageDriftAlert,
+    LineageDriftReport, LineageRevisionDiff, LineageSectionConflict, LineageSectionDiffEntry,
+    LineageSectionRead, LineageSectionSummary, LineageTocResponse, PatchLineageSectionRequest,
+    PatchLineageSectionResponse, ProposeLineageFreezeResponse, SyncLineageParentRequest,
+    UpsertLineageDocRequest,
 };
 pub use memory::{
     BatchGetMemoriesRequest, DistillMemoriesRequest, DistillMemoriesResponse, MemoryCategory,

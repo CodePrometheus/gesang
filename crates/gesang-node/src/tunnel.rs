@@ -497,6 +497,14 @@ fn handle_server_frame(
                 c.update_memory_snapshot(revision, rendered_prefix);
             }
         }
+        NodeTunnelServerFrame::LineageDrift {
+            session_key,
+            alerts,
+        } => {
+            if let Some(c) = &claude {
+                c.update_lineage_drifts(session_key, alerts);
+            }
+        }
         NodeTunnelServerFrame::DecisionResolve {
             decision_id,
             external_ref,

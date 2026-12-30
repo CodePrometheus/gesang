@@ -218,3 +218,183 @@ pub struct ProposeLineageFreezeResponse {
     /// Pending `approval_freeze` decision card for owner confirmation.
     pub decision: DecisionCardView,
 }
+
+/// Summary metadata for one Markdown section inside a lineage document table of contents.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSectionSummary {
+    /// Deterministic URL-safe slug (e.g. `preamble`, `architecture`, `auth-2`).
+    pub section_slug: String,
+    /// Heading depth (`0` for synthetic preamble, `1..=4` for `#..####`).
+    pub heading_level: u8,
+    /// Display title extracted from the heading line.
+    pub title: String,
+    /// Ancestor heading breadcrumb including this section's title.
+    pub heading_path: Vec<String>,
+    /// 1-based inclusive starting line number.
+    pub start_line: u32,
+    /// 1-based inclusive ending line number of the section's own prose.
+    pub end_line: u32,
+    /// 1-based inclusive ending line number including nested child sections.
+    pub subtree_end_line: u32,
+    /// Approximate token count (`ceil(chars / 3.5)`) for progressive disclosure.
+    pub estimated_tokens: u32,
+    /// Approximate token count including nested child sections.
+    pub subtree_estimated_tokens: u32,
+    /// SHA-256 hex digest of the normalized section slice.
+    pub content_sha256: String,
+}
+
+/// Response returned by `GET /v1/lineage/{doc_id}/toc`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageTocResponse {
+    /// Document identifier.
+    pub doc_id: Uuid,
+    /// Document slug.
+    pub slug: String,
+    /// Document title.
+    pub title: String,
+    /// Lineage stage.
+    pub kind: LineageDocKind,
+    /// Lifecycle status.
+    pub status: LineageDocStatus,
+    /// Document revision represented by this table of contents.
+    pub revision: i64,
+    /// Upstream parent document identifier, if any.
+    pub parent_doc_id: Option<Uuid>,
+    /// Pinned upstream parent revision, if any.
+    pub parent_revision: Option<i64>,
+    /// Total estimated tokens for the entire document.
+    pub total_estimated_tokens: u32,
+    /// Ordered list of sections.
+    pub sections: Vec<LineageSectionSummary>,
+}
+
+/// Response returned by `GET /v1/lineage/{doc_id}/sections/{section_slug}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSectionRead {
+    /// Document identifier.
+    pub doc_id: Uuid,
+    /// Document slug.
+    pub slug: String,
+    /// Document revision read.
+    pub doc_revision: i64,
+    /// Upstream parent document identifier, if any.
+    pub parent_doc_id: Option<Uuid>,
+    /// Pinned upstream parent revision, if any.
+    pub parent_revision: Option<i64>,
+    /// Section summary metadata.
+    pub section: LineageSectionSummary,
+    /// Whether nested child sections are included in `markdown`.
+    pub include_children: bool,
+    /// Extracted Markdown slice for this section.
+    pub markdown: String,
+}
+
+/// Modified section diff entry comparing two revisions of a lineage document.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSectionDiffEntry {
+    /// Deterministic section slug.
+    pub section_slug: String,
+    /// Section heading title.
+    pub title: String,
+    /// Heading depth (`0..=4`).
+    pub heading_level: u8,
+    /// Concise line-by-line unified diff snippet.
+    pub unified_diff: String,
+}
+
+/// Response returned by `GET /v1/lineage/{doc_id}/diff`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageRevisionDiff {
+    /// Document identifier.
+    pub doc_id: Uuid,
+    /// Document slug.
+    pub slug: String,
+    /// Source revision number.
+    pub from_revision: i64,
+    /// Target revision number.
+    pub to_revision: i64,
+    /// Newly added sections in `to_revision`.
+    pub added_sections: Vec<LineageSectionSummary>,
+    /// Sections removed since `from_revision`.
+    pub removed_sections: Vec<LineageSectionSummary>,
+    /// Sections present in both revisions whose content changed.
+    pub modified_sections: Vec<LineageSectionDiffEntry>,
+    /// Whether any section was added, removed, or modified.
+    pub has_changes: bool,
+}
+
+/// Request payload for `PATCH /v1/lineage/{doc_id}/sections/{section_slug}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PatchLineageSectionRequest {
+    /// Revision the caller based its edit on.
+    pub expected_revision: i64,
+    /// Replacement Markdown for the targeted section (replacing its own body).
+    pub content: String,
+    /// Optional concise human-readable edit summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// When `true`, replaces the section and its nested children. Defaults to `false`.
+    #[serde(default)]
+    pub include_children: bool,
+}
+
+/// Success response returned by `PATCH /v1/lineage/{doc_id}/sections/{section_slug}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchLineageSectionResponse {
+    /// Updated lineage document record.
+    pub doc: LineageDocRecord,
+    /// Section slugs concurrently edited by someone else since `expected_revision` when auto-rebased.
+    #[serde(default)]
+    pub concurrently_changed_sections: Vec<String>,
+}
+
+/// Structured conflict payload returned with HTTP `409` on overlapping section edits.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageSectionConflict {
+    /// Stable conflict error code.
+    pub code: String,
+    /// Current revision stored on the hub.
+    pub current_revision: i64,
+    /// Section titles or slugs modified between `expected_revision` and `current_revision`.
+    pub changed_sections: Vec<String>,
+    /// Unified diff showing what changed inside the targeted section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_section_diff: Option<String>,
+}
+
+/// Mid-task upstream drift alert attached to MCP responses and WebSocket pushes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageDriftAlert {
+    /// Identifier of the drifted lineage document.
+    pub doc_id: Uuid,
+    /// Human-readable title of the drifted document.
+    pub doc_title: String,
+    /// Lineage stage (`idea`, `spec`, `plan`, `pr`).
+    pub stage: LineageDocKind,
+    /// Revision last acknowledged by the session.
+    pub acked_revision: i64,
+    /// Latest revision stored on the hub.
+    pub current_revision: i64,
+    /// Titles of sections modified between `acked_revision` and `current_revision`.
+    #[serde(default)]
+    pub changed_section_titles: Vec<String>,
+}

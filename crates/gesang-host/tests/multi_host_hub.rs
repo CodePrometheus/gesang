@@ -1447,6 +1447,7 @@ async fn gesang_client_hub_methods_end_to_end() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1463,6 +1464,7 @@ async fn gesang_client_hub_methods_end_to_end() {
             None,
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1472,7 +1474,7 @@ async fn gesang_client_hub_methods_end_to_end() {
     ));
 
     // revoke_node -> 204.
-    client.revoke_node(node_id).await.unwrap();
+    client.revoke_node(node_id, None).await.unwrap();
     let _ = shutdown_tx.send(true);
 }
 

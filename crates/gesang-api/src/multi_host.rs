@@ -813,6 +813,15 @@ pub enum NodeTunnelServerFrame {
         /// Expected lowercase hex SHA-256 digest of the artifact.
         sha256: String,
     },
+    /// Broadcasts a mid-task upstream lineage drift alert for immediate hook injection.
+    #[serde(rename = "lineage.drift")]
+    LineageDrift {
+        /// Session key impacted by the drift, if known (or empty for all active sessions).
+        #[serde(default)]
+        session_key: String,
+        /// Drift alerts describing each changed document.
+        alerts: Vec<crate::LineageDriftAlert>,
+    },
 }
 
 /// Kind of event emitted on the unified multi-host SSE stream `/v1/hub/events`.

@@ -171,6 +171,7 @@ pub struct ClaudeAdapter {
     outbound_tx: mpsc::Sender<NodeTunnelClientFrame>,
     hub_memory: Option<HubMemoryClient>,
     memory_cache: Arc<std::sync::RwLock<MemorySnapshotCache>>,
+    lineage_drifts: Arc<std::sync::RwLock<HashMap<String, Vec<gesang_api::LineageDriftAlert>>>>,
 }
 
 impl std::fmt::Debug for ClaudeAdapter {
@@ -198,7 +199,58 @@ impl ClaudeAdapter {
             outbound_tx,
             hub_memory: None,
             memory_cache: Arc::new(std::sync::RwLock::new(MemorySnapshotCache::Unsynced)),
+            lineage_drifts: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Updates the in-memory lineage drift alert cache pushed over the Hub WS tunnel.
+    pub fn update_lineage_drifts(
+        &self,
+        session_key: String,
+        alerts: Vec<gesang_api::LineageDriftAlert>,
+    ) {
+        let mut guard = self
+            .lineage_drifts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if alerts.is_empty() {
+            guard.remove(&session_key);
+        } else {
+            guard.insert(session_key, alerts);
+        }
+    }
+
+    /// Formats any active cached drift alerts for immediate `< 5ms` hook context injection.
+    #[must_use]
+    pub fn active_lineage_drift_context(&self, session_key: &str) -> Option<String> {
+        let guard = self
+            .lineage_drifts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alerts = guard.get(session_key).or_else(|| guard.get(""))?;
+        if alerts.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(alerts.len());
+        for a in alerts {
+            let titles = if a.changed_section_titles.is_empty() {
+                "multiple sections".to_owned()
+            } else {
+                a.changed_section_titles.join(", ")
+            };
+            lines.push(format!(
+                "[UPSTREAM DRIFT ALERT] Referenced {} \"{}\" ({}) changed from r{} to r{} (sections: {}). Call lineage_diff(doc_id=\"{}\", from_revision={}) before continuing.",
+                a.stage.as_str(),
+                a.doc_title,
+                a.doc_id,
+                a.acked_revision,
+                a.current_revision,
+                titles,
+                a.doc_id,
+                a.acked_revision,
+            ));
+        }
+        Some(lines.join("\n"))
     }
 
     /// Updates the in-memory compact memory snapshot cache pushed over the Hub WS tunnel.
@@ -481,6 +533,16 @@ impl ClaudeAdapter {
 
         if is_session_start {
             return self.fetch_session_start_memory_hook().await;
+        }
+        if matches!(event_name, "PreToolUse" | "UserPromptSubmit")
+            && let Some(ctx) = self.active_lineage_drift_context(&session_id)
+        {
+            return json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event_name,
+                    "additionalContext": ctx,
+                }
+            });
         }
         json!({})
     }

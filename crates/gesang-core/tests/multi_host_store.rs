@@ -349,7 +349,7 @@ async fn open_sqlite_creates_pre_migration_backup_before_applying_pending_migrat
     let err = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32])).await;
     // Note: SQLite CREATE TABLE IF NOT EXISTS succeeds cleanly and leaves the backup intact.
     let _ = err;
-    let backup_path = format!("{}.pre-mig-v9.bak", db_path.display());
+    let backup_path = format!("{}.pre-mig-v10.bak", db_path.display());
     assert!(
         std::path::Path::new(&backup_path).is_file(),
         "expected pre-migration backup at {backup_path}"
