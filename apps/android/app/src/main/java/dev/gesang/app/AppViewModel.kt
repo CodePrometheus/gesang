@@ -195,6 +195,13 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
     private var client: Client? = null
     private var attempt: AuthorizationAttempt? = null
     private var attemptEndpoint: String? = null
+    private fun clearActiveCommand() {
+        activeCommand = null
+        activeCommandText = null
+        activeCommandDraftRevision = null
+        activeCommandGoalId = null
+    }
+
     private var activeCommand: PendingCommand? = null
     private var activeCommandText: String? = null
     private var activeCommandDraftRevision: String? = null
@@ -330,7 +337,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                         accountJob = SupervisorJob(viewModelScope.coroutineContext[Job])
                         accountScope = CoroutineScope(viewModelScope.coroutineContext + accountJob)
                         client = Client(endpoint, tokens.accessToken, BuildConfig.DEBUG)
-                        delivery = null
+                        clearActiveCommand()
                         stateFlow.value =
                             AppState(
                                 endpoint = endpoint,
@@ -376,7 +383,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                     stateFlow.update {
                         it.copy(goals = emptyList(), draft = "", selectedGoalId = null)
                     }
-                    delivery = null
+                    clearActiveCommand()
                 }
                 stateFlow.update { it.copy(session = session) }
                 restoreLocalState(activeClient, session)
@@ -533,10 +540,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                 }
             } catch (failure: Exception) {
                 report(failure, R.string.error_storage)
-                if (
-                    state.value.selectedGoalId == goalId &&
-                        state.value.draftRevision == placeholder.revision
-                )
+                if (state.value.selectedGoalId == goalId)
                     stateFlow.update { it.copy(loadingDraft = false) }
             } finally {
                 if (state.value.selectedGoalId == goalId)
@@ -1224,7 +1228,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         val current = client ?: return
         val session = snapshot.session ?: return
         val goal = snapshot.goal ?: return
-        if (snapshot.busy || delivery != null) return
+        if (snapshot.busy || activeCommand != null) return
         accountScope.launch {
             stateFlow.update { it.copy(busy = true, error = null) }
             try {
@@ -1247,7 +1251,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         val goal = snapshot.goal ?: return
         if (
             snapshot.busy ||
-                delivery != null ||
+                activeCommand != null ||
                 snapshot.connection != Connection.ONLINE ||
                 goal.phase != GoalPhase.WAITING_AUTHORIZATION
         )
@@ -1521,9 +1525,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         accountScope.launch {
             stateFlow.update { it.copy(busy = true) }
             try {
-                val pendingKey = key("pending")
-                withContext(Dispatchers.IO) { store.clear(pendingKey) }
-                delivery = null
+                clearActiveCommand()
                 stateFlow.update {
                     it.copy(
                         hasPending = false,

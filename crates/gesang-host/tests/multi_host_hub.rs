@@ -1316,13 +1316,24 @@ async fn gesang_client_hub_methods_end_to_end() {
     })
     .await;
 
-    // Observe at least one live event and capture its cursor.
-    let first_event = tokio::time::timeout(Duration::from_secs(2), obs.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(first_event.id.is_some());
-    assert_eq!(obs.last_event_id(), first_event.id);
+    // Wait deterministically for both SessionUpdated and at least two DecisionCreated events
+    // before disconnecting the observer and querying the REST list endpoints.
+    let mut saw_session = false;
+    let mut decisions_seen = 0usize;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_session || decisions_seen < 2 {
+            let ev = obs.next().await.unwrap();
+            assert!(ev.id.is_some());
+            assert_eq!(obs.last_event_id(), ev.id);
+            match ev.kind {
+                HubEventKindView::SessionUpdated => saw_session = true,
+                HubEventKindView::DecisionCreated => decisions_seen += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for SessionUpdated and two DecisionCreated SSE events");
     obs.disconnect();
 
     // Mismatched bootId yields Reset and clears last_event_id.

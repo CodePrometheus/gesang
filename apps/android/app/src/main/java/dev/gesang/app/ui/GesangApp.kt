@@ -176,7 +176,7 @@ internal fun GesangApp(
                             },
                             onOpenModels = {
                                 sheet = Sheet.MODELS
-                                model.loadModels()
+                                model.loadModelSettings()
                             },
                             onSignOut = { sheet = Sheet.SIGN_OUT },
                             modifier = Modifier.padding(innerPadding),
@@ -297,8 +297,9 @@ internal fun GesangApp(
                                 screen = Screen.LEARNING
                                 model.loadLearning()
                             },
-                        ) {
-                            sheet = it
+                        ) { selected ->
+                            if (selected == Sheet.MODELS) model.loadModelSettings()
+                            sheet = selected
                         }
                     Screen.LEARNING -> LearningScreen(state, model) { screen = Screen.HUB }
                 }
@@ -1065,7 +1066,6 @@ private fun ProfileScreen(
                     state.selectedModel?.let { "${it.provider}/${it.modelId}" }
                         ?: stringResource(R.string.models_server_default),
                 ) {
-                    model.loadModelSettings()
                     onSheet(Sheet.MODELS)
                 }
             }

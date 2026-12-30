@@ -377,6 +377,5 @@ private fun pushPhaseLabel(phase: PushPhase): String =
         PushPhase.SERVER_PENDING -> stringResource(R.string.notification_server_pending)
         PushPhase.REGISTERED -> stringResource(R.string.notification_registered)
         PushPhase.REVOCATION_PENDING -> stringResource(R.string.notification_revocation_pending)
-        PushPhase.REGISTRATION_FAILED -> stringResource(R.string.notification_registration_failed)
-        PushPhase.DISTRIBUTOR_MISSING -> stringResource(R.string.notification_distributor_missing)
+        PushPhase.UNAVAILABLE -> stringResource(R.string.notification_distributor_missing)
     }
