@@ -256,4 +256,10 @@
     <string name="lineage_status_drifted">Drifted</string>
     <string name="lineage_status_frozen">Frozen</string>
     <string name="lineage_status_draft">Draft</string>
+    <string name="ota_update_title">App update available</string>
+    <string name="ota_update_versions">Current %1$s · New %2$s</string>
+    <string name="ota_update_now">Update now</string>
+    <string name="ota_update_downloading">Downloading and verifying…</string>
+    <string name="ota_update_install_permission">Allow installing updates from Gesang in system settings, then tap Update now again.</string>
+    <string name="ota_update_failed">Update could not be verified. Your current app was kept unchanged.</string>
 </resources>

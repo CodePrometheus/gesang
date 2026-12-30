@@ -566,8 +566,106 @@ impl std::fmt::Debug for HubObservation {
     }
 }
 
+/// Version metadata and OTA update discovery payload exposed to native clients.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HubVersionView {
+    /// Running hub server crate version.
+    pub server_version: String,
+    /// Wire protocol version supported by the hub.
+    pub protocol_version: u32,
+    /// Deterministic Web Console build identifier.
+    pub ui_build_id: String,
+    /// Latest node connector version advertised by the hub, if present.
+    pub latest_node_version: Option<String>,
+    /// Latest Android APK `versionCode` advertised by the hub, if present.
+    pub android_latest_version_code: Option<u32>,
+    /// Latest Android APK `versionName` advertised by the hub, if present.
+    pub android_latest_version_name: Option<String>,
+    /// Expected lowercase hex SHA-256 digest of the Android APK artifact.
+    pub android_apk_sha256: Option<String>,
+    /// Hub-relative download path for the Android APK artifact.
+    pub android_apk_download_path: Option<String>,
+    /// Optional human-readable release notes summary.
+    pub release_notes: Option<String>,
+}
+
+impl From<gesang_api::HubVersionResponse> for HubVersionView {
+    fn from(value: gesang_api::HubVersionResponse) -> Self {
+        Self {
+            server_version: value.server_version,
+            protocol_version: value.protocol_version,
+            ui_build_id: value.ui_build_id,
+            latest_node_version: value.latest_node_version,
+            android_latest_version_code: value.android_latest_version_code,
+            android_latest_version_name: value.android_latest_version_name,
+            android_apk_sha256: value.android_apk_sha256,
+            android_apk_download_path: value.android_apk_download_path,
+            release_notes: value.release_notes,
+        }
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl Client {
+    /// Queries `GET /v1/version` for server, Web Console, node, and Android OTA metadata.
+    pub async fn check_hub_version(&self) -> Result<HubVersionView, ClientError> {
+        let ver: gesang_api::HubVersionResponse = self.get(&["v1", "version"]).await?;
+        Ok(ver.into())
+    }
+
+    /// Downloads a hosted release artifact, verifies lowercase hex SHA-256 in constant time,
+    /// and writes the verified bytes to `dest_path`.
+    pub async fn download_release_artifact(
+        &self,
+        artifact_name: String,
+        expected_sha256: String,
+        dest_path: String,
+    ) -> Result<(), ClientError> {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+
+        if artifact_name.is_empty()
+            || artifact_name.contains("..")
+            || !artifact_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        let response = self
+            .request(
+                Method::GET,
+                self.url(&["v1", "releases", "download", &artifact_name])?,
+            )
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let response = check_response(response).await?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| ClientError::InvalidResponse)?;
+        let digest = Sha256::digest(&bytes);
+        let mut actual_hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(actual_hex, "{b:02x}");
+        }
+        let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+        let a = actual_hex.as_bytes();
+        let b = expected_norm.as_bytes();
+        let mut diff = u8::from(a.len() != b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff != 0 {
+            return Err(ClientError::InvalidResponse);
+        }
+        std::fs::write(&dest_path, &bytes).map_err(|_| ClientError::InvalidInput {
+            field: "destPath".to_owned(),
+        })?;
+        Ok(())
+    }
+
     /// Lists all enrolled non-revoked host nodes for the authenticated owner.
     pub async fn list_nodes(&self) -> Result<Vec<NodeView>, ClientError> {
         let nodes: Vec<NodeRecord> = self.get(&["v1", "nodes"]).await?;

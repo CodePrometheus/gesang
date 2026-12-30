@@ -31,8 +31,23 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    signingConfigs {
+        val keystorePath = System.getenv("GESANG_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("GESANG_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("GESANG_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("GESANG_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
     buildTypes {
         release {
+            val hasReleaseKey = !System.getenv("GESANG_KEYSTORE_PATH").isNullOrBlank()
+            signingConfig =
+                if (hasReleaseKey) signingConfigs.getByName("release")
+                else signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
