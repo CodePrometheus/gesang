@@ -150,6 +150,24 @@ function extractStructuredDetail(detail: unknown, summary: string): StructuredDe
 
 export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }: InboxViewProps) {
   const [filter, setFilter] = useState<InboxFilter>("pending");
+  const [quickIdea, setQuickIdea] = useState("");
+  const [savingIdea, setSavingIdea] = useState(false);
+
+  async function handleQuickIdeaSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = quickIdea.trim();
+    if (!cleaned) return;
+    setSavingIdea(true);
+    try {
+      await client.createQuickIdea(cleaned);
+      setQuickIdea("");
+      onAnnounce("Idea captured for automatic triage.");
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "Failed to save idea.");
+    } finally {
+      setSavingIdea(false);
+    }
+  }
   const [resolvingIds, setResolvingIds] = useState<Record<string, string>>({});
   const [timeoutWarnings, setTimeoutWarnings] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -275,6 +293,20 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
           </button>
         </div>
       </div>
+
+      <form className="inline-form mb-3" onSubmit={(e) => void handleQuickIdeaSubmit(e)}>
+        <input
+          type="text"
+          className="input"
+          aria-label="Quick idea"
+          placeholder="Jot an idea or bug..."
+          value={quickIdea}
+          onChange={(e) => setQuickIdea(e.target.value)}
+        />
+        <button type="submit" className="btn btn-sm" disabled={savingIdea || !quickIdea.trim()}>
+          {savingIdea ? "Saving..." : "Capture idea"}
+        </button>
+      </form>
 
       {visible.length === 0 ? (
         <div className="empty-state card">

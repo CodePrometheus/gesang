@@ -32,6 +32,9 @@ import type {
   HeldChange,
   HubSseEvent,
   HubVersionResponse,
+  AutonomyJobRecord,
+  DispatchIdeaBatchResponse,
+  QuickIdeaRecord,
   LineageDocRecord,
   LineageDriftReport,
   LineageRevisionDiff,
@@ -907,6 +910,58 @@ export class GesangClient {
       `/v1/lineage/${encodeURIComponent(docId)}/sections/${encodeURIComponent(sectionSlug)}`,
       { body: req, signal },
     );
+  }
+
+  async triggerReviewCouncil(
+    docId: string,
+    signal?: AbortSignal,
+  ): Promise<AutonomyJobRecord> {
+    return this.requestJson<AutonomyJobRecord>(
+      "POST",
+      `/v1/lineage/${encodeURIComponent(docId)}/review-council`,
+      { signal },
+    );
+  }
+
+  async triggerTranscriptDistill(signal?: AbortSignal): Promise<AutonomyJobRecord> {
+    return this.requestJson<AutonomyJobRecord>(
+      "POST",
+      "/v1/memory/distill-transcripts",
+      { signal },
+    );
+  }
+
+  async listQuickIdeas(signal?: AbortSignal): Promise<QuickIdeaRecord[]> {
+    return this.requestJson<QuickIdeaRecord[]>("GET", "/v1/ideas", { signal });
+  }
+
+  async createQuickIdea(
+    rawText: string,
+    options?: { repoHint?: string; preferredNodeId?: string },
+    signal?: AbortSignal,
+  ): Promise<QuickIdeaRecord> {
+    return this.requestJson<QuickIdeaRecord>("POST", "/v1/ideas", {
+      body: {
+        rawText,
+        repoHint: options?.repoHint,
+        preferredNodeId: options?.preferredNodeId,
+      },
+      signal,
+    });
+  }
+
+  async dispatchIdeaBatch(
+    options?: { repoHint?: string; ideaIds?: string[]; maxBatchSize?: number },
+    signal?: AbortSignal,
+  ): Promise<DispatchIdeaBatchResponse> {
+    return this.requestJson<DispatchIdeaBatchResponse>("POST", "/v1/ideas/dispatch-batch", {
+      body: {
+        repoHint: options?.repoHint,
+        ideaIds: options?.ideaIds ?? [],
+        maxBatchSize: options?.maxBatchSize ?? 5,
+      },
+      signal,
+    });
   }
 
   async getHubVersion(signal?: AbortSignal): Promise<HubVersionResponse> {

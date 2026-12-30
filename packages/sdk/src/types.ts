@@ -836,3 +836,38 @@ export interface PatchLineageSectionResponse {
   doc: LineageDocRecord;
   concurrentlyChangedSections: string[];
 }
+
+export interface AutonomyJobRecord {
+  jobId: string;
+  ownerId: string;
+  nodeId?: string | null;
+  kind: "review_council" | "idea_triage" | "idea_batch_execute" | "transcript_distill";
+  status: "queued" | "running" | "completed" | "failed" | "awaiting_decision";
+  targetRef?: string | null;
+  resultSummary?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QuickIdeaRecord {
+  ideaId: string;
+  ownerId: string;
+  rawText: string;
+  status: "inbox" | "triaging" | "queued_small" | "dispatched" | "done" | "archived";
+  repoHint?: string | null;
+  category?: "bug" | "feature" | "refactor" | "docs" | null;
+  sizeBucket?: "small" | "large" | null;
+  batchId?: string | null;
+  lineageDocId?: string | null;
+  sessionId?: string | null;
+  proofSummary?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DispatchIdeaBatchResponse {
+  batchId: string;
+  jobId: string;
+  dispatchedIdeas: QuickIdeaRecord[];
+  batched: boolean;
+}

@@ -273,4 +273,7 @@
     <string name="auth_biometrics_prompt_subtitle">Confirm your identity to unlock Gesang Hub</string>
     <string name="auth_biometrics_cancel">Cancel</string>
     <string name="auth_biometrics_failed">Fingerprint verification failed.</string>
+    <string name="quick_idea_hint">Jot an idea or bug…</string>
+    <string name="quick_idea_submit">Capture idea</string>
+    <string name="quick_idea_saved">Idea captured for automatic triage.</string>
 </resources>

@@ -273,4 +273,7 @@
     <string name="auth_biometrics_prompt_subtitle">请验证身份以解锁 Gesang Hub</string>
     <string name="auth_biometrics_cancel">取消</string>
     <string name="auth_biometrics_failed">指纹验证失败。</string>
+    <string name="quick_idea_hint">随手记一个想法或 Bug…</string>
+    <string name="quick_idea_submit">记录想法</string>
+    <string name="quick_idea_saved">想法已提交，等待节点自动分拣。</string>
 </resources>

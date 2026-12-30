@@ -292,6 +292,26 @@ export function MemoryView({
               <button
                 type="button"
                 className="btn"
+                onClick={() => {
+                  void client
+                    .triggerTranscriptDistill()
+                    .then(() =>
+                      onAnnounce("Daytime transcript scan queued on online dev hosts."),
+                    )
+                    .catch((err) =>
+                      setError(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to queue transcript scan.",
+                      ),
+                    );
+                }}
+              >
+                Scan daytime transcripts
+              </button>
+              <button
+                type="button"
+                className="btn"
                 onClick={() => void onRefresh()}
                 disabled={loading}
               >
@@ -557,6 +577,20 @@ export function MemoryView({
                         Propose freeze
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        void client
+                          .triggerReviewCouncil(selectedDoc.docId)
+                          .then(() => onAnnounce("Review council queued on online dev host."))
+                          .catch((err) =>
+                            setError(err instanceof Error ? err.message : "Failed to start review council."),
+                          );
+                      }}
+                    >
+                      Run Review Council
+                    </button>
                     <button
                       type="button"
                       className="btn"

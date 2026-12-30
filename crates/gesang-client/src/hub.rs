@@ -566,6 +566,39 @@ impl std::fmt::Debug for HubObservation {
     }
 }
 
+/// Compact Quick Idea view exposed to native mobile clients.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QuickIdeaView {
+    /// Idea identifier.
+    pub idea_id: String,
+    /// Original one-line idea or bug text.
+    pub raw_text: String,
+    /// Human-readable status string (`inbox`, `triaging`, `queued_small`, `dispatched`, `done`, `archived`).
+    pub status: String,
+    /// Optional target repository hint.
+    pub repo_hint: Option<String>,
+    /// Optional classified category.
+    pub category: Option<String>,
+    /// Optional classified size bucket (`small` or `large`).
+    pub size_bucket: Option<String>,
+    /// Optional human-readable verification proof summary.
+    pub proof_summary: Option<String>,
+}
+
+impl From<gesang_api::QuickIdeaRecord> for QuickIdeaView {
+    fn from(value: gesang_api::QuickIdeaRecord) -> Self {
+        Self {
+            idea_id: value.idea_id.to_string(),
+            raw_text: value.raw_text,
+            status: value.status.as_str().to_owned(),
+            repo_hint: value.repo_hint,
+            category: value.category.map(|c| c.as_str().to_owned()),
+            size_bucket: value.size_bucket.map(|s| s.as_str().to_owned()),
+            proof_summary: value.proof_summary,
+        }
+    }
+}
+
 /// Result of a standalone native password sign-in (`POST /v1/auth/password`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PasswordLoginSession {
@@ -915,6 +948,28 @@ impl Client {
             return Err(ClientError::InvalidResponse);
         }
         Ok(())
+    }
+
+    /// Submits a one-line Quick Idea straight to the hub for automatic node triage.
+    pub async fn submit_quick_idea(
+        &self,
+        raw_text: String,
+        repo_hint: Option<String>,
+    ) -> Result<QuickIdeaView, ClientError> {
+        let req = gesang_api::CreateQuickIdeaRequest {
+            raw_text,
+            repo_hint,
+            preferred_node_id: None,
+        };
+        let record: gesang_api::QuickIdeaRecord =
+            self.send_json(Method::POST, &["v1", "ideas"], &req).await?;
+        Ok(record.into())
+    }
+
+    /// Lists Quick Ideas owned by the current authenticated owner.
+    pub async fn list_quick_ideas(&self) -> Result<Vec<QuickIdeaView>, ClientError> {
+        let records: Vec<gesang_api::QuickIdeaRecord> = self.get(&["v1", "ideas"]).await?;
+        Ok(records.into_iter().map(Into::into).collect())
     }
 
     /// Lists remote sessions across all connected nodes with optional filters.
