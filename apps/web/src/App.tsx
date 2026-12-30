@@ -1,780 +1,866 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  GesangApiError,
   GesangClient,
-  type AgentEvent,
   type ConversationState,
   type CorrectionKind,
+  type DecisionCardView,
   type GoalSnapshot,
-  type Grant,
   type HeldChange,
+  type LineageDocRecord,
   type LoopChange,
   type LoopSettings,
   type LoopSettingsPatch,
   type LoopStanding,
+  type MemoryRecord,
   type ModelChoice,
+  type NodeRecord,
   type PublishedArtifact,
+  type RemoteSessionView,
   type Schedule,
   type ScheduleDefinition,
   type SessionSnapshot,
   type WebhookTrigger,
   type WebhookTriggerDefinition,
 } from "@gesang/sdk";
-import { MobileDrawer } from "./components/MobileDrawer";
-import { RsiView } from "./components/RsiView";
-import { SchedulesWebhooksView } from "./components/SchedulesWebhooksView";
-import { WorkspaceView, formatGoalStatus, statusTone } from "./components/WorkspaceView";
+import { FleetView } from "./components/FleetView.js";
+import { InboxView } from "./components/InboxView.js";
+import { MemoryView } from "./components/MemoryView.js";
+import { MobileDrawer } from "./components/MobileDrawer.js";
+import { RsiView } from "./components/RsiView.js";
+import { SchedulesWebhooksView } from "./components/SchedulesWebhooksView.js";
+import { SettingsView } from "./components/SettingsView.js";
+import { WorkspaceView } from "./components/WorkspaceView.js";
 import {
   applyThemePreference,
   clearConnection,
+  getRenderedScheme,
   getThemePreference,
-  loadCachedGoals,
   loadConnection,
-  modeToPermissionTier,
   permissionTierToMode,
-  saveCachedGoals,
   saveConnection,
   shouldPersistDraft,
   type ThemePreference,
   type UiPermissionTier,
-} from "./state/storage";
+} from "./state/storage.js";
 
-type ActiveTab = "workspace" | "automation" | "rsi";
+type PrimaryTab = "inbox" | "fleet" | "memory" | "cloud" | "settings";
+type CloudSubTab = "goals" | "automation" | "rsi";
 
 export function App() {
-  const initialConn = useMemo(() => {
-    const params = new URLSearchParams(window.location.search);
-    const saved = loadConnection();
-    return {
-      baseUrl: params.get("baseUrl") ?? saved.baseUrl,
-      token: params.get("token") ?? saved.token,
-    };
-  }, []);
+  const initialConn = useMemo(() => loadConnection(), []);
+  const [baseUrl, setBaseUrl] = useState(
+    initialConn.baseUrl || (typeof window !== "undefined" ? window.location.origin : ""),
+  );
+  const [token, setToken] = useState(initialConn.token);
+  const [remember, setRemember] = useState(Boolean(initialConn.remember));
+  const [connectBaseInput, setConnectBaseInput] = useState(
+    initialConn.baseUrl || (typeof window !== "undefined" ? window.location.origin : ""),
+  );
+  const [connectTokenInput, setConnectTokenInput] = useState("");
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [switchingHub, setSwitchingHub] = useState(false);
 
-  const [baseUrlInput, setBaseUrlInput] = useState(initialConn.baseUrl);
-  const [tokenInput, setTokenInput] = useState(initialConn.token);
-  const [connection, setConnection] = useState(initialConn);
-  const [connectOpen, setConnectOpen] = useState(!initialConn.token);
-
-  const [activeTab, setActiveTab] = useState<ActiveTab>("workspace");
+  const [tab, setTab] = useState<PrimaryTab>("inbox");
+  const [cloudTab, setCloudTab] = useState<CloudSubTab>("goals");
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [themePref, setThemePref] = useState<ThemePreference>(() => getThemePreference());
+  const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
+    typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light",
+  );
+  const [renderedScheme, setRenderedScheme] = useState<"light" | "dark">(() => getRenderedScheme());
 
-  const [session, setSession] = useState<SessionSnapshot | null>(null);
-  const [activeGrant, setActiveGrant] = useState<Grant | null>(null);
-  const [permissionTier, setPermissionTier] = useState<UiPermissionTier>("read_only");
-  const [models, setModels] = useState<ModelChoice[]>([]);
-  const [selectedModel, setSelectedModel] = useState("");
+  const [announcement, setAnnouncement] = useState("");
+  const announce = useCallback((msg: string) => {
+    setAnnouncement("");
+    requestAnimationFrame(() => setAnnouncement(msg));
+  }, []);
 
-  // Instant-open history from localStorage; never holds empty drafts
-  const [goals, setGoals] = useState<GoalSnapshot[]>(() => loadCachedGoals());
+  // Multi-Host Hub state
+  const [sseState, setSseState] = useState<"live" | "reconnecting" | "offline">("offline");
+  const [hubLoading, setHubLoading] = useState(false);
+  const [nodes, setNodes] = useState<NodeRecord[]>([]);
+  const [sessions, setSessions] = useState<RemoteSessionView[]>([]);
+  const [decisions, setDecisions] = useState<DecisionCardView[]>([]);
+  const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [lineageDocs, setLineageDocs] = useState<LineageDocRecord[]>([]);
+
+  // Legacy Cloud agent state
+  const [agentSession, setAgentSession] = useState<SessionSnapshot | null>(null);
+  const [goals, setGoals] = useState<GoalSnapshot[]>([]);
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
-  const [draftText, setDraftText] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
   const [conversation, setConversation] = useState<ConversationState | null>(null);
   const [artifacts, setArtifacts] = useState<PublishedArtifact[]>([]);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [models, setModels] = useState<ModelChoice[]>([]);
+  const [selectedModel, setSelectedModel] = useState("");
+  const [permissionTier, setPermissionTier] = useState<UiPermissionTier>("read_only");
+  const [draft, setDraft] = useState("");
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [downloadingArtifactId, setDownloadingArtifactId] = useState<string | null>(null);
-  const [sseStatus, setSseStatus] = useState<"idle" | "connected" | "reconnecting" | "error">("idle");
+
+  const [rsiStanding, setRsiStanding] = useState<LoopStanding | null>(null);
+  const [rsiHeld, setRsiHeld] = useState<HeldChange[]>([]);
+  const [rsiCorrections, setRsiCorrections] = useState<CorrectionKind[]>([]);
+  const [rsiChanges, setRsiChanges] = useState<LoopChange[]>([]);
+  const [rsiSettings, setRsiSettings] = useState<LoopSettings | null>(null);
 
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookTrigger[]>([]);
-  const [automationLoading, setAutomationLoading] = useState(false);
-  const [automationError, setAutomationError] = useState<string | null>(null);
 
-  const [rsiStanding, setRsiStanding] = useState<LoopStanding | null>(null);
-  const [rsiChanges, setRsiChanges] = useState<LoopChange[]>([]);
-  const [rsiHeld, setRsiHeld] = useState<HeldChange[]>([]);
-  const [rsiCorrections, setRsiCorrections] = useState<CorrectionKind[]>([]);
-  const [rsiSettings, setRsiSettings] = useState<LoopSettings | null>(null);
-  const [rsiLoading, setRsiLoading] = useState(false);
-  const [rsiError, setRsiError] = useState<string | null>(null);
+  const hubRefreshTimer = useRef<number | null>(null);
 
-  const [globalError, setGlobalError] = useState<string | null>(null);
-
-  const client = useMemo(() => {
-    if (!connection.token) return null;
-    return new GesangClient({
-      baseUrl: connection.baseUrl.trim() || window.location.origin,
-      token: connection.token.trim(),
-    });
-  }, [connection]);
-
-  const agentId = session?.agent.id ?? null;
-
-  const selectedGoal = useMemo(
-    () => goals.find((g) => g.goalId === selectedGoalId) ?? null,
-    [goals, selectedGoalId],
+  const connected = token.trim().length > 0 && !switchingHub;
+  const client = useMemo(
+    () =>
+      new GesangClient({
+        baseUrl: (baseUrl || window.location.origin).replace(/\/+$/, ""),
+        token: token.trim(),
+      }),
+    [baseUrl, token],
   );
 
-  // Sync system color-scheme changes & cross-tab localStorage overrides
+  // Sync OS theme preference changes
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => {
-      setThemePref(getThemePreference());
+    const listener = (ev: MediaQueryListEvent) => {
+      setSystemScheme(ev.matches ? "dark" : "light");
+      setRenderedScheme(getRenderedScheme());
     };
-    mq.addEventListener("change", update);
-    window.addEventListener("storage", update);
-    return () => {
-      mq.removeEventListener("change", update);
-      window.removeEventListener("storage", update);
-    };
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
   }, []);
 
-  const handleSelectTheme = (pref: ThemePreference) => {
+  const handleChangeTheme = useCallback((pref: ThemePreference) => {
     applyThemePreference(pref);
     setThemePref(pref);
-  };
+    setRenderedScheme(getRenderedScheme());
+  }, []);
 
-  // Bootstrap session, goals, and models
-  useEffect(() => {
-    if (!client) {
-      setSession(null);
-      return;
-    }
-    const ac = new AbortController();
-    setGlobalError(null);
-
-    void (async () => {
-      try {
-        const snap = await client.self(ac.signal);
-        if (ac.signal.aborted) return;
-        setSession(snap);
-        setActiveGrant(snap.grant);
-        setPermissionTier(modeToPermissionTier(snap.grant?.mode));
-
-        const [goalPage, modelCatalog] = await Promise.all([
-          client.listGoals(snap.agent.id, { limit: 30 }, ac.signal),
-          client.models(snap.agent.id, ac.signal).catch(() => null),
-        ]);
-        if (ac.signal.aborted) return;
-        setGoals(goalPage.goals);
-        saveCachedGoals(goalPage.goals);
-
-        if (modelCatalog) {
-          setModels(modelCatalog.models);
-          if (modelCatalog.current) {
-            setSelectedModel(`${modelCatalog.current.provider}/${modelCatalog.current.modelId}`);
-          } else if (modelCatalog.models[0]) {
-            setSelectedModel(`${modelCatalog.models[0].provider}/${modelCatalog.models[0].modelId}`);
-          }
-        }
-      } catch (err) {
-        if (ac.signal.aborted) return;
-        setGlobalError(err instanceof Error ? err.message : "Failed to connect to gateway");
-      }
-    })();
-
-    return () => ac.abort();
-  }, [client]);
-
-  const loadGoalDetail = useCallback(
-    async (gId: string, signal?: AbortSignal) => {
-      if (!client || !agentId) return;
-      setLoadingDetail(true);
-      setDetailError(null);
-      try {
-        const [goalSnap, convSnap, artResp] = await Promise.all([
-          client.getGoal(agentId, gId, signal),
-          client.getConversation(agentId, gId, signal),
-          client.listArtifacts(agentId, gId, signal),
-        ]);
-        if (signal?.aborted) return;
-        setGoals((prev) => {
-          const updated = prev.some((g) => g.goalId === goalSnap.goalId)
-            ? prev.map((g) => (g.goalId === goalSnap.goalId ? goalSnap : g))
-            : [goalSnap, ...prev];
-          saveCachedGoals(updated);
-          return updated;
-        });
-        setConversation(convSnap);
-        setArtifacts(artResp.artifacts);
-      } catch (err) {
-        if (signal?.aborted) return;
-        setDetailError(err instanceof Error ? err.message : "Failed to load goal details");
-      } finally {
-        if (!signal?.aborted) setLoadingDetail(false);
-      }
-    },
-    [client, agentId],
+  const pendingCount = useMemo(
+    () => decisions.filter((d) => d.status === "pending").length,
+    [decisions],
+  );
+  const onlineCount = useMemo(
+    () => nodes.filter((n) => n.status === "online").length,
+    [nodes],
+  );
+  const driftedCount = useMemo(
+    () => lineageDocs.filter((d) => d.drifted).length,
+    [lineageDocs],
   );
 
-  // Load selected goal & subscribe to SSE with Last-Event-ID resumption
+  // Update document.title dynamically
   useEffect(() => {
-    if (!client || !agentId || !selectedGoalId) {
-      setConversation(null);
-      setArtifacts([]);
-      setSseStatus("idle");
+    const label =
+      tab === "inbox"
+        ? "Inbox"
+        : tab === "fleet"
+          ? "Fleet"
+          : tab === "memory"
+            ? "Memory"
+            : tab === "cloud"
+              ? "Cloud"
+              : "Settings";
+    document.title = pendingCount > 0 ? `(${pendingCount}) ${label} | Gesang` : `${label} | Gesang`;
+  }, [tab, pendingCount]);
+
+  const refreshHub = useCallback(async () => {
+    if (!connected) return;
+    setHubLoading(true);
+    try {
+      const [nList, sList, dList, mList, lList] = await Promise.all([
+        client.listNodes().catch(() => []),
+        client.listRemoteSessions().catch(() => []),
+        client.listDecisions().catch(() => []),
+        client.listMemories().catch(() => []),
+        client.listLineageDocs().catch(() => []),
+      ]);
+      setNodes(nList);
+      setSessions(sList);
+      setDecisions(dList);
+      setMemories(mList);
+      setLineageDocs(lList);
+    } finally {
+      setHubLoading(false);
+    }
+  }, [client, connected]);
+
+  const scheduleHubRefresh = useCallback(() => {
+    if (hubRefreshTimer.current !== null) return;
+    hubRefreshTimer.current = window.setTimeout(() => {
+      hubRefreshTimer.current = null;
+      void refreshHub();
+    }, 150);
+  }, [refreshHub]);
+
+  // Global Hub SSE observer
+  useEffect(() => {
+    if (!connected) {
+      setSseState("offline");
       return;
     }
-
+    void refreshHub();
     const ac = new AbortController();
-    void loadGoalDetail(selectedGoalId, ac.signal);
+    setSseState("reconnecting");
 
-    setSseStatus("connected");
     void (async () => {
       try {
-        for await (const event of client.streamEvents(agentId, {
-          goalId: selectedGoalId,
+        for await (const ev of client.streamHubEvents({
           signal: ac.signal,
           reconnect: true,
-          reconnectDelayMs: 1200,
-          onResyncRequired: async (_ev: AgentEvent) => {
-            await loadGoalDetail(selectedGoalId, ac.signal);
+          onReset: () => {
+            void refreshHub();
           },
           onError: () => {
-            if (!ac.signal.aborted) setSseStatus("reconnecting");
+            if (!ac.signal.aborted) setSseState("reconnecting");
           },
         })) {
           if (ac.signal.aborted) break;
-          setSseStatus("connected");
-          if (event.kind === "snapshot" && event.state && typeof event.state === "object") {
-            const st = event.state as Partial<GoalSnapshot>;
-            if (st.goalId) {
-              setGoals((prev) => {
-                const next = prev.map((g) => (g.goalId === st.goalId ? { ...g, ...st } : g));
-                saveCachedGoals(next);
-                return next;
-              });
-            }
-          } else if (event.kind === "update") {
-            void loadGoalDetail(selectedGoalId, ac.signal);
+          setSseState("live");
+          if (ev.kind === "decision.created") {
+            announce("New decision awaiting your attention in Inbox.");
           }
+          scheduleHubRefresh();
         }
-      } catch (err) {
-        if (!ac.signal.aborted) {
-          setSseStatus("error");
-          setDetailError(err instanceof Error ? err.message : "Event stream disconnected");
-        }
+      } catch {
+        if (!ac.signal.aborted) setSseState("offline");
       }
     })();
 
-    return () => ac.abort();
-  }, [client, agentId, selectedGoalId, loadGoalDetail]);
+    return () => {
+      ac.abort();
+      if (hubRefreshTimer.current !== null) {
+        window.clearTimeout(hubRefreshTimer.current);
+        hubRefreshTimer.current = null;
+      }
+    };
+  }, [client, connected, refreshHub, scheduleHubRefresh, announce]);
 
-  const loadAutomation = useCallback(async () => {
-    if (!client || !agentId) return;
-    setAutomationLoading(true);
-    setAutomationError(null);
+  // Load Cloud agent data lazily when visiting Cloud tab
+  const refreshCloud = useCallback(async () => {
+    if (!connected) return;
+    setCloudLoading(true);
+    setCloudError(null);
     try {
-      const [s, w] = await Promise.all([
-        client.listSchedules(agentId),
-        client.listWebhooks(agentId),
-      ]);
-      setSchedules(s);
-      setWebhooks(w);
-    } catch (err) {
-      setAutomationError(err instanceof Error ? err.message : "Failed to load schedules & webhooks");
-    } finally {
-      setAutomationLoading(false);
-    }
-  }, [client, agentId]);
-
-  const loadRsi = useCallback(async () => {
-    if (!client || !agentId) return;
-    setRsiLoading(true);
-    setRsiError(null);
-    try {
-      const [standing, changes, held, corrections, settings] = await Promise.all([
-        client.rsiStanding(agentId),
-        client.rsiChanges(agentId),
-        client.rsiHeld(agentId),
-        client.rsiCorrections(agentId),
-        client.rsiSettings(agentId),
-      ]);
+      const snap = await client.self();
+      setAgentSession(snap);
+      const agentId = snap.agent.id;
+      const [page, modelChoices, standing, held, corrections, changes, settings, scheds, hooks] =
+        await Promise.all([
+          client.listGoals(agentId, { limit: 50 }).catch(() => ({ goals: [] })),
+          client.models(agentId).catch(() => ({ models: [], current: null })),
+          client.rsiStanding(agentId).catch(() => null),
+          client.rsiHeld(agentId).catch(() => []),
+          client.rsiCorrections(agentId).catch(() => []),
+          client.rsiChanges(agentId).catch(() => []),
+          client.rsiSettings(agentId).catch(() => null),
+          client.listSchedules(agentId).catch(() => []),
+          client.listWebhooks(agentId).catch(() => []),
+        ]);
+      setGoals(page.goals);
+      setModels(modelChoices.models);
+      if (modelChoices.current) {
+        setSelectedModel(`${modelChoices.current.provider}/${modelChoices.current.modelId}`);
+      }
       setRsiStanding(standing);
-      setRsiChanges(changes);
       setRsiHeld(held);
       setRsiCorrections(corrections);
+      setRsiChanges(changes);
       setRsiSettings(settings);
+      setSchedules(scheds);
+      setWebhooks(hooks);
     } catch (err) {
-      setRsiError(err instanceof Error ? err.message : "Failed to load RSI state");
+      setCloudError(err instanceof Error ? err.message : "Failed to load cloud agent state.");
     } finally {
-      setRsiLoading(false);
+      setCloudLoading(false);
     }
-  }, [client, agentId]);
+  }, [client, connected]);
 
   useEffect(() => {
-    if (!client || !agentId) return;
-    if (activeTab === "automation") void loadAutomation();
-    if (activeTab === "rsi") void loadRsi();
-  }, [activeTab, client, agentId, loadAutomation, loadRsi]);
-
-  const ensureActiveGrant = async (): Promise<Grant> => {
-    if (!client || !agentId) throw new Error("Not connected");
-    const desiredMode = permissionTierToMode(permissionTier);
-    if (activeGrant && !activeGrant.revokedAt && activeGrant.mode === desiredMode) {
-      return activeGrant;
+    if (connected && tab === "cloud" && !agentSession) {
+      void refreshCloud();
     }
-    const granted = await client.putGrant(agentId, { mode: desiredMode, scopes: [] });
-    setActiveGrant(granted);
-    return granted;
-  };
+  }, [connected, tab, agentSession, refreshCloud]);
 
-  const handleChangePermissionTier = async (tier: UiPermissionTier) => {
-    setPermissionTier(tier);
-    if (!client || !agentId) return;
-    try {
-      const granted = await client.putGrant(agentId, {
-        mode: permissionTierToMode(tier),
-        scopes: [],
-      });
-      setActiveGrant(granted);
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : "Failed to update permission");
-    }
-  };
-
-  const handleSubmitDraft = async () => {
-    if (!client || !agentId || !shouldPersistDraft(draftText)) return;
-    setSubmitting(true);
-    setDetailError(null);
-    try {
-      const text = draftText.trim();
-      const grant = await ensureActiveGrant();
-      if (!selectedGoal) {
-        const receipt = await client.submitCommand(agentId, {
-          authorization: { kind: "grant", id: grant.id, version: grant.version },
-          command: {
-            kind: "goal.submit",
-            objective: text,
-            completionCriteria: [],
-            grant: { id: grant.id, version: grant.version },
-          },
-        });
-        setDraftText("");
-        const eng = receipt.engineReceipt as { goalId?: string } | null;
-        if (eng?.goalId) {
-          setSelectedGoalId(eng.goalId);
-          await loadGoalDetail(eng.goalId);
-        } else {
-          const page = await client.listGoals(agentId, { limit: 30 });
-          setGoals(page.goals);
-          saveCachedGoals(page.goals);
-          if (page.goals[0]) setSelectedGoalId(page.goals[0].goalId);
-        }
-      } else {
-        await client.submitCommand(agentId, {
-          authorization: { kind: "owner" },
-          command: {
-            kind: "goal.input",
-            goalId: selectedGoal.goalId,
-            expectedVersion: selectedGoal.version,
-            text,
-            questionId: selectedGoal.waiting?.questionId,
-          },
-        });
-        setDraftText("");
-        await loadGoalDetail(selectedGoal.goalId);
+  const loadGoalDetail = useCallback(
+    async (goalId: string) => {
+      if (!agentSession) return;
+      setCloudLoading(true);
+      try {
+        const [conv, arts] = await Promise.all([
+          client.getConversation(agentSession.agent.id, goalId).catch(() => null),
+          client
+            .listArtifacts(agentSession.agent.id, goalId)
+            .then((r) => r.artifacts)
+            .catch(() => []),
+        ]);
+        setConversation(conv);
+        setArtifacts(arts);
+      } finally {
+        setCloudLoading(false);
       }
+    },
+    [agentSession, client],
+  );
+
+  useEffect(() => {
+    if (selectedGoalId && agentSession) {
+      void loadGoalDetail(selectedGoalId);
+    }
+  }, [selectedGoalId, agentSession, loadGoalDetail]);
+
+  async function handleConnect(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanedUrl = (connectBaseInput.trim() || window.location.origin).replace(/\/+$/, "");
+    const cleanedToken = connectTokenInput.trim();
+    if (!cleanedToken) {
+      setConnectError("Bearer token is required.");
+      return;
+    }
+    setConnectError(null);
+    const probe = new GesangClient({ baseUrl: cleanedUrl, token: cleanedToken });
+    try {
+      await probe.listNodes();
     } catch (err) {
-      setDetailError(
-        err instanceof GesangApiError ? `${err.code}: ${err.message}` : "Failed to submit command",
+      setConnectError(
+        err instanceof Error
+          ? `Could not verify token against ${cleanedUrl}: ${err.message}`
+          : "Authentication failed.",
       );
+      return;
+    }
+    saveConnection({ baseUrl: cleanedUrl, token: cleanedToken, remember });
+    setBaseUrl(cleanedUrl);
+    setToken(cleanedToken);
+    setConnectTokenInput("");
+    setSwitchingHub(false);
+    setTab("inbox");
+    announce("Connected to Gesang Hub.");
+  }
+
+  function handleSignOut() {
+    clearConnection();
+    setToken("");
+    setNodes([]);
+    setSessions([]);
+    setDecisions([]);
+    setMemories([]);
+    setLineageDocs([]);
+    setAgentSession(null);
+    setGoals([]);
+    setSelectedGoalId(null);
+    setConversation(null);
+    setArtifacts([]);
+    setSwitchingHub(false);
+    setSseState("offline");
+  }
+
+  async function handleSubmitGoal() {
+    if (!agentSession || !shouldPersistDraft(draft)) return;
+    setSubmitting(true);
+    setCloudError(null);
+    try {
+      const grant = agentSession.grant;
+      if (!grant) {
+        setCloudError("No active grant on this cloud agent.");
+        return;
+      }
+      const selectedGoal = goals.find((g) => g.goalId === selectedGoalId) ?? null;
+      await client.submitCommand(agentSession.agent.id, {
+        authorization: { kind: "grant", id: grant.id, version: grant.version },
+        command: selectedGoal
+          ? {
+              kind: "goal.input",
+              goalId: selectedGoal.goalId,
+              expectedVersion: selectedGoal.version,
+              text: draft.trim(),
+              grant: { id: grant.id, version: grant.version },
+            }
+          : {
+              kind: "goal.submit",
+              objective: draft.trim(),
+              completionCriteria: [],
+              grant: { id: grant.id, version: grant.version },
+            },
+      });
+      setDraft("");
+      await refreshCloud();
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : "Failed to submit command.");
     } finally {
       setSubmitting(false);
     }
-  };
+  }
 
-  const handleStopGoal = async () => {
-    if (!client || !agentId || !selectedGoal) return;
+  async function handleStopGoal() {
+    if (!agentSession || !agentSession.grant || !selectedGoalId) return;
+    const goal = goals.find((g) => g.goalId === selectedGoalId);
+    if (!goal) return;
     setSubmitting(true);
     try {
-      await client.submitCommand(agentId, {
-        authorization: { kind: "owner" },
+      await client.submitCommand(agentSession.agent.id, {
+        authorization: {
+          kind: "grant",
+          id: agentSession.grant.id,
+          version: agentSession.grant.version,
+        },
         command: {
           kind: "goal.stop",
-          goalId: selectedGoal.goalId,
-          expectedVersion: selectedGoal.version,
+          goalId: goal.goalId,
+          expectedVersion: goal.version,
         },
       });
-      await loadGoalDetail(selectedGoal.goalId);
+      await refreshCloud();
     } catch (err) {
-      setDetailError(err instanceof Error ? err.message : "Failed to stop goal");
+      setCloudError(err instanceof Error ? err.message : "Failed to stop goal.");
     } finally {
       setSubmitting(false);
     }
-  };
+  }
 
-  const handleDownloadArtifact = async (art: PublishedArtifact) => {
-    if (!client || !agentId || !selectedGoal) return;
+  async function handleDownloadArtifact(art: PublishedArtifact) {
+    if (!agentSession) return;
     setDownloadingArtifactId(art.artifactId);
     try {
-      const downloaded = await client.downloadArtifact(agentId, selectedGoal.goalId, art.artifactId, {
-        expectedSha256: art.sha256,
-      });
-      const blob = new Blob([new Uint8Array(downloaded.bytes)], {
-        type: downloaded.contentType ?? "application/octet-stream",
-      });
+      const downloaded = await client.downloadArtifact(
+        agentSession.agent.id,
+        art.goalId,
+        art.artifactId,
+        { expectedSha256: art.sha256 },
+      );
+      const bytes = downloaded.bytes;
+      const blob = new Blob(
+        [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+        {
+          type: downloaded.contentType || "application/octet-stream",
+        },
+      );
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = downloaded.filename ?? art.name;
-      document.body.appendChild(a);
+      a.download = downloaded.filename || art.name;
       a.click();
-      a.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
-      setDetailError(err instanceof Error ? err.message : "Artifact download failed");
+      setCloudError(err instanceof Error ? err.message : "Artifact download failed.");
     } finally {
       setDownloadingArtifactId(null);
     }
-  };
+  }
 
-  const sidebarContent = (
-    <>
-      <div className="sidebar-header">
-        <div className="brand">
-          <img
-            src="/gesang-flower-light.svg"
-            alt=""
-            width={22}
-            height={22}
-            className="brand-logo-light"
-          />
-          <img
-            src="/gesang-flower-dark.svg"
-            alt=""
-            width={22}
-            height={22}
-            className="brand-logo-dark"
-          />
-          <span>Gesang</span>
+  const logoSrc =
+    renderedScheme === "dark" ? "/gesang-flower-dark.svg" : "/gesang-flower-light.svg";
+
+  if (!connected) {
+    return (
+      <main className="connect-screen">
+        <div className="connect-card">
+          <div className="connect-header">
+            <img src={logoSrc} alt="Gesang emblem" className="brand-mark-lg" />
+            <h1>Connect to Gesang Hub</h1>
+            <p className="muted text-sm">
+              Enter your Hub endpoint and bearer token to manage connected macOS and Linux hosts,
+              global memory, and lineage documents.
+            </p>
+          </div>
+          {connectError && (
+            <div className="callout callout-err" role="alert">
+              {connectError}
+            </div>
+          )}
+          <form className="dialog-form" onSubmit={(e) => void handleConnect(e)}>
+            <div className="field">
+              <label htmlFor="connect-url">Hub endpoint</label>
+              <input
+                id="connect-url"
+                type="url"
+                className="input mono"
+                placeholder="http://127.0.0.1:8787"
+                value={connectBaseInput}
+                onChange={(e) => setConnectBaseInput(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="connect-token">Bearer token</label>
+              <input
+                id="connect-token"
+                type="password"
+                className="input mono"
+                placeholder="Paste owner or device token"
+                value={connectTokenInput}
+                onChange={(e) => setConnectTokenInput(e.target.value)}
+                autoComplete="off"
+                required
+                autoFocus
+              />
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+              />
+              <span>Remember session on this browser</span>
+            </label>
+            <button type="submit" className="btn btn-primary">
+              Connect
+            </button>
+          </form>
+          <p className="muted text-xs">
+            For self-hosted deployments, read the owner token from{" "}
+            <span className="mono">gesang-data/keys/owner.token</span> or issue a scoped device
+            token via <span className="mono">gesang invite issue</span>.
+          </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => {
-            setSelectedGoalId(null);
-            setDraftText("");
-            setActiveTab("workspace");
-            setDrawerOpen(false);
-          }}
-        >
-          New goal
-        </button>
+      </main>
+    );
+  }
+
+  const navContent = (
+    <>
+      <div className="sidebar-brand">
+        <img src={logoSrc} alt="Gesang emblem" className="brand-mark" />
+        <div>
+          <div className="brand-title">gesang</div>
+          <div className="brand-subtitle">Multi-host hub</div>
+        </div>
       </div>
 
-      <nav className="nav-tabs" aria-label="Primary views">
+      <nav className="sidebar-nav" aria-label="Primary navigation">
         <button
           type="button"
-          className="nav-tab"
-          aria-current={activeTab === "workspace" ? "page" : undefined}
+          className={tab === "inbox" ? "nav-item active" : "nav-item"}
+          aria-current={tab === "inbox" ? "page" : undefined}
           onClick={() => {
-            setActiveTab("workspace");
+            setTab("inbox");
             setDrawerOpen(false);
           }}
         >
-          <span>Workspace</span>
+          <span className="nav-label">Inbox</span>
+          {pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}
         </button>
+
         <button
           type="button"
-          className="nav-tab"
-          aria-current={activeTab === "automation" ? "page" : undefined}
+          className={tab === "fleet" ? "nav-item active" : "nav-item"}
+          aria-current={tab === "fleet" ? "page" : undefined}
           onClick={() => {
-            setActiveTab("automation");
+            setTab("fleet");
             setDrawerOpen(false);
           }}
         >
-          <span>Schedules &amp; Webhooks</span>
+          <span className="nav-label">Fleet</span>
+          <span className="nav-count">
+            {onlineCount}/{nodes.length}
+          </span>
         </button>
+
         <button
           type="button"
-          className="nav-tab"
-          aria-current={activeTab === "rsi" ? "page" : undefined}
+          className={tab === "memory" ? "nav-item active" : "nav-item"}
+          aria-current={tab === "memory" ? "page" : undefined}
           onClick={() => {
-            setActiveTab("rsi");
+            setTab("memory");
             setDrawerOpen(false);
           }}
         >
-          <span>RSI</span>
-          {rsiHeld.length > 0 && <span className="muted num">{rsiHeld.length}</span>}
+          <span className="nav-label">Memory</span>
+          {driftedCount > 0 && <span className="status-dot warn" aria-label="Drifted lineage" />}
+        </button>
+
+        <button
+          type="button"
+          className={tab === "cloud" ? "nav-item active" : "nav-item"}
+          aria-current={tab === "cloud" ? "page" : undefined}
+          onClick={() => {
+            setTab("cloud");
+            setDrawerOpen(false);
+          }}
+        >
+          <span className="nav-label">Cloud</span>
+        </button>
+
+        <button
+          type="button"
+          className={tab === "settings" ? "nav-item active" : "nav-item"}
+          aria-current={tab === "settings" ? "page" : undefined}
+          onClick={() => {
+            setTab("settings");
+            setDrawerOpen(false);
+          }}
+        >
+          <span className="nav-label">Settings</span>
         </button>
       </nav>
 
-      <div className="sidebar-section-header">
-        <span>History</span>
-        <span className="num">{goals.length}</span>
-      </div>
-
-      <div className="history-list" role="listbox" aria-label="Goal history">
-        {goals.length === 0 ? (
-          <div className="muted" style={{ padding: "12px 10px", fontSize: "12px" }}>
-            No goals yet.
-          </div>
-        ) : (
-          goals.map((g) => (
-            <button
-              key={g.goalId}
-              type="button"
-              role="option"
-              aria-selected={selectedGoalId === g.goalId && activeTab === "workspace"}
-              className="history-item"
-              onClick={() => {
-                setSelectedGoalId(g.goalId);
-                setActiveTab("workspace");
-                setDrawerOpen(false);
-              }}
-            >
-              <span className="history-item-title">{g.objective}</span>
-              <span className="history-item-meta">
-                <span className="status-dot-wrap">
-                  <span className="status-dot" data-tone={statusTone(g.status)} />
-                  {formatGoalStatus(g.status)}
-                </span>
-                <span className="mono">{g.goalId.slice(0, 8)}</span>
-              </span>
-            </button>
-          ))
-        )}
-      </div>
-
       <div className="sidebar-footer">
-        <div className="footer-row">
-          <span className="status-dot-wrap">
-            <span className="status-dot" data-tone={session ? "ok" : "warn"} />
-            {session ? `Agent ${session.agent.id.slice(0, 8)}` : "Disconnected"}
+        <div className="sse-status">
+          <span
+            className={
+              sseState === "live"
+                ? "status-dot ok"
+                : sseState === "reconnecting"
+                  ? "status-dot warn"
+                  : "status-dot err"
+            }
+          />
+          <span>
+            {sseState === "live"
+              ? "Live"
+              : sseState === "reconnecting"
+                ? "Reconnecting..."
+                : "Offline"}
           </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setConnectOpen((v) => !v)}
-          >
-            {session ? "Settings" : "Connect"}
-          </button>
         </div>
+        <div className="muted text-xs truncate mono">{baseUrl}</div>
       </div>
     </>
   );
 
+  const selectedGoal = goals.find((g) => g.goalId === selectedGoalId) ?? null;
+
   return (
     <div className="app-shell">
-      <aside className="sidebar sidebar-desktop" aria-label="Sidebar">
-        {sidebarContent}
-      </aside>
+      <a href="#main-content" className="skip-link">
+        Skip to content
+      </a>
+
+      <aside className="sidebar">{navContent}</aside>
 
       <MobileDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}>
-        {sidebarContent}
+        {navContent}
       </MobileDrawer>
 
-      <main className="main-pane">
-        <header className="topbar">
-          <div className="topbar-left">
-            <button
-              type="button"
-              className="btn btn-sm mobile-menu-btn"
-              aria-label="Open navigation menu"
-              aria-expanded={drawerOpen}
-              aria-controls="mobile-nav-drawer"
-              onClick={() => setDrawerOpen(true)}
-            >
-              Menu
-            </button>
-            <h1 className="topbar-title">
-              {activeTab === "workspace"
-                ? selectedGoal?.objective ?? "New goal"
-                : activeTab === "automation"
-                  ? "Schedules & Webhooks"
-                  : "Recursive self-improvement"}
-            </h1>
-          </div>
-          <div className="topbar-right">
-            <div className="segmented" role="group" aria-label="Color scheme">
-              {(["system", "light", "dark"] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={themePref === mode}
-                  onClick={() => handleSelectTheme(mode)}
-                >
-                  {mode[0]!.toUpperCase() + mode.slice(1)}
-                </button>
-              ))}
-            </div>
-          </div>
+      <div className="main-area">
+        <header className="mobile-topbar">
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Open navigation"
+            onClick={() => setDrawerOpen(true)}
+          >
+            Menu
+          </button>
+          <span className="font-semibold">gesang</span>
+          <span className="sse-status">
+            <span
+              className={
+                sseState === "live"
+                  ? "status-dot ok"
+                  : sseState === "reconnecting"
+                    ? "status-dot warn"
+                    : "status-dot err"
+              }
+            />
+          </span>
         </header>
 
-        {globalError && (
-          <div style={{ padding: "12px 24px 0" }}>
-            <div className="inline-error" role="alert">
-              <span>{globalError}</span>
-              <button type="button" className="btn btn-sm" onClick={() => setGlobalError(null)}>
-                Dismiss
-              </button>
-            </div>
-          </div>
-        )}
+        <main id="main-content" className="main-area">
+          {tab === "inbox" && (
+            <InboxView
+              client={client}
+              decisions={decisions}
+              loading={hubLoading}
+              onRefresh={refreshHub}
+              onAnnounce={announce}
+            />
+          )}
 
-        {connectOpen && (
-          <section style={{ padding: "16px 24px 0" }} aria-label="Gateway connection">
-            <form
-              className="panel form-grid"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const next = { baseUrl: baseUrlInput.trim(), token: tokenInput.trim() };
-                saveConnection(next);
-                setConnection(next);
-                setConnectOpen(false);
-              }}
-            >
-              <div className="field">
-                <label htmlFor="conn-url">Gateway URL (blank = current origin)</label>
-                <input
-                  id="conn-url"
-                  className="input mono"
-                  placeholder="http://127.0.0.1:8080"
-                  value={baseUrlInput}
-                  onChange={(e) => setBaseUrlInput(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="conn-token">Bearer token</label>
-                <input
-                  id="conn-token"
-                  type="password"
-                  className="input mono"
-                  placeholder="Enter owner token"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  required
-                />
-              </div>
-              <div style={{ display: "flex", gap: "8px" }}>
-                <button type="submit" className="btn btn-primary">
-                  Connect
+          {tab === "fleet" && (
+            <FleetView
+              client={client}
+              baseUrl={baseUrl}
+              nodes={nodes}
+              sessions={sessions}
+              onRefresh={refreshHub}
+              onAnnounce={announce}
+            />
+          )}
+
+          {tab === "memory" && (
+            <MemoryView
+              client={client}
+              memories={memories}
+              lineageDocs={lineageDocs}
+              loading={hubLoading}
+              onRefresh={refreshHub}
+              onAnnounce={announce}
+            />
+          )}
+
+          {tab === "cloud" && (
+            <div className="view-container flush">
+              <div className="subtab-bar" role="tablist" aria-label="Cloud sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={cloudTab === "goals"}
+                  className={cloudTab === "goals" ? "subtab active" : "subtab"}
+                  onClick={() => setCloudTab("goals")}
+                >
+                  Goals
                 </button>
-                {connection.token && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      clearConnection();
-                      setConnection({ baseUrl: "", token: "" });
-                      setTokenInput("");
-                    }}
-                  >
-                    Disconnect
-                  </button>
-                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={cloudTab === "automation"}
+                  className={cloudTab === "automation" ? "subtab active" : "subtab"}
+                  onClick={() => setCloudTab("automation")}
+                >
+                  Automation
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={cloudTab === "rsi"}
+                  className={cloudTab === "rsi" ? "subtab active" : "subtab"}
+                  onClick={() => setCloudTab("rsi")}
+                >
+                  Cloud RSI
+                </button>
               </div>
-            </form>
-          </section>
-        )}
 
-        {activeTab === "workspace" && (
-          <WorkspaceView
-            selectedGoal={selectedGoal}
-            conversation={conversation}
-            artifacts={artifacts}
-            loadingDetail={loadingDetail}
-            detailError={detailError}
-            onRetryDetail={() => selectedGoalId && void loadGoalDetail(selectedGoalId)}
-            draftText={draftText}
-            onDraftChange={setDraftText}
-            onSubmitDraft={() => void handleSubmitDraft()}
-            submitting={submitting}
-            onStopGoal={() => void handleStopGoal()}
-            permissionTier={permissionTier}
-            onChangePermissionTier={(tier) => void handleChangePermissionTier(tier)}
-            models={models}
-            selectedModel={selectedModel}
-            onChangeModel={setSelectedModel}
-            onDownloadArtifact={(art) => void handleDownloadArtifact(art)}
-            downloadingArtifactId={downloadingArtifactId}
-            sseStatus={sseStatus}
-            connected={Boolean(client && agentId)}
-          />
-        )}
+              {cloudTab === "goals" && (
+                <WorkspaceView
+                  connected={connected}
+                  selectedGoal={selectedGoal}
+                  conversation={conversation}
+                  artifacts={artifacts}
+                  models={models}
+                  selectedModel={selectedModel}
+                  permissionTier={permissionTier}
+                  draftText={draft}
+                  submitting={submitting}
+                  loadingDetail={cloudLoading}
+                  detailError={cloudError}
+                  sseStatus={sseState === "live" ? "connected" : sseState === "reconnecting" ? "reconnecting" : "idle"}
+                  downloadingArtifactId={downloadingArtifactId}
+                  onDraftChange={setDraft}
+                  onChangeModel={setSelectedModel}
+                  onChangePermissionTier={setPermissionTier}
+                  onSubmitDraft={() => void handleSubmitGoal()}
+                  onStopGoal={() => void handleStopGoal()}
+                  onRetryDetail={() => void refreshCloud()}
+                  onDownloadArtifact={(art) => void handleDownloadArtifact(art)}
+                />
+              )}
 
-        {activeTab === "automation" && (
-          <SchedulesWebhooksView
-            schedules={schedules}
-            webhooks={webhooks}
-            loading={automationLoading}
-            error={automationError}
-            onRefresh={() => void loadAutomation()}
-            onCreateSchedule={async (def: Omit<ScheduleDefinition, "authorization">) => {
-              if (!client || !agentId) return;
-              const grant = await ensureActiveGrant();
-              const rawPayload = def.payload as { objective?: string };
-              await client.createSchedule(agentId, {
-                ...def,
-                payload: {
-                  kind: "goal.submit",
-                  objective: rawPayload.objective ?? "",
-                  completionCriteria: [],
-                  grant: { id: grant.id, version: grant.version },
-                },
-                authorization: { kind: "grant", id: grant.id, version: grant.version },
-              });
-              await loadAutomation();
-            }}
-            onDeleteSchedule={async (id) => {
-              if (!client || !agentId) return;
-              await client.deleteSchedule(agentId, id);
-              await loadAutomation();
-            }}
-            onCreateWebhook={async (def: Omit<WebhookTriggerDefinition, "authorization">) => {
-              if (!client || !agentId) return;
-              const grant = await ensureActiveGrant();
-              const rawPayload = def.payload as { objective?: string };
-              await client.createWebhook(agentId, {
-                ...def,
-                payload: {
-                  kind: "goal.submit",
-                  objective: rawPayload.objective ?? "",
-                  completionCriteria: [],
-                  grant: { id: grant.id, version: grant.version },
-                },
-                authorization: { kind: "grant", id: grant.id, version: grant.version },
-              });
-              await loadAutomation();
-            }}
-            onDeleteWebhook={async (id) => {
-              if (!client || !agentId) return;
-              await client.deleteWebhook(agentId, id);
-              await loadAutomation();
-            }}
-          />
-        )}
+              {cloudTab === "automation" && (
+                <SchedulesWebhooksView
+                  schedules={schedules}
+                  webhooks={webhooks}
+                  loading={cloudLoading}
+                  error={cloudError}
+                  onRefresh={() => void refreshCloud()}
+                  onCreateSchedule={async (def: Omit<ScheduleDefinition, "authorization">) => {
+                    if (!agentSession) return;
+                    const authorization = agentSession.grant
+                      ? {
+                          kind: "grant" as const,
+                          id: agentSession.grant.id,
+                          version: agentSession.grant.version,
+                        }
+                      : { kind: "owner" as const };
+                    await client.createSchedule(agentSession.agent.id, {
+                      ...def,
+                      authorization,
+                    });
+                    await refreshCloud();
+                  }}
+                  onDeleteSchedule={async (id: string) => {
+                    if (!agentSession) return;
+                    await client.deleteSchedule(agentSession.agent.id, id);
+                    await refreshCloud();
+                  }}
+                  onCreateWebhook={async (def: Omit<WebhookTriggerDefinition, "authorization">) => {
+                    if (!agentSession) return;
+                    const authorization = agentSession.grant
+                      ? {
+                          kind: "grant" as const,
+                          id: agentSession.grant.id,
+                          version: agentSession.grant.version,
+                        }
+                      : { kind: "owner" as const };
+                    await client.createWebhook(agentSession.agent.id, {
+                      ...def,
+                      authorization,
+                    });
+                    await refreshCloud();
+                  }}
+                  onDeleteWebhook={async (id: string) => {
+                    if (!agentSession) return;
+                    await client.deleteWebhook(agentSession.agent.id, id);
+                    await refreshCloud();
+                  }}
+                />
+              )}
 
-        {activeTab === "rsi" && (
-          <RsiView
-            standing={rsiStanding}
-            changes={rsiChanges}
-            held={rsiHeld}
-            corrections={rsiCorrections}
-            settings={rsiSettings}
-            loading={rsiLoading}
-            error={rsiError}
-            onRefresh={() => void loadRsi()}
-            onUndoChange={async (id) => {
-              if (!client || !agentId) return;
-              await client.rsiUndo(agentId, id);
-              await loadRsi();
-            }}
-            onDecideHeld={async (id, approve) => {
-              if (!client || !agentId) return;
-              await client.rsiDecideHeld(agentId, id, approve);
-              await loadRsi();
-            }}
-            onAnswerCorrection={async (key, learn) => {
-              if (!client || !agentId) return;
-              await client.rsiAnswerCorrection(agentId, key, learn);
-              await loadRsi();
-            }}
-            onUpdateSettings={async (patch: LoopSettingsPatch) => {
-              if (!client || !agentId) return;
-              const updated = await client.updateRsiSettings(agentId, patch);
-              setRsiSettings(updated);
-              await loadRsi();
-            }}
-          />
-        )}
-      </main>
+              {cloudTab === "rsi" && (
+                <RsiView
+                  standing={rsiStanding}
+                  held={rsiHeld}
+                  corrections={rsiCorrections}
+                  changes={rsiChanges}
+                  settings={rsiSettings}
+                  loading={cloudLoading}
+                  error={cloudError}
+                  onRefresh={() => void refreshCloud()}
+                  onDecideHeld={async (id: string, approve: boolean) => {
+                    if (!agentSession) return;
+                    await client.rsiDecideHeld(agentSession.agent.id, id, approve);
+                    await refreshCloud();
+                  }}
+                  onUndoChange={async (id: string) => {
+                    if (!agentSession) return;
+                    await client.rsiUndo(agentSession.agent.id, id);
+                    await refreshCloud();
+                  }}
+                  onAnswerCorrection={async (key: string, learn: boolean) => {
+                    if (!agentSession) return;
+                    await client.rsiAnswerCorrection(agentSession.agent.id, key, learn);
+                    await refreshCloud();
+                  }}
+                  onUpdateSettings={async (patch: LoopSettingsPatch) => {
+                    if (!agentSession) return;
+                    await client.updateRsiSettings(agentSession.agent.id, patch);
+                    await refreshCloud();
+                  }}
+                />
+              )}
+            </div>
+          )}
+
+          {tab === "settings" && (
+            <SettingsView
+              client={client}
+              baseUrl={baseUrl}
+              sseState={sseState}
+              nodes={nodes}
+              themePref={themePref}
+              systemScheme={systemScheme}
+              onChangeTheme={handleChangeTheme}
+              onRefresh={refreshHub}
+              onSwitchHub={() => {
+                setConnectBaseInput(baseUrl);
+                setConnectError(null);
+                setSwitchingHub(true);
+              }}
+              onSignOut={handleSignOut}
+              onAnnounce={announce}
+            />
+          )}
+        </main>
+      </div>
+
+      <div className="visually-hidden" aria-live="polite">
+        {announcement}
+      </div>
     </div>
   );
 }
+export default App;

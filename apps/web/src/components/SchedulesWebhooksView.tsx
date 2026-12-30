@@ -109,10 +109,10 @@ export function SchedulesWebhooksView({
 
   return (
     <div className="main-scroll">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+      <div className="row-between">
         <div>
-          <h2 style={{ fontSize: "18px" }}>7×24 Schedules &amp; Webhooks</h2>
-          <p className="muted" style={{ fontSize: "13px" }}>
+          <h2 className="view-heading">7×24 Schedules &amp; Webhooks</h2>
+          <p className="muted text-sm">
             Durable UTC cron/interval triggers and HMAC-SHA256 pre-filtered webhook endpoints.
           </p>
         </div>
@@ -132,15 +132,15 @@ export function SchedulesWebhooksView({
 
       <section className="panel" aria-labelledby="schedules-heading">
         <div className="panel-header">
-          <h3 id="schedules-heading" style={{ fontSize: "15px" }}>
+          <h3 id="schedules-heading" className="panel-heading">
             Schedules
           </h3>
-          <span className="muted num" style={{ fontSize: "12px" }}>
+          <span className="muted num text-xs">
             {schedules.length} total
           </span>
         </div>
 
-        <form onSubmit={submitSchedule} className="form-grid" style={{ marginBottom: "16px" }}>
+        <form onSubmit={submitSchedule} className="form-grid mb-4">
           <div className="field">
             <label htmlFor="sched-name">Name</label>
             <input
@@ -222,14 +222,14 @@ export function SchedulesWebhooksView({
             <tbody>
               {schedules.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="muted" style={{ textAlign: "center", padding: "20px" }}>
+                  <td colSpan={6} className="muted cell-center">
                     No schedules configured yet. Add one above to wake the agent automatically.
                   </td>
                 </tr>
               ) : (
                 schedules.map((s) => (
                   <tr key={s.id}>
-                    <th scope="row" style={{ fontWeight: 500 }}>
+                    <th scope="row" className="fw-500">
                       {s.name}
                     </th>
                     <td data-label="Spec" className="mono">
@@ -266,15 +266,15 @@ export function SchedulesWebhooksView({
 
       <section className="panel" aria-labelledby="webhooks-heading">
         <div className="panel-header">
-          <h3 id="webhooks-heading" style={{ fontSize: "15px" }}>
+          <h3 id="webhooks-heading" className="panel-heading">
             Webhook triggers
           </h3>
-          <span className="muted num" style={{ fontSize: "12px" }}>
+          <span className="muted num text-xs">
             {webhooks.length} total
           </span>
         </div>
 
-        <form onSubmit={submitWebhook} className="form-grid" style={{ marginBottom: "16px" }}>
+        <form onSubmit={submitWebhook} className="form-grid mb-4">
           <div className="field">
             <label htmlFor="wh-name">Name</label>
             <input
@@ -370,7 +370,7 @@ export function SchedulesWebhooksView({
             <tbody>
               {webhooks.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="muted" style={{ textAlign: "center", padding: "20px" }}>
+                  <td colSpan={5} className="muted cell-center">
                     No webhook triggers configured yet.
                   </td>
                 </tr>
@@ -380,7 +380,7 @@ export function SchedulesWebhooksView({
                   const ruleCount = (w.filter.jsonRules ?? []).length;
                   return (
                     <tr key={w.id}>
-                      <th scope="row" style={{ fontWeight: 500 }}>
+                      <th scope="row" className="fw-500">
                         {w.name}
                       </th>
                       <td data-label="Pre-filter">

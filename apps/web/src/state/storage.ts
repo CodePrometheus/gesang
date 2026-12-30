@@ -1,61 +1,75 @@
-import type { GoalSnapshot, PermissionMode } from "@gesang/sdk";
+import type { PermissionMode } from "@gesang/sdk";
 
 export type ThemePreference = "system" | "light" | "dark";
 
 export interface ConnectionConfig {
   baseUrl: string;
   token: string;
+  remember?: boolean;
 }
 
-const GOALS_CACHE_KEY = "gesang.goals.cache.v1";
+const LEGACY_GOALS_CACHE_KEY = "gesang.goals.cache.v1";
 const CONNECTION_KEY = "gesang.connection.v1";
 const COLOR_SCHEME_KEY = "color-scheme";
 
-export function loadCachedGoals(): GoalSnapshot[] {
+function purgeLegacyCache(): void {
   try {
-    const raw = localStorage.getItem(GOALS_CACHE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as GoalSnapshot[]) : [];
+    localStorage.removeItem(LEGACY_GOALS_CACHE_KEY);
   } catch {
-    return [];
-  }
-}
-
-export function saveCachedGoals(goals: GoalSnapshot[]): void {
-  try {
-    localStorage.setItem(GOALS_CACHE_KEY, JSON.stringify(goals.slice(0, 50)));
-  } catch {
-    // Ignore storage quota errors
+    // Ignore storage errors
   }
 }
 
 export function loadConnection(): ConnectionConfig {
+  purgeLegacyCache();
   try {
-    const raw = localStorage.getItem(CONNECTION_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<ConnectionConfig>;
+    const sessionRaw = sessionStorage.getItem(CONNECTION_KEY);
+    if (sessionRaw) {
+      const parsed = JSON.parse(sessionRaw) as Partial<ConnectionConfig>;
       return {
         baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : "",
         token: typeof parsed.token === "string" ? parsed.token : "",
+        remember: false,
+      };
+    }
+    const localRaw = localStorage.getItem(CONNECTION_KEY);
+    if (localRaw) {
+      const parsed = JSON.parse(localRaw) as Partial<ConnectionConfig>;
+      return {
+        baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : "",
+        token: typeof parsed.token === "string" ? parsed.token : "",
+        remember: true,
       };
     }
   } catch {
     // Ignore storage errors
   }
-  return { baseUrl: "", token: "" };
+  return { baseUrl: "", token: "", remember: false };
 }
 
 export function saveConnection(config: ConnectionConfig): void {
+  purgeLegacyCache();
+  const payload = JSON.stringify({
+    baseUrl: config.baseUrl,
+    token: config.token,
+  });
   try {
-    localStorage.setItem(CONNECTION_KEY, JSON.stringify(config));
+    if (config.remember) {
+      sessionStorage.removeItem(CONNECTION_KEY);
+      localStorage.setItem(CONNECTION_KEY, payload);
+    } else {
+      localStorage.removeItem(CONNECTION_KEY);
+      sessionStorage.setItem(CONNECTION_KEY, payload);
+    }
   } catch {
     // Ignore storage errors
   }
 }
 
 export function clearConnection(): void {
+  purgeLegacyCache();
   try {
+    sessionStorage.removeItem(CONNECTION_KEY);
     localStorage.removeItem(CONNECTION_KEY);
   } catch {
     // Ignore storage errors
@@ -121,6 +135,20 @@ export function permissionTierToMode(tier: UiPermissionTier): PermissionMode {
   return tier === "full_access" ? "full_access" : "ask";
 }
 
-export function modeToPermissionTier(mode: PermissionMode | undefined): UiPermissionTier {
+export function modeToPermissionTier(mode: PermissionMode): UiPermissionTier {
   return mode === "full_access" ? "full_access" : "read_only";
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
 }

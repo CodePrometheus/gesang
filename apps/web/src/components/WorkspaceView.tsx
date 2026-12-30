@@ -120,8 +120,8 @@ export function WorkspaceView({
 
           {!selectedGoal ? (
             <div className="empty-state">
-              <h2 style={{ fontSize: "18px", color: "var(--text-primary)" }}>New goal</h2>
-              <p style={{ maxWidth: "460px", fontSize: "13px" }}>
+              <h2 className="view-heading">New goal</h2>
+              <p className="empty-desc">
                 Draft an objective below. Empty drafts stay local and are never persisted until you
                 send your first message.
               </p>
@@ -129,14 +129,14 @@ export function WorkspaceView({
           ) : (
             <>
               <div className="panel">
-                <div className="panel-header" style={{ marginBottom: "8px" }}>
-                  <div style={{ minWidth: 0 }}>
-                    <h2 style={{ fontSize: "16px" }}>{selectedGoal.objective}</h2>
-                    <div className="muted mono" style={{ marginTop: "2px" }}>
+                <div className="panel-header mb-2">
+                  <div className="flex-1-min0">
+                    <h2 className="modal-title">{selectedGoal.objective}</h2>
+                    <div className="muted mono">
                       {selectedGoal.goalId} · rev {selectedGoal.version}
                     </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "10px", flexShrink: 0 }}>
+                  <div className="row-gap flex-shrink-0">
                     <span className="status-dot-wrap">
                       <span className="status-dot" data-tone={statusTone(selectedGoal.status)} />
                       {formatGoalStatus(selectedGoal.status)}
@@ -174,20 +174,20 @@ export function WorkspaceView({
                 </div>
 
                 {selectedGoal.waiting && (
-                  <p style={{ fontSize: "13px", color: "var(--status-warn)", marginTop: "6px" }}>
+                  <p className="text-sm text-warn mt-2">
                     Waiting: {selectedGoal.waiting.reason}
                   </p>
                 )}
 
                 {selectedGoal.result && (
-                  <p style={{ fontSize: "13px", marginTop: "8px" }}>
+                  <p className="text-sm mt-2">
                     {selectedGoal.result.summary}
                   </p>
                 )}
               </div>
 
               {loadingDetail && !conversation ? (
-                <div className="panel muted" style={{ fontSize: "13px" }}>
+                <div className="panel muted text-sm">
                   Loading conversation transcript…
                 </div>
               ) : (
@@ -209,16 +209,16 @@ export function WorkspaceView({
               {artifacts.length > 0 && (
                 <section className="panel" aria-label="Published artifacts">
                   <div className="panel-header">
-                    <h3 style={{ fontSize: "14px" }}>Published artifacts</h3>
-                    <span className="muted num" style={{ fontSize: "12px" }}>
+                    <h3 className="panel-heading">Published artifacts</h3>
+                    <span className="muted num text-xs">
                       {artifacts.length}
                     </span>
                   </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <div className="col-stack-sm">
                     {artifacts.map((art) => (
                       <div key={art.artifactId} className="artifact-row">
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 500, fontSize: "13px" }}>{art.name}</div>
+                        <div className="flex-1-min0">
+                          <div className="font-medium text-sm">{art.name}</div>
                           <div className="muted mono">
                             {art.sha256.slice(0, 12)}… · {art.sizeBytes.toLocaleString()} bytes
                           </div>
@@ -262,7 +262,7 @@ export function WorkspaceView({
                 </button>
               </div>
 
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px" }}>
+              <label className="inline-check-sm">
                 <span className="muted">Model</span>
                 <select
                   className="select"
@@ -287,7 +287,7 @@ export function WorkspaceView({
             </div>
 
             {!connected && (
-              <span className="muted" style={{ fontSize: "12px" }}>
+              <span className="muted text-xs">
                 Connect to an agent gateway to send commands
               </span>
             )}

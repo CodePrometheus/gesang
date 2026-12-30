@@ -148,6 +148,22 @@ jobs:
           name: android-visual-screenshots
           path: screenshots/
 
+  web-console:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Build and test @gesang/sdk
+        run: pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build && pnpm --dir packages/sdk test
+      - name: Typecheck, build, and test apps/web
+        run: pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web run typecheck && pnpm --dir apps/web run build && pnpm --dir apps/web test
+
   container-build:
     runs-on: ubuntu-latest
     permissions:
