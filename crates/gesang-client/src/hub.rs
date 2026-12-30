@@ -566,6 +566,118 @@ impl std::fmt::Debug for HubObservation {
     }
 }
 
+/// Result of a standalone native password sign-in (`POST /v1/auth/password`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PasswordLoginSession {
+    /// Owner identifier bound to the session.
+    pub owner_id: String,
+    /// Issued bearer token for native clients.
+    pub access_token: String,
+}
+
+/// One-time challenge returned by the hub for Android Keystore P-256 signing.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AndroidBiometricChallenge {
+    /// Challenge identifier to pass back to verification.
+    pub challenge_id: String,
+    /// Base64-encoded random 32-byte challenge nonce.
+    pub challenge_b64: String,
+}
+
+/// Verification result for an Android Keystore P-256 challenge signature.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AndroidBiometricVerifyOutcome {
+    /// Fresh bearer token when `purpose == "login"`.
+    pub access_token: Option<String>,
+    /// Single-use high-risk step-up receipt when `purpose == "reauth"`.
+    pub step_up_receipt: Option<String>,
+    /// Bound high-risk action scope echoed by the hub.
+    pub action_scope: Option<String>,
+}
+
+/// Signs in natively with the standalone Argon2id master password and receives a device bearer token.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn login_with_password(
+    endpoint: String,
+    password: String,
+    device_name: String,
+) -> Result<PasswordLoginSession, ClientError> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/auth/password");
+    let client = reqwest::Client::new();
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "password": password,
+            "issueBearer": true,
+            "deviceName": device_name,
+        }))
+        .send()
+        .await
+        .map_err(|_| ClientError::ConnectionUnavailable)?;
+    let response = check_response(response).await?;
+    let val: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    Ok(PasswordLoginSession {
+        owner_id: val
+            .get("ownerId")
+            .and_then(|v| v.as_str())
+            .ok_or(ClientError::InvalidResponse)?
+            .to_owned(),
+        access_token: val
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .ok_or(ClientError::InvalidResponse)?
+            .to_owned(),
+    })
+}
+
+/// Verifies an Android Keystore ECDSA P-256 signature for biometric login or high-risk step-up.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn verify_android_biometric_challenge(
+    endpoint: String,
+    challenge_id: String,
+    key_id: String,
+    purpose: String,
+    signature_der_b64: String,
+) -> Result<AndroidBiometricVerifyOutcome, ClientError> {
+    let base = endpoint.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/auth/android-keys/verify");
+    let client = reqwest::Client::new();
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "challengeId": challenge_id,
+            "keyId": key_id,
+            "purpose": purpose,
+            "signatureDerB64": signature_der_b64,
+        }))
+        .send()
+        .await
+        .map_err(|_| ClientError::ConnectionUnavailable)?;
+    let response = check_response(response).await?;
+    let val: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    Ok(AndroidBiometricVerifyOutcome {
+        access_token: val
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        step_up_receipt: val
+            .get("stepUpReceipt")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        action_scope: val
+            .get("actionScope")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+    })
+}
+
 /// Version metadata and OTA update discovery payload exposed to native clients.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct HubVersionView {
@@ -607,6 +719,74 @@ impl From<gesang_api::HubVersionResponse> for HubVersionView {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Client {
+    /// Registers an Android hardware Keystore ECDSA P-256 SPKI public key for the active owner.
+    pub async fn register_android_biometric_key(
+        &self,
+        device_name: String,
+        public_key_spki_b64: String,
+    ) -> Result<String, ClientError> {
+        let response = self
+            .request(
+                Method::POST,
+                self.url(&["v1", "auth", "android-keys", "register"])?,
+            )
+            .json(&serde_json::json!({
+                "deviceName": device_name,
+                "publicKeySpkiB64": public_key_spki_b64,
+            }))
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let response = check_response(response).await?;
+        let val: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| ClientError::InvalidResponse)?;
+        val.get("keyId")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .ok_or(ClientError::InvalidResponse)
+    }
+
+    /// Requests a one-time challenge for Android Keystore P-256 biometric login or step-up.
+    pub async fn request_android_biometric_challenge(
+        &self,
+        key_id: String,
+        purpose: String,
+        action_scope: Option<String>,
+    ) -> Result<AndroidBiometricChallenge, ClientError> {
+        let response = self
+            .request(
+                Method::POST,
+                self.url(&["v1", "auth", "android-keys", "challenge"])?,
+            )
+            .json(&serde_json::json!({
+                "keyId": key_id,
+                "purpose": purpose,
+                "actionScope": action_scope,
+            }))
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let response = check_response(response).await?;
+        let val: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| ClientError::InvalidResponse)?;
+        Ok(AndroidBiometricChallenge {
+            challenge_id: val
+                .get("challengeId")
+                .and_then(|v| v.as_str())
+                .ok_or(ClientError::InvalidResponse)?
+                .to_owned(),
+            challenge_b64: val
+                .get("challengeB64")
+                .and_then(|v| v.as_str())
+                .ok_or(ClientError::InvalidResponse)?
+                .to_owned(),
+        })
+    }
+
     /// Queries `GET /v1/version` for server, Web Console, node, and Android OTA metadata.
     pub async fn check_hub_version(&self) -> Result<HubVersionView, ClientError> {
         let ver: gesang_api::HubVersionResponse = self.get(&["v1", "version"]).await?;

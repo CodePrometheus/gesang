@@ -58,13 +58,13 @@ export function SignInView({
     const origin = normalizedOrigin();
     const client = new GesangClient({ baseUrl: origin });
     try {
-      const res = await client.loginWithPassword(password, {
-        issueBearer: true,
+      await client.loginWithPassword(password, {
+        issueBearer: false,
         deviceName: "web-browser",
       });
       setPassword("");
       onAnnounce("Signed in to Gesang Hub.");
-      onAuthenticated(origin, res.accessToken ?? "cookie-session");
+      onAuthenticated(origin, "");
     } catch (err) {
       setError(
         err instanceof Error
@@ -123,7 +123,7 @@ export function SignInView({
       };
       await client.passkeyLoginVerify(challengeId, payload);
       onAnnounce("Signed in with Passkey.");
-      onAuthenticated(origin, "cookie-session");
+      onAuthenticated(origin, "");
     } catch (err) {
       const status = (err as { status?: number })?.status;
       if (status === 404) {

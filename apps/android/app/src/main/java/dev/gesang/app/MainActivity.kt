@@ -4,11 +4,11 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
@@ -18,7 +18,7 @@ import dev.gesang.app.ui.GesangApp
 import dev.gesang.app.ui.theme.GesangTheme
 import dev.gesang.app.ui.theme.ThemeMode
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val model by viewModels<AppViewModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {

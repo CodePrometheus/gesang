@@ -1,5 +1,11 @@
-import { useState } from "react";
-import type { GesangClient, HubVersionResponse, NodeRecord } from "@gesang/sdk";
+import { useEffect, useState } from "react";
+import type {
+  AndroidKeySummary,
+  GesangClient,
+  HubVersionResponse,
+  NodeRecord,
+  PasskeySummary,
+} from "@gesang/sdk";
 import { formatRelativeTime, type ThemePreference } from "../state/storage.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
 
@@ -36,7 +42,100 @@ export function SettingsView({
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [upgradingIds, setUpgradingIds] = useState<Record<string, boolean>>({});
   const [upgradingAll, setUpgradingAll] = useState(false);
+  const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
+  const [androidKeys, setAndroidKeys] = useState<AndroidKeySummary[]>([]);
+  const [addingPasskey, setAddingPasskey] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void Promise.all([
+      client.listPasskeys().catch(() => []),
+      client.listAndroidKeys().catch(() => []),
+    ]).then(([pks, aks]) => {
+      setPasskeys(pks);
+      setAndroidKeys(aks);
+    });
+  }, [client]);
+
+  async function handleAddPasskey() {
+    if (!window.PublicKeyCredential) {
+      setError("Passkeys are not supported in this browser.");
+      return;
+    }
+    setAddingPasskey(true);
+    setError(null);
+    try {
+      const { challengeId, options } = await client.passkeyRegisterOptions();
+      const pubKey = (options as { publicKey?: Record<string, unknown> }).publicKey ?? options;
+      const toBuf = (b64u: string): ArrayBuffer => {
+        const padded = b64u.replace(/-/g, "+").replace(/_/g, "/");
+        const bin = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, "="));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes.buffer;
+      };
+      const toB64u = (buf: ArrayBuffer): string => {
+        const bytes = new Uint8Array(buf);
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      };
+      const userObj = (pubKey.user ?? {}) as Record<string, unknown>;
+      const rpObj = (pubKey.rp ?? {}) as Record<string, unknown>;
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge: toBuf(String(pubKey.challenge)),
+          rp: {
+            id: typeof rpObj.id === "string" ? rpObj.id : undefined,
+            name: typeof rpObj.name === "string" ? rpObj.name : "Gesang",
+          },
+          user: {
+            id: toBuf(String(userObj.id)),
+            name: typeof userObj.name === "string" ? userObj.name : "owner",
+            displayName:
+              typeof userObj.displayName === "string" ? userObj.displayName : "Gesang Owner",
+          },
+          pubKeyCredParams: (pubKey.pubKeyCredParams as PublicKeyCredentialParameters[]) ?? [
+            { type: "public-key", alg: -7 },
+          ],
+          authenticatorSelection: { userVerification: "preferred" },
+          timeout: 60_000,
+        },
+      })) as PublicKeyCredential | null;
+      if (!cred) return;
+      const att = cred.response as AuthenticatorAttestationResponse;
+      await client.passkeyRegisterVerify(
+        challengeId,
+        {
+          id: cred.id,
+          rawId: toB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            attestationObject: toB64u(att.attestationObject),
+            clientDataJSON: toB64u(att.clientDataJSON),
+          },
+        },
+        "Browser Passkey",
+      );
+      onAnnounce("Passkey registered.");
+      setPasskeys(await client.listPasskeys());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to register passkey.");
+    } finally {
+      setAddingPasskey(false);
+    }
+  }
+
+  async function handleRemovePasskey(id: string) {
+    setError(null);
+    try {
+      await client.deletePasskey(id);
+      onAnnounce("Passkey removed.");
+      setPasskeys(await client.listPasskeys());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove passkey.");
+    }
+  }
 
   const targetNodeVersion = hubVersion?.latestNodeVersion ?? hubVersion?.serverVersion ?? null;
   const hasOutdatedNodes =
@@ -239,6 +338,59 @@ export function SettingsView({
               )}
             </tbody>
           </table>
+        </section>
+
+        <section className="card">
+          <div className="row-between mb-2">
+            <h2 className="card-title">Security &amp; biometrics</h2>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={addingPasskey}
+              onClick={() => void handleAddPasskey()}
+            >
+              {addingPasskey ? "Waiting..." : "Add Passkey"}
+            </button>
+          </div>
+          <p className="muted text-xs mb-3">
+            High-risk approvals (freezing specs, approving rules, upgrading or revoking hosts,
+            and security changes) require biometric verification once at least one key is added.
+          </p>
+          {passkeys.length === 0 && androidKeys.length === 0 ? (
+            <p className="text-xs muted">No passkeys or Android hardware keys enrolled yet.</p>
+          ) : (
+            <div className="col-stack-sm">
+              {passkeys.map((pk) => (
+                <div key={pk.credentialId} className="artifact-row">
+                  <div>
+                    <div className="font-medium text-sm">{pk.name}</div>
+                    <div className="muted text-xs">
+                      Passkey · Added {formatRelativeTime(pk.createdAt)}
+                      {pk.lastUsedAt ? ` · Used ${formatRelativeTime(pk.lastUsedAt)}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleRemovePasskey(pk.credentialId)}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              {androidKeys.map((ak) => (
+                <div key={ak.keyId} className="artifact-row">
+                  <div>
+                    <div className="font-medium text-sm">{ak.deviceName}</div>
+                    <div className="muted text-xs">
+                      Android Keystore P-256 · Added {formatRelativeTime(ak.createdAt)}
+                      {ak.lastUsedAt ? ` · Used ${formatRelativeTime(ak.lastUsedAt)}` : ""}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="card">

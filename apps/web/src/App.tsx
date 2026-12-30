@@ -113,18 +113,88 @@ export function App() {
   const [hubVersion, setHubVersion] = useState<HubVersionResponse | null>(null);
   const initialUiBuildId = useRef<string | null>(null);
   const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
+  const [cookieAuthenticated, setCookieAuthenticated] = useState(false);
 
   const hubRefreshTimer = useRef<number | null>(null);
 
-  const connected = token.trim().length > 0 && !switchingHub;
+  const connected = (cookieAuthenticated || token.trim().length > 0) && !switchingHub;
+  const performPasskeyStepUp = useCallback(
+    async (actionScope: string): Promise<string> => {
+      const origin = (baseUrl || window.location.origin).replace(/\/+$/, "");
+      const probe = new GesangClient({ baseUrl: origin, token: token.trim() || undefined });
+      const { challengeId, options } = await probe.passkeyReauthOptions(actionScope);
+      const pubKey = (options as { publicKey?: Record<string, unknown> }).publicKey ?? options;
+      const toBuf = (b64u: string): ArrayBuffer => {
+        const padded = b64u.replace(/-/g, "+").replace(/_/g, "/");
+        const bin = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, "="));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes.buffer;
+      };
+      const toB64u = (buf: ArrayBuffer): string => {
+        const bytes = new Uint8Array(buf);
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      };
+      const allowRaw = Array.isArray(pubKey.allowCredentials)
+        ? (pubKey.allowCredentials as Array<{ id: string; type: PublicKeyCredentialType }>)
+        : [];
+      const cred = (await navigator.credentials.get({
+        publicKey: {
+          challenge: toBuf(String(pubKey.challenge)),
+          rpId: typeof pubKey.rpId === "string" ? pubKey.rpId : undefined,
+          allowCredentials: allowRaw.map((c) => ({
+            type: c.type,
+            id: toBuf(c.id),
+          })),
+          userVerification: "preferred",
+          timeout: 60_000,
+        },
+      })) as PublicKeyCredential | null;
+      if (!cred) {
+        throw new Error("Biometric verification was canceled.");
+      }
+      const assertion = cred.response as AuthenticatorAssertionResponse;
+      const res = await probe.passkeyReauthVerify(challengeId, {
+        id: cred.id,
+        rawId: toB64u(cred.rawId),
+        type: cred.type,
+        response: {
+          authenticatorData: toB64u(assertion.authenticatorData),
+          clientDataJSON: toB64u(assertion.clientDataJSON),
+          signature: toB64u(assertion.signature),
+          userHandle: assertion.userHandle ? toB64u(assertion.userHandle) : null,
+        },
+      });
+      return res.stepUpReceipt;
+    },
+    [baseUrl, token],
+  );
+
   const client = useMemo(
     () =>
       new GesangClient({
         baseUrl: (baseUrl || window.location.origin).replace(/\/+$/, ""),
-        token: token.trim(),
+        token: token.trim() || undefined,
+        onStepUpRequired: performPasskeyStepUp,
       }),
-    [baseUrl, token],
+    [baseUrl, token, performPasskeyStepUp],
   );
+
+  // Probe existing HttpOnly cookie session on initial load
+  useEffect(() => {
+    void client
+      .getAuthStatus()
+      .then((status) => {
+        if (status.authenticated) {
+          setCookieAuthenticated(true);
+        }
+      })
+      .catch(() => {
+        // Older hub without /v1/auth/status
+      });
+  }, [client]);
 
   // Sync OS theme preference changes
   useEffect(() => {
@@ -370,7 +440,9 @@ export function App() {
   }
 
   function handleSignOut() {
+    void client.logoutSession().catch(() => {});
     clearConnection();
+    setCookieAuthenticated(false);
     setToken("");
     setNodes([]);
     setSessions([]);
@@ -488,9 +560,15 @@ export function App() {
         logoSrc={logoSrc}
         defaultBaseUrl={connectBaseInput || window.location.origin}
         onAuthenticated={(origin, issuedToken) => {
-          saveConnection({ baseUrl: origin, token: issuedToken, remember: true });
+          if (issuedToken) {
+            saveConnection({ baseUrl: origin, token: issuedToken, remember: false });
+            setToken(issuedToken);
+          } else {
+            clearConnection();
+            setToken("");
+            setCookieAuthenticated(true);
+          }
           setBaseUrl(origin);
-          setToken(issuedToken);
           setSwitchingHub(false);
           setTab("inbox");
         }}

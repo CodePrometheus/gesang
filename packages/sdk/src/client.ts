@@ -78,6 +78,7 @@ export interface GesangClientOptions {
   token?: TokenProvider | undefined;
   fetch?: typeof globalThis.fetch | undefined;
   headers?: Record<string, string> | undefined;
+  onStepUpRequired?: ((actionScope: string) => Promise<string>) | undefined;
 }
 
 export interface ListGoalsOptions {
@@ -107,12 +108,14 @@ export class GesangClient {
   private readonly tokenProvider: TokenProvider | undefined;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly onStepUpRequired: ((actionScope: string) => Promise<string>) | undefined;
 
   constructor(options: GesangClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.tokenProvider = options.token;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...(options.headers ?? {}) };
+    this.onStepUpRequired = options.onStepUpRequired;
   }
 
   async configuration(signal?: AbortSignal): Promise<ServerConfiguration> {
@@ -1024,7 +1027,7 @@ export class GesangClient {
         typeof this.tokenProvider === "function"
           ? await this.tokenProvider()
           : this.tokenProvider;
-      if (token) {
+      if (token && token.trim().length > 0 && token !== "cookie-session") {
         headers.set("Authorization", `Bearer ${token}`);
       }
     }
@@ -1038,6 +1041,29 @@ export class GesangClient {
     if (options.signal !== undefined) init.signal = options.signal;
 
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+    if (
+      response.status === 428 &&
+      this.onStepUpRequired &&
+      !headers.has("X-Gesang-Step-Up")
+    ) {
+      const cloned = response.clone();
+      const bodyJson = (await cloned.json().catch(() => null)) as {
+        code?: string;
+        actionScope?: string;
+      } | null;
+      if (bodyJson?.code === "step_up_required" && typeof bodyJson.actionScope === "string") {
+        const receipt = await this.onStepUpRequired(bodyJson.actionScope);
+        headers.set("X-Gesang-Step-Up", receipt);
+        const retryInit: RequestInit = { method, headers, credentials: "include" };
+        if (body !== undefined) retryInit.body = body;
+        if (options.signal !== undefined) retryInit.signal = options.signal;
+        const retryResp = await this.fetchImpl(`${this.baseUrl}${path}`, retryInit);
+        if (!retryResp.ok) {
+          throw await buildApiError(retryResp);
+        }
+        return retryResp;
+      }
+    }
     if (!response.ok) {
       throw await buildApiError(response);
     }
