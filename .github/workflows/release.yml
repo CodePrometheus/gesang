@@ -97,13 +97,39 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-      - uses: android-actions/setup-android@v3
+          java-version: "21"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
           targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-arm64
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
       - name: Build signed no-GMS APK
+        env:
+          GESANG_ANDROID_ABIS: "arm64-v8a"
         run: |
           apps/android/gradlew -p apps/android :app:assembleRelease
           mkdir -p dist
@@ -117,6 +143,7 @@ jobs:
     needs: [build-server, build-node, build-android-nogms]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -125,21 +152,25 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          cd release-artifacts
-          sha256sum *.tar.gz *.apk > SHA256SUMS
           python3 -c '
-          import hashlib, json, os, pathlib
+          import hashlib, json, os, pathlib, re
           version = os.environ["RELEASE_TAG"].lstrip("v")
+          gradle = pathlib.Path("apps/android/app/build.gradle.kts").read_text()
+          vc_match = re.search(r"versionCode\s*=\s*(\d+)", gradle)
+          android_vc = int(vc_match.group(1)) if vc_match else 1
+          rel_dir = pathlib.Path("release-artifacts")
           artifacts = []
-          for p in sorted(pathlib.Path(".").iterdir()):
+          for p in sorted(rel_dir.iterdir()):
               if p.name.endswith((".tar.gz", ".apk")):
                   data = p.read_bytes()
                   sha = hashlib.sha256(data).hexdigest()
                   target = "android-nogms-apk" if p.name.endswith(".apk") else p.name.replace("gesang-node-", "").replace("gesang-server-", "").replace(".tar.gz", "")
                   artifacts.append({"name": p.name, "target": target, "version": version, "sha256": sha, "sizeBytes": len(data)})
-          manifest = {"version": version, "releaseNotes": f"Release {version}", "artifacts": artifacts}
-          pathlib.Path("manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          manifest = {"version": version, "androidVersionCode": android_vc, "releaseNotes": f"Release {version}", "artifacts": artifacts}
+          (rel_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           '
+          cd release-artifacts
+          sha256sum *.tar.gz *.apk > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:

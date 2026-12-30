@@ -217,7 +217,34 @@ pub async fn run_cli_upgrade(state_dir: &Path) -> Result<String> {
         &exe,
     )
     .await?;
+    kickstart_background_service();
     Ok(artifact.version.clone())
+}
+
+fn kickstart_background_service() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "try-restart", "gesang-node.service"])
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let plist = PathBuf::from(home).join("Library/LaunchAgents/dev.gesang.node.plist");
+            if plist.is_file()
+                && let Ok(output) = std::process::Command::new("id").arg("-u").output()
+                && output.status.success()
+            {
+                let uid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !uid.is_empty() {
+                    let _ = std::process::Command::new("launchctl")
+                        .args(["kickstart", "-k", &format!("gui/{uid}/dev.gesang.node")])
+                        .status();
+                }
+            }
+        }
+    }
 }
 
 /// Prints a human-readable health table for `gesang-node doctor`.

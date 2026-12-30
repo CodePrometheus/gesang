@@ -2,6 +2,8 @@
 .github
 .agents
 target
+**/node_modules
+apps/web/dist
 apps/android/.gradle
 apps/android/**/build
 gesang-data

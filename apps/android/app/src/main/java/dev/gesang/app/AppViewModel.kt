@@ -136,6 +136,11 @@ internal data class AppState(
     val revokingMemoryIds: Set<String> = emptySet(),
     val lineageDocs: List<LineageDocView> = emptyList(),
     val loadingLineage: Boolean = false,
+    val otaAvailableVersionName: String? = null,
+    val otaArtifactName: String? = null,
+    val otaArtifactSha256: String? = null,
+    val otaDownloading: Boolean = false,
+    val otaMessageRes: Int? = null,
     val goals: List<GoalView> = emptyList(),
     val selectedGoalId: String? = null,
     val draft: String = "",
@@ -2054,6 +2059,81 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stateFlow.update { it.copy(revokingNodeId = null, error = R.string.error_unavailable) }
+            }
+        }
+    }
+
+    internal fun checkAppUpdate() {
+        val activeClient = client ?: return
+        viewModelScope.launch {
+            try {
+                val version = withContext(Dispatchers.IO) { activeClient.checkHubVersion() }
+                val latestCode = version.androidLatestVersionCode?.toInt()
+                val downloadPath = version.androidApkDownloadPath
+                val sha256 = version.androidApkSha256
+                val artifactName = downloadPath?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                if (
+                    latestCode != null &&
+                        latestCode > BuildConfig.VERSION_CODE &&
+                        artifactName != null &&
+                        !sha256.isNullOrBlank()
+                ) {
+                    stateFlow.update {
+                        it.copy(
+                            otaAvailableVersionName =
+                                version.androidLatestVersionName ?: latestCode.toString(),
+                            otaArtifactName = artifactName,
+                            otaArtifactSha256 = sha256,
+                            otaMessageRes = null,
+                        )
+                    }
+                } else {
+                    stateFlow.update {
+                        it.copy(
+                            otaAvailableVersionName = null,
+                            otaArtifactName = null,
+                            otaArtifactSha256 = null,
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal: older hubs may not expose /v1/version yet.
+            }
+        }
+    }
+
+    internal fun performAppUpdate(context: android.content.Context) {
+        val activeClient = client ?: return
+        val current = stateFlow.value
+        val artifactName = current.otaArtifactName ?: return
+        val expectedSha = current.otaArtifactSha256 ?: return
+        if (current.otaDownloading) return
+        if (!dev.gesang.app.platform.ApkUpdater.canRequestPackageInstalls(context)) {
+            stateFlow.update {
+                it.copy(otaMessageRes = R.string.ota_update_install_permission)
+            }
+            dev.gesang.app.platform.ApkUpdater.openInstallPermissionSettings(context)
+            return
+        }
+        stateFlow.update {
+            it.copy(otaDownloading = true, otaMessageRes = R.string.ota_update_downloading)
+        }
+        viewModelScope.launch {
+            try {
+                val dest = dev.gesang.app.platform.ApkUpdater.otaApkFile(context)
+                withContext(Dispatchers.IO) {
+                    activeClient.downloadReleaseArtifact(
+                        artifactName,
+                        expectedSha,
+                        dest.absolutePath,
+                    )
+                }
+                stateFlow.update { it.copy(otaDownloading = false, otaMessageRes = null) }
+                dev.gesang.app.platform.ApkUpdater.launchInstaller(context, dest)
+            } catch (_: Exception) {
+                stateFlow.update {
+                    it.copy(otaDownloading = false, otaMessageRes = R.string.ota_update_failed)
+                }
             }
         }
     }

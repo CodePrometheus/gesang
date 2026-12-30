@@ -61,6 +61,50 @@ internal fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (state.otaAvailableVersionName != null) {
+                item {
+                    val context = androidx.compose.ui.platform.LocalContext.current
+                    SettingsSection(title = stringResource(R.string.ota_update_title)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text =
+                                    stringResource(
+                                        R.string.ota_update_versions,
+                                        dev.gesang.app.BuildConfig.VERSION_NAME,
+                                        state.otaAvailableVersionName,
+                                    ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                            )
+                            state.otaMessageRes?.let { msgRes ->
+                                Text(
+                                    text = stringResource(msgRes),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkSecondary,
+                                )
+                            }
+                            Button(
+                                onClick = { model.performAppUpdate(context) },
+                                enabled = !state.otaDownloading,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    text =
+                                        if (state.otaDownloading) {
+                                            stringResource(R.string.ota_update_downloading)
+                                        } else {
+                                            stringResource(R.string.ota_update_now)
+                                        }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Appearance (System / Light / Dark).
             item {
                 SettingsSection(title = stringResource(R.string.settings_appearance)) {
