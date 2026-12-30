@@ -280,17 +280,17 @@ internal fun parsePushLocator(raw: ByteArray): PushLocator? {
         if (version != 1) return null
         val validEventId = eventId?.takeIf(::isCanonicalUuid) ?: return null
         if (kind != null) {
-            val validKind = HubNotificationKind.parse(kind!!) ?: return null
+            val validKind = HubNotificationKind.parse(kind) ?: return null
             val validNodeId = nodeId?.takeIf(::isCanonicalUuid) ?: return null
             val validDecisionId =
                 if (decisionId != null) {
-                    decisionId!!.takeIf(::isCanonicalUuid) ?: return null
+                    decisionId.takeIf(::isCanonicalUuid) ?: return null
                 } else {
                     null
                 }
             val validSessionId =
                 if (sessionId != null) {
-                    sessionId!!.takeIf { it.isNotBlank() } ?: return null
+                    sessionId.takeIf { it.isNotBlank() } ?: return null
                 } else {
                     null
                 }

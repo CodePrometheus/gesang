@@ -67,7 +67,7 @@ class UnifiedPushPayloadTest {
                 """{"version":1,"eventId":"$eventId","agentId":"$agentId","goalId":"g1"} trailing""",
                 """{"version":1,"eventId":"$eventId","agentId":"$agentId","goalId":"g1",}""",
             )
-        for sample in invalidPayloads {
+        for (sample in invalidPayloads) {
             assertNull("Expected rejection for: $sample", parsePushLocator(sample.toByteArray(Charsets.UTF_8)))
         }
         assertNull(parsePushLocator(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xFD.toByte())))
@@ -151,7 +151,7 @@ class UnifiedPushPayloadTest {
                 """{"version":1,"eventId":"$eventId","kind":"decision_required","nodeId":"$nodeId","decisionId":"bad-uuid"}""",
                 """{"version":1,"eventId":"$eventId","kind":"session_completed","nodeId":"$nodeId","sessionId":"  "}""",
             )
-        for sample in invalidHub {
+        for (sample in invalidHub) {
             assertNull("Expected rejection for: $sample", parsePushLocator(sample.toByteArray(Charsets.UTF_8)))
         }
     }

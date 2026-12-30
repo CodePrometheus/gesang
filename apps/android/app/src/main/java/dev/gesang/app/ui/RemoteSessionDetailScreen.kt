@@ -47,7 +47,7 @@ internal fun RemoteSessionDetailScreen(
     val session =
         remember(state.remoteSessions, key) {
             state.remoteSessions.firstOrNull {
-                it.nodeId == key?.nodeId && it.sessionId == key?.sessionId
+                it.nodeId == key.nodeId && it.sessionId == key.sessionId
             }
         }
     val subtitle =
