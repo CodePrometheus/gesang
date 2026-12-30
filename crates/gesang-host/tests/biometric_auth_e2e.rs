@@ -269,6 +269,23 @@ async fn argon2id_password_login_rate_limit_cookie_and_android_p256_step_up_flow
         .unwrap();
     assert_eq!(cookie_csrf_blocked.status(), StatusCode::FORBIDDEN);
 
+    // Cross-site POST /v1/ideas authenticated via cookie MUST be blocked by global CSRF middleware.
+    let ideas_csrf_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/ideas")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from(r#"{"rawText":"csrf probe idea"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ideas_csrf_blocked.status(), StatusCode::FORBIDDEN);
+
     // 3. Register an Android ECDSA P-256 hardware key (SPKI DER).
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).unwrap();

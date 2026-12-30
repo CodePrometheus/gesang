@@ -1567,6 +1567,32 @@ async fn handle_client_frame(
             )
             .await;
         }
+        NodeTunnelClientFrame::DecisionsReconcile {
+            prefixes,
+            active_external_refs,
+        } => {
+            if let Ok(cleared) = state
+                .store
+                .reconcile_node_decisions(
+                    &node.owner,
+                    node.node_id,
+                    &prefixes,
+                    &active_external_refs,
+                )
+                .await
+            {
+                for card in cleared {
+                    if let Ok(data) = serde_json::to_value(&card) {
+                        state.hub_sse.publish(
+                            node.owner.id,
+                            HubSseEventKind::DecisionUpdated,
+                            Some(node.node_id),
+                            data,
+                        );
+                    }
+                }
+            }
+        }
         NodeTunnelClientFrame::Heartbeat { .. } => {
             match state
                 .store

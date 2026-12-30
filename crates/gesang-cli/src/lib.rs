@@ -984,23 +984,7 @@ async fn run_auth_set_password(
         })?;
     let trimmed = password.trim();
     let cfg = config::load_server_config(config_path)?;
-    let key_bytes =
-        std::fs::read(&cfg.storage.payload_key_file).map_err(|source| CliError::Io {
-            path: cfg.storage.payload_key_file.clone(),
-            source,
-        })?;
-    let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| CliError::Io {
-        path: cfg.storage.payload_key_file.clone(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "payload key must be 32 bytes",
-        ),
-    })?;
-    let store = gesang_core::Store::open_sqlite(
-        &cfg.storage.sqlite_path,
-        gesang_core::PayloadKey::new(key_arr),
-    )
-    .await?;
+    let store = server::open_store(&cfg.storage).await?;
     let owner = store.primary_owner().await?.ok_or_else(|| CliError::Io {
         path: cfg.storage.sqlite_path.clone(),
         source: std::io::Error::new(

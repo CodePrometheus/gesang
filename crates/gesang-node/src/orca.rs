@@ -342,6 +342,8 @@ impl OrcaAdapter {
         };
 
         let mut new_decisions = Vec::new();
+        let mut active_external_refs = Vec::new();
+        let mut all_polls_ok = true;
         for bot_name in targets {
             let mut cmd = Command::new(&self.orca_bin);
             if let Some(name) = &bot_name {
@@ -360,9 +362,13 @@ impl OrcaAdapter {
             }
             let output = match cmd.output().await {
                 Ok(out) if out.status.success() => out,
-                _ => continue,
+                _ => {
+                    all_polls_ok = false;
+                    continue;
+                }
             };
             let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout) else {
+                all_polls_ok = false;
                 continue;
             };
             let root = parsed.get("result").unwrap_or(&parsed);
@@ -397,6 +403,7 @@ impl OrcaAdapter {
                     Some(name) => format!("orca-item:{name}:{num}:{version}"),
                     None => format!("orca-item:{num}:{version}"),
                 };
+                active_external_refs.push(external_ref.clone());
                 if cache.contains_key(&external_ref) {
                     continue;
                 }
@@ -464,6 +471,25 @@ impl OrcaAdapter {
                 .outbound_tx
                 .send(NodeTunnelClientFrame::DecisionOpen {
                     decision: Box::new(decision),
+                })
+                .await;
+        }
+
+        if all_polls_ok {
+            let active_set: std::collections::HashSet<&str> =
+                active_external_refs.iter().map(String::as_str).collect();
+            {
+                let mut cache = self
+                    .bot_items
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.retain(|k, _| active_set.contains(k.as_str()));
+            }
+            let _ = self
+                .outbound_tx
+                .send(NodeTunnelClientFrame::DecisionsReconcile {
+                    prefixes: vec!["orca:item:".to_owned(), "orca-item:".to_owned()],
+                    active_external_refs,
                 })
                 .await;
         }

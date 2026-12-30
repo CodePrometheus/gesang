@@ -399,6 +399,7 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
     let agent = store
         .ensure_agent(&owner, "chopin", &config.auth.subject)
         .await?;
+    let _ = gesang_host::seed_initial_password_if_empty(&store, owner.id).await;
 
     let token = read_secret_file(&config.auth.token_file)?;
     let control_root_bytes = read_key_32(&config.storage.control_key_file, "control key")?;
@@ -1260,7 +1261,7 @@ fn emit_doctor_report(checks: &[DoctorCheck], json: bool) -> Result<(), CliError
     Ok(())
 }
 
-async fn open_store(storage: &StorageConfig) -> Result<Store, CliError> {
+pub(crate) async fn open_store(storage: &StorageConfig) -> Result<Store, CliError> {
     let key_bytes = read_key_32(&storage.payload_key_file, "payload key")?;
     let payload_key = PayloadKey::new(key_bytes);
 

@@ -762,6 +762,16 @@ pub enum NodeTunnelClientFrame {
         #[serde(default)]
         result: Option<Value>,
     },
+    /// Reconciles pending node-originated decisions matching `prefixes` against `active_external_refs`.
+    #[serde(rename = "decisions.reconcile")]
+    DecisionsReconcile {
+        /// External reference prefixes covered by the authoritative poll (e.g. `orca-item:`).
+        #[serde(default)]
+        prefixes: Vec<String>,
+        /// External references that remain open on the node right now.
+        #[serde(default)]
+        active_external_refs: Vec<String>,
+    },
 }
 
 /// Frames sent from the hub to a connected node connector over `/v1/nodes/connect`.

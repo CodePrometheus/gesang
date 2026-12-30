@@ -421,7 +421,25 @@ impl GesangHost {
                     .layer(DefaultBodyLimit::max(self.max_body_bytes.get()))
                     .layer(middleware::map_response(no_store)),
             )
+            .layer(middleware::from_fn(global_cookie_csrf_guard))
     }
+}
+
+async fn global_cookie_csrf_guard(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && !request.headers().contains_key(header::AUTHORIZATION)
+        && crate::biometric_auth::extract_cookie_token(request.headers()).is_some()
+        && let Err(failure) =
+            crate::biometric_auth::check_csrf_for_cookie_request(request.headers())
+    {
+        return failure.into_response();
+    }
+    next.run(request).await
 }
 
 #[derive(Clone, Debug)]

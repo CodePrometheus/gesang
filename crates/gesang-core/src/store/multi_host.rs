@@ -1154,6 +1154,58 @@ impl Store {
         Ok(card)
     }
 
+    /// Auto-clears stale `pending` decisions on `node_id` whose `external_ref` matches any prefix
+    /// in `prefixes` and is absent from `active_external_refs`.
+    pub async fn reconcile_node_decisions(
+        &self,
+        owner: &Owner,
+        node_id: Uuid,
+        prefixes: &[String],
+        active_external_refs: &[String],
+    ) -> Result<Vec<DecisionCardView>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pending = self
+            .list_decisions(owner, Some(DecisionStatus::Pending), Some(node_id))
+            .await?;
+        let active_set: std::collections::HashSet<&str> =
+            active_external_refs.iter().map(String::as_str).collect();
+        let mut cleared = Vec::new();
+        let resolution = DecisionSettlement {
+            winner: "external".to_owned(),
+            option_id: None,
+            free_text: None,
+            approved: None,
+            reason: Some("Settled in Orca".to_owned()),
+        };
+        for card in pending {
+            let (_, ext_ref) = match self.get_decision_with_ref(owner, card.decision_id).await {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            if prefixes.iter().any(|p| ext_ref.starts_with(p))
+                && !active_set.contains(ext_ref.as_str())
+                && let Ok(updated) = self
+                    .settle_decision(
+                        owner,
+                        SettleDecisionRequest {
+                            node_id: Some(node_id),
+                            decision_id: Some(card.decision_id),
+                            external_ref: Some(ext_ref.as_str()),
+                            status: DecisionStatus::Canceled,
+                            resolution: &resolution,
+                            from_node: true,
+                        },
+                    )
+                    .await
+            {
+                cleared.push(updated);
+            }
+        }
+        Ok(cleared)
+    }
+
     /// Atomically settles an owner `approval_freeze` decision together with any linked
     /// memory candidate or lineage document in a single SQLite transaction.
     ///
