@@ -741,3 +741,31 @@ export interface NodeUpgradeDispatchResponse {
   dispatchedNodeIds: string[];
   targetVersion: string;
 }
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  hasMasterPassword: boolean;
+  passkeyCount: number;
+  androidKeyCount: number;
+  stepUpRequiredActions: string[];
+}
+
+export interface PasskeySummary {
+  credentialId: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface AndroidKeySummary {
+  keyId: string;
+  deviceName: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface StepUpReceiptResponse {
+  stepUpReceipt: string;
+  actionScope: string;
+  expiresAt: string;
+}

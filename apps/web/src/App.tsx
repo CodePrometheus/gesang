@@ -29,6 +29,7 @@ import { MemoryView } from "./components/MemoryView.js";
 import { RsiView } from "./components/RsiView.js";
 import { SchedulesWebhooksView } from "./components/SchedulesWebhooksView.js";
 import { SettingsView } from "./components/SettingsView.js";
+import { SignInView } from "./components/SignInView.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
 import {
   applyThemePreference,
@@ -483,67 +484,18 @@ export function App() {
 
   if (!connected) {
     return (
-      <main className="connect-screen">
-        <div className="connect-card">
-          <div className="connect-header">
-            <img src={logoSrc} alt="Gesang emblem" className="brand-mark-lg" />
-            <h1>Connect to Gesang Hub</h1>
-            <p className="muted text-sm">
-              Enter your Hub endpoint and bearer token to manage connected macOS and Linux hosts,
-              global memory, and lineage documents.
-            </p>
-          </div>
-          {connectError && (
-            <div className="callout callout-err" role="alert">
-              {connectError}
-            </div>
-          )}
-          <form className="dialog-form" onSubmit={(e) => void handleConnect(e)}>
-            <div className="field">
-              <label htmlFor="connect-url">Hub endpoint</label>
-              <input
-                id="connect-url"
-                type="url"
-                className="input mono"
-                placeholder="http://127.0.0.1:8787"
-                value={connectBaseInput}
-                onChange={(e) => setConnectBaseInput(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="connect-token">Bearer token</label>
-              <input
-                id="connect-token"
-                type="password"
-                className="input mono"
-                placeholder="Paste owner or device token"
-                value={connectTokenInput}
-                onChange={(e) => setConnectTokenInput(e.target.value)}
-                autoComplete="off"
-                required
-                autoFocus
-              />
-            </div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={remember}
-                onChange={(e) => setRemember(e.target.checked)}
-              />
-              <span>Remember session on this browser</span>
-            </label>
-            <button type="submit" className="btn btn-primary">
-              Connect
-            </button>
-          </form>
-          <p className="muted text-xs">
-            For self-hosted deployments, read the owner token from{" "}
-            <span className="mono">gesang-data/keys/owner.token</span> or issue a scoped device
-            token via <span className="mono">gesang invite issue</span>.
-          </p>
-        </div>
-      </main>
+      <SignInView
+        logoSrc={logoSrc}
+        defaultBaseUrl={connectBaseInput || window.location.origin}
+        onAuthenticated={(origin, issuedToken) => {
+          saveConnection({ baseUrl: origin, token: issuedToken, remember: true });
+          setBaseUrl(origin);
+          setToken(issuedToken);
+          setSwitchingHub(false);
+          setTab("inbox");
+        }}
+        onAnnounce={announce}
+      />
     );
   }
 

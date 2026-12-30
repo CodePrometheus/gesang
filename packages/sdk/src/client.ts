@@ -10,7 +10,9 @@ import {
 } from "./sse.js";
 import type {
   AgentEvent,
+  AndroidKeySummary,
   ApiProblem,
+  AuthStatusResponse,
   CommandReceipt,
   CommandSubmission,
   ConversationState,
@@ -48,6 +50,7 @@ import type {
   NodeEnrollmentResponse,
   NodeRecord,
   NodeUpgradeDispatchResponse,
+  PasskeySummary,
   ProposeLineageFreezeResponse,
   ProposeMemoryRequest,
   ProposeMemoryResponse,
@@ -62,6 +65,7 @@ import type {
   ServerConfiguration,
   SessionSnapshot,
   SpawnRemoteSessionRequest,
+  StepUpReceiptResponse,
   UpsertLineageDocRequest,
   WebhookTrigger,
   WebhookTriggerDefinition,
@@ -861,6 +865,116 @@ export class GesangClient {
     });
   }
 
+  async getAuthStatus(signal?: AbortSignal): Promise<AuthStatusResponse> {
+    return this.requestJson<AuthStatusResponse>("GET", "/v1/auth/status", { signal });
+  }
+
+  async loginWithPassword(
+    password: string,
+    options?: { issueBearer?: boolean; deviceName?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; ownerId: string; accessToken?: string }> {
+    return this.requestJson<{ ok: boolean; ownerId: string; accessToken?: string }>(
+      "POST",
+      "/v1/auth/password",
+      {
+        authenticated: false,
+        body: {
+          password,
+          issueBearer: options?.issueBearer ?? false,
+          deviceName: options?.deviceName,
+        },
+        signal,
+      },
+    );
+  }
+
+  async logoutSession(signal?: AbortSignal): Promise<void> {
+    await this.requestEmpty("POST", "/v1/auth/logout", { signal });
+  }
+
+  async listPasskeys(signal?: AbortSignal): Promise<PasskeySummary[]> {
+    return this.requestJson<PasskeySummary[]>("GET", "/v1/auth/passkeys", { signal });
+  }
+
+  async listAndroidKeys(signal?: AbortSignal): Promise<AndroidKeySummary[]> {
+    return this.requestJson<AndroidKeySummary[]>("GET", "/v1/auth/android-keys", { signal });
+  }
+
+  async deletePasskey(
+    credentialId: string,
+    stepUpReceipt?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const headers: Record<string, string> = {};
+    if (stepUpReceipt) headers["X-Gesang-Step-Up"] = stepUpReceipt;
+    await this.requestEmpty(
+      "DELETE",
+      `/v1/auth/passkeys/${encodeURIComponent(credentialId)}`,
+      { headers, signal },
+    );
+  }
+
+  async passkeyRegisterOptions(
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/register/options", { signal });
+  }
+
+  async passkeyRegisterVerify(
+    challengeId: string,
+    credential: unknown,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; credentialId: string; name: string }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/register/verify", {
+      body: { challengeId, credential, name },
+      signal,
+    });
+  }
+
+  async passkeyLoginOptions(
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/login/options", {
+      authenticated: false,
+      signal,
+    });
+  }
+
+  async passkeyLoginVerify(
+    challengeId: string,
+    credential: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; ownerId: string }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/login/verify", {
+      authenticated: false,
+      body: { challengeId, credential },
+      signal,
+    });
+  }
+
+  async passkeyReauthOptions(
+    actionScope: string,
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/reauth/options", {
+      body: { actionScope },
+      signal,
+    });
+  }
+
+  async passkeyReauthVerify(
+    challengeId: string,
+    credential: unknown,
+    signal?: AbortSignal,
+  ): Promise<StepUpReceiptResponse> {
+    return this.requestJson("POST", "/v1/auth/passkeys/reauth/verify", {
+      body: { challengeId, credential },
+      signal,
+    });
+  }
+
   private async requestJson<T>(
     method: string,
     path: string,
@@ -919,7 +1033,7 @@ export class GesangClient {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(options.body);
     }
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, credentials: "include" };
     if (body !== undefined) init.body = body;
     if (options.signal !== undefined) init.signal = options.signal;
 
