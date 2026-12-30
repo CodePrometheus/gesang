@@ -32,14 +32,23 @@ pub fn triage_quick_idea(raw_text: &str, repo_hint: Option<&str>) -> IdeaTriageR
         || lower.contains("crash")
         || lower.contains("broken")
         || lower.contains("error")
+        || trimmed.contains("\u{4fee}\u{590d}")
+        || trimmed.contains("\u{62a5}\u{9519}")
+        || trimmed.contains("\u{5d29}\u{6e83}")
     {
         QuickIdeaCategory::Bug
-    } else if lower.contains("doc") || lower.contains("readme") || lower.contains("comment") {
+    } else if lower.contains("doc")
+        || lower.contains("readme")
+        || lower.contains("comment")
+        || trimmed.contains("\u{6587}\u{6863}")
+    {
         QuickIdeaCategory::Docs
     } else if lower.contains("refactor")
         || lower.contains("cleanup")
         || lower.contains("rename")
         || lower.contains("simplify")
+        || trimmed.contains("\u{91cd}\u{6784}")
+        || trimmed.contains("\u{6e05}\u{7406}")
     {
         QuickIdeaCategory::Refactor
     } else {
@@ -53,6 +62,9 @@ pub fn triage_quick_idea(raw_text: &str, repo_hint: Option<&str>) -> IdeaTriageR
         || lower.contains("new system")
         || lower.contains("oauth")
         || lower.contains("multi-region")
+        || trimmed.contains("\u{67b6}\u{6784}")
+        || trimmed.contains("\u{8fc1}\u{79fb}")
+        || trimmed.contains("\u{91cd}\u{5199}")
         || trimmed.chars().count() > 220;
     let size_bucket = if is_large {
         QuickIdeaSize::Large

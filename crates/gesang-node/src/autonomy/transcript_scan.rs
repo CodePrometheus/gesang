@@ -135,11 +135,19 @@ pub fn scan_jsonl_incremental(
         let safe_text = redact_secrets(text);
         let lower = safe_text.to_ascii_lowercase();
 
-        if (role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human"))
-            && (lower.contains("never ")
-                || lower.contains("always ")
-                || lower.contains("stop doing")
-                || lower.contains("do not "))
+        let is_user = role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human");
+        let has_en_correction = lower.contains("never ")
+            || lower.contains("always ")
+            || lower.contains("stop doing")
+            || lower.contains("do not ");
+        let has_cjk_correction = safe_text.contains("\u{4e25}\u{7981}")
+            || safe_text.contains("\u{6c38}\u{8fdc}\u{4e0d}\u{8981}")
+            || safe_text.contains("\u{5fc5}\u{987b}")
+            || safe_text.contains("\u{8bb0}\u{4f4f}")
+            || safe_text.contains("\u{4ee5}\u{540e}\u{90fd}")
+            || safe_text.contains("\u{5207}\u{8bb0}");
+        if is_user
+            && (has_en_correction || has_cjk_correction)
             && !seen_corrections.contains(&safe_text)
         {
             seen_corrections.push(safe_text.clone());
@@ -150,11 +158,14 @@ pub fn scan_jsonl_incremental(
             });
         }
 
-        if lower.contains("outdated doc")
+        let has_debt_clue = lower.contains("outdated doc")
             || lower.contains("stale doc")
             || lower.contains("tech debt")
             || lower.contains("todo:")
-        {
+            || safe_text.contains("\u{6587}\u{6863}\u{8fc7}\u{65f6}")
+            || safe_text.contains("\u{8bb0}\u{5f97}\u{6539}\u{6587}\u{6863}")
+            || safe_text.contains("\u{6280}\u{672f}\u{503a}");
+        if has_debt_clue {
             findings.tech_debt_clues.push(TechDebtClue {
                 raw_text: safe_text,
             });
@@ -162,4 +173,67 @@ pub fn scan_jsonl_incremental(
     }
 
     Ok((new_offset, findings))
+}
+
+/// Scans all `.jsonl` files up to depth 3 inside `roots`, updating `cursors` idempotently.
+pub fn scan_transcript_dirs(
+    roots: &[std::path::PathBuf],
+    cursors: &mut std::collections::BTreeMap<String, u64>,
+) -> ScanFindings {
+    let mut aggregated = ScanFindings::default();
+    let mut files = Vec::new();
+    for root in roots {
+        collect_jsonl_files(root, 3, &mut files);
+    }
+    files.sort();
+    for path in files {
+        let key = path.to_string_lossy().to_string();
+        let prev = *cursors.get(&key).unwrap_or(&0);
+        if let Ok((new_offset, f)) = scan_jsonl_incremental(&path, prev) {
+            cursors.insert(key, new_offset);
+            aggregated.lines_scanned += f.lines_scanned;
+            aggregated.candidate_rules.extend(f.candidate_rules);
+            aggregated.tech_debt_clues.extend(f.tech_debt_clues);
+        }
+    }
+    aggregated
+}
+
+fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl_files(&path, depth - 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+/// Resolves configured transcript directories from `GESANG_TRANSCRIPT_DIRS` or `~/.claude/projects`.
+#[must_use]
+pub fn default_transcript_roots() -> Vec<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("GESANG_TRANSCRIPT_DIRS") {
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if !dirs.is_empty() {
+            return dirs;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(home)
+            .join(".claude")
+            .join("projects");
+        if p.is_dir() {
+            return vec![p];
+        }
+    }
+    Vec::new()
 }

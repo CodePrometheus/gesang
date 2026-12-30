@@ -979,6 +979,55 @@ async fn resolve_decision(
         return Ok((StatusCode::OK, Json(card)).into_response());
     }
 
+    if card.kind == DecisionKind::Choice && external_ref.starts_with("council:") {
+        let choice_label = req
+            .option_id
+            .as_deref()
+            .and_then(|oid| card.options.iter().find(|o| o.id == oid))
+            .map(|o| o.label.clone())
+            .or_else(|| req.free_text.clone())
+            .unwrap_or_else(|| "Confirmed".to_owned());
+        let resolution = DecisionSettlement {
+            winner: "owner".to_owned(),
+            option_id: req.option_id.clone(),
+            free_text: req.free_text.clone(),
+            approved: Some(true),
+            reason: req.reason.clone(),
+        };
+        let settled = state
+            .store
+            .settle_decision(
+                &owner,
+                gesang_core::SettleDecisionRequest {
+                    node_id: Some(card.node_id),
+                    decision_id: Some(decision_id),
+                    external_ref: Some(external_ref.as_str()),
+                    status: DecisionStatus::Resolved,
+                    resolution: &resolution,
+                    from_node: false,
+                },
+            )
+            .await
+            .map_err(map_multi_host_error)?;
+        crate::autonomy::record_council_decision_in_doc(
+            &state,
+            &owner,
+            &external_ref,
+            &card.summary,
+            &choice_label,
+        )
+        .await;
+        if let Ok(data) = serde_json::to_value(&settled) {
+            state.hub_sse.publish(
+                owner.id,
+                HubSseEventKind::DecisionUpdated,
+                Some(settled.node_id),
+                data,
+            );
+        }
+        return Ok((StatusCode::OK, Json(settled)).into_response());
+    }
+
     if card.kind == DecisionKind::ApprovalFreeze {
         let scope = format!("lineage_freeze:{decision_id}");
         if let Some(resp) =
@@ -1501,7 +1550,7 @@ async fn handle_client_frame(
             job_id,
             status,
             summary,
-            result: _,
+            result,
         } => {
             let parsed = gesang_api::AutonomyJobStatus::parse(&status)
                 .unwrap_or(gesang_api::AutonomyJobStatus::Completed);
@@ -1509,6 +1558,14 @@ async fn handle_client_frame(
                 .store
                 .update_autonomy_job_status(job_id, parsed, Some(&summary))
                 .await;
+            crate::autonomy::persist_autonomy_job_result(
+                state,
+                &node.owner,
+                node.node_id,
+                job_id,
+                result,
+            )
+            .await;
         }
         NodeTunnelClientFrame::Heartbeat { .. } => {
             match state

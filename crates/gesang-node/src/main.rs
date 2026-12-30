@@ -108,6 +108,12 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Incrementally scan local agent transcripts with secret redaction and print findings summary.
+    DistillSessions {
+        /// Directory containing `scan_cursors.json`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -335,6 +341,29 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
         Command::Doctor { state_dir } => {
             let dir = state_dir.unwrap_or_else(default_state_dir);
             run_doctor(&dir).await
+        }
+        Command::DistillSessions { state_dir } => {
+            let dir = state_dir.unwrap_or_else(default_state_dir);
+            let roots = gesang_node::autonomy::transcript_scan::default_transcript_roots();
+            let cursor_path = dir.join("scan_cursors.json");
+            let mut cursors: std::collections::BTreeMap<String, u64> =
+                std::fs::read_to_string(&cursor_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+            let findings =
+                gesang_node::autonomy::transcript_scan::scan_transcript_dirs(&roots, &mut cursors);
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(serialized) = serde_json::to_string_pretty(&cursors) {
+                let _ = std::fs::write(&cursor_path, serialized);
+            }
+            println!(
+                "Scanned {} line(s): {} candidate rule(s), {} tech-debt clue(s).",
+                findings.lines_scanned,
+                findings.candidate_rules.len(),
+                findings.tech_debt_clues.len()
+            );
+            Ok(())
         }
     }
 }

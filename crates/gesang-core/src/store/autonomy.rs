@@ -124,6 +124,45 @@ impl Store {
         Ok(())
     }
 
+    /// Fetches a single autonomy job owned by `owner`.
+    pub async fn get_autonomy_job(
+        &self,
+        owner_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<Option<AutonomyJobRecord>> {
+        let row = query(
+            self.database.executor(),
+            "SELECT job_id, owner_id, node_id, kind, status, target_ref, payload_json, result_summary, created_at, updated_at \
+             FROM gesang_autonomy_jobs WHERE owner_id = $1 AND job_id = $2",
+        )
+        .bind(owner_id.to_string())
+        .bind(job_id.to_string())
+        .fetch_optional()
+        .await?;
+        row.map(map_job_row).transpose()
+    }
+
+    /// Updates `session_id` on all ideas belonging to `batch_id`.
+    pub async fn set_idea_batch_session(
+        &self,
+        owner_id: Uuid,
+        batch_id: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        let now = now_micros();
+        query(
+            self.database.executor(),
+            "UPDATE gesang_quick_ideas SET session_id = $1, updated_at = $2 WHERE owner_id = $3 AND batch_id = $4",
+        )
+        .bind(session_id)
+        .bind(now)
+        .bind(owner_id.to_string())
+        .bind(batch_id)
+        .execute()
+        .await?;
+        Ok(())
+    }
+
     /// Lists queued autonomy jobs for replay when a node connects.
     pub async fn list_queued_autonomy_jobs(
         &self,

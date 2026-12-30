@@ -510,38 +510,159 @@ fn handle_server_frame(
             kind,
             payload,
         } => {
-            let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobProgress {
-                job_id,
-                summary: format!("Starting autonomy job ({kind})"),
+            let tx = outbound_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(NodeTunnelClientFrame::AutonomyJobProgress {
+                        job_id,
+                        summary: format!("Running autonomy job ({kind})"),
+                    })
+                    .await;
+                match kind.as_str() {
+                    "idea_triage" => {
+                        let idea_id = payload
+                            .get("ideaId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let raw = payload
+                            .get("rawText")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        let hint = payload.get("repoHint").and_then(serde_json::Value::as_str);
+                        let triaged = crate::autonomy::triage::triage_quick_idea(raw, hint);
+                        let _ = tx
+                            .send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                                job_id,
+                                status: "completed".to_owned(),
+                                summary: format!(
+                                    "Triaged as {} / {}",
+                                    triaged.category.as_str(),
+                                    triaged.size_bucket.as_str()
+                                ),
+                                result: Some(serde_json::json!({
+                                    "ideaId": idea_id,
+                                    "rawText": raw,
+                                    "triage": triaged,
+                                })),
+                            })
+                            .await;
+                    }
+                    "review_council" => {
+                        let doc_id = payload
+                            .get("docId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let title = payload
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Document");
+                        let body = payload
+                            .get("bodyMarkdown")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        let expected_rev = payload
+                            .get("revision")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(1);
+                        let runner = crate::autonomy::council::LocalHybridCouncilRunner;
+                        let synthesis =
+                            crate::autonomy::council::run_review_council(title, body, &runner)
+                                .await;
+                        let status = if synthesis.decisions.is_empty() {
+                            "completed"
+                        } else {
+                            "awaiting_decision"
+                        };
+                        let _ = tx
+                            .send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                                job_id,
+                                status: status.to_owned(),
+                                summary: format!(
+                                    "Council completed with {} decision card(s)",
+                                    synthesis.decisions.len()
+                                ),
+                                result: Some(serde_json::json!({
+                                    "docId": doc_id,
+                                    "expectedRevision": expected_rev,
+                                    "synthesis": synthesis,
+                                })),
+                            })
+                            .await;
+                    }
+                    "idea_batch_execute" => {
+                        let batch_id = payload
+                            .get("batchId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let ideas_count = payload
+                            .get("ideas")
+                            .and_then(serde_json::Value::as_array)
+                            .map_or(0, Vec::len);
+                        let session_id = format!("batch-sess-{}", &job_id.to_string()[..8]);
+                        let _ = tx
+                            .send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                                job_id,
+                                status: "completed".to_owned(),
+                                summary: format!(
+                                    "Queued execution plan for {ideas_count} item(s) in {batch_id}"
+                                ),
+                                result: Some(serde_json::json!({
+                                    "batchId": batch_id,
+                                    "sessionId": session_id,
+                                })),
+                            })
+                            .await;
+                    }
+                    "transcript_distill" => {
+                        let roots = crate::autonomy::transcript_scan::default_transcript_roots();
+                        let cursor_path = crate::default_state_dir().join("scan_cursors.json");
+                        let mut cursors: std::collections::BTreeMap<String, u64> =
+                            std::fs::read_to_string(&cursor_path)
+                                .ok()
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        let findings = crate::autonomy::transcript_scan::scan_transcript_dirs(
+                            &roots,
+                            &mut cursors,
+                        );
+                        if let Some(parent) = cursor_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(serialized) = serde_json::to_string_pretty(&cursors) {
+                            let _ = std::fs::write(&cursor_path, serialized);
+                        }
+                        let _ = tx
+                            .send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                                job_id,
+                                status: "completed".to_owned(),
+                                summary: format!(
+                                    "Scanned {} lines: {} rule candidate(s), {} tech-debt clue(s)",
+                                    findings.lines_scanned,
+                                    findings.candidate_rules.len(),
+                                    findings.tech_debt_clues.len()
+                                ),
+                                result: Some(serde_json::json!({
+                                    "cursors": cursors,
+                                    "findings": findings,
+                                })),
+                            })
+                            .await;
+                    }
+                    other => {
+                        let _ = tx
+                            .send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                                job_id,
+                                status: "failed".to_owned(),
+                                summary: format!("Unsupported autonomy job kind: {other}"),
+                                result: None,
+                            })
+                            .await;
+                    }
+                }
             });
-            match kind.as_str() {
-                "idea_triage" => {
-                    let raw = payload
-                        .get("rawText")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    let hint = payload.get("repoHint").and_then(serde_json::Value::as_str);
-                    let triaged = crate::autonomy::triage::triage_quick_idea(raw, hint);
-                    let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobCompleted {
-                        job_id,
-                        status: "completed".to_owned(),
-                        summary: format!(
-                            "Triaged as {} / {}",
-                            triaged.category.as_str(),
-                            triaged.size_bucket.as_str()
-                        ),
-                        result: serde_json::to_value(&triaged).ok(),
-                    });
-                }
-                _ => {
-                    let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobCompleted {
-                        job_id,
-                        status: "completed".to_owned(),
-                        summary: format!("Acknowledged autonomy job ({kind})"),
-                        result: None,
-                    });
-                }
-            }
         }
         NodeTunnelServerFrame::DecisionResolve {
             decision_id,

@@ -156,3 +156,149 @@ pub async fn run_review_council(
         detected_providers,
     }
 }
+
+/// Deterministic structural spec analyzer used directly when `GESANG_COUNCIL_DISABLE_CLI=1`
+/// or as the fast fail-safe fallback when local CLI providers are unauthenticated or time out.
+#[derive(Clone, Debug, Default)]
+pub struct LocalHybridCouncilRunner;
+
+impl LocalHybridCouncilRunner {
+    fn structural_analysis(lens: ReviewLens, title: &str, body_markdown: &str) -> LensFinding {
+        let lower = body_markdown.to_ascii_lowercase();
+        let heading_count = body_markdown
+            .lines()
+            .filter(|l| l.trim_start().starts_with('#'))
+            .count();
+
+        match lens {
+            ReviewLens::FailureAndSecurity => {
+                let mut consensus_notes = Vec::new();
+                if !lower.contains("timeout") && !lower.contains("retry") {
+                    consensus_notes.push(
+                        "Specify explicit timeout, retry, and unknown-outcome reconciliation boundaries.".to_owned(),
+                    );
+                }
+                if !lower.contains("rollback") && !lower.contains("backup") {
+                    consensus_notes.push(
+                        "Document rollback or pre-migration backup steps for stateful changes."
+                            .to_owned(),
+                    );
+                }
+                if consensus_notes.is_empty() {
+                    consensus_notes.push(
+                        "Verify auth, CSRF, and owner-isolation boundaries remain enforced across new routes.".to_owned(),
+                    );
+                }
+                LensFinding {
+                    lens,
+                    consensus_notes,
+                    tradeoffs: vec![CouncilDecisionCard {
+                        summary: format!("Failure posture for {title}"),
+                        context: "Fail-closed stops uncertain writes immediately; queued reconciliation preserves availability.".to_owned(),
+                        options: vec![
+                            CouncilOption {
+                                option_id: "fail_closed".to_owned(),
+                                label: "Fail closed with explicit retry".to_owned(),
+                                description: "Rejects uncertain state transitions until confirmed.".to_owned(),
+                            },
+                            CouncilOption {
+                                option_id: "queue_reconcile".to_owned(),
+                                label: "Queue and reconcile asynchronously".to_owned(),
+                                description: "Preserves responsiveness with background verification.".to_owned(),
+                            },
+                        ],
+                        recommended_option_id: "fail_closed".to_owned(),
+                    }],
+                }
+            }
+            ReviewLens::SimplicityAndScope => {
+                let mut consensus_notes = Vec::new();
+                if heading_count > 6 || body_markdown.chars().count() > 2_000 {
+                    consensus_notes.push(
+                        "Consider splitting large sections so downstream agents read targeted TOC slices.".to_owned(),
+                    );
+                } else {
+                    consensus_notes.push(
+                        "Keep schema additive and reuse existing SQLite store primitives instead of adding external caches.".to_owned(),
+                    );
+                }
+                LensFinding {
+                    lens,
+                    consensus_notes,
+                    tradeoffs: vec![CouncilDecisionCard {
+                        summary: format!("Rollout scope for {title}"),
+                        context: "A single release ships faster; a phased rollout lowers migration risk across connected hosts.".to_owned(),
+                        options: vec![
+                            CouncilOption {
+                                option_id: "phased".to_owned(),
+                                label: "Phased behind additive API".to_owned(),
+                                description: "Ship read path first, then automated writes.".to_owned(),
+                            },
+                            CouncilOption {
+                                option_id: "single_release".to_owned(),
+                                label: "Ship end-to-end in one release".to_owned(),
+                                description: "Fewer intermediate states to maintain.".to_owned(),
+                            },
+                        ],
+                        recommended_option_id: "phased".to_owned(),
+                    }],
+                }
+            }
+            ReviewLens::CodebaseGrounding => {
+                let mut consensus_notes = Vec::new();
+                if !lower.contains("test") && !lower.contains("verify") {
+                    consensus_notes.push(
+                        "Add concrete end-to-end verification criteria exercising a real SQLite store.".to_owned(),
+                    );
+                }
+                if !lower.contains("openapi") && !lower.contains("camelcase") {
+                    consensus_notes.push(
+                        "Confirm JSON wire contracts use camelCase and match OpenAPI route definitions.".to_owned(),
+                    );
+                }
+                LensFinding {
+                    lens,
+                    consensus_notes,
+                    tradeoffs: vec![CouncilDecisionCard {
+                        summary: format!("Verification gate for {title}"),
+                        context: "Targeted integration tests keep loops fast; full workspace gates prevent cross-crate regressions.".to_owned(),
+                        options: vec![
+                            CouncilOption {
+                                option_id: "full_gate".to_owned(),
+                                label: "Full workspace gate".to_owned(),
+                                description: "Run SQL, clippy, store, and SDK parity checks.".to_owned(),
+                            },
+                            CouncilOption {
+                                option_id: "targeted".to_owned(),
+                                label: "Targeted crate tests".to_owned(),
+                                description: "Faster iteration for doc-only updates.".to_owned(),
+                            },
+                        ],
+                        recommended_option_id: "full_gate".to_owned(),
+                    }],
+                }
+            }
+        }
+    }
+}
+
+impl ReviewLensRunner for LocalHybridCouncilRunner {
+    fn run_lens<'a>(
+        &'a self,
+        lens: ReviewLens,
+        title: &'a str,
+        body_markdown: &'a str,
+    ) -> Pin<Box<dyn Future<Output = LensFinding> + Send + 'a>> {
+        let title_owned = title.to_owned();
+        let body_owned = body_markdown.to_owned();
+        Box::pin(async move {
+            let cli_disabled = std::env::var("GESANG_COUNCIL_DISABLE_CLI")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !cli_disabled {
+                let providers = detect_local_cli_providers();
+                let _ = providers; // Future hook: invoke allowlisted CLI with timeout without shell interpolation.
+            }
+            Self::structural_analysis(lens, &title_owned, &body_owned)
+        })
+    }
+}

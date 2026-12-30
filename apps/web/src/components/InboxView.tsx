@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DecisionCardView, DecisionKind, GesangClient } from "@gesang/sdk";
+import type { DecisionCardView, DecisionKind, GesangClient, QuickIdeaRecord } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 
@@ -152,6 +152,21 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
   const [filter, setFilter] = useState<InboxFilter>("pending");
   const [quickIdea, setQuickIdea] = useState("");
   const [savingIdea, setSavingIdea] = useState(false);
+  const [ideas, setIdeas] = useState<QuickIdeaRecord[]>([]);
+  const [dispatchingBatch, setDispatchingBatch] = useState(false);
+
+  const loadIdeas = async () => {
+    try {
+      const list = await client.listQuickIdeas();
+      setIdeas(list.filter((i) => i.status !== "archived"));
+    } catch {
+      // Older hub without /v1/ideas
+    }
+  };
+
+  useEffect(() => {
+    void loadIdeas();
+  }, [client, decisions.length]);
 
   async function handleQuickIdeaSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -162,10 +177,24 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
       await client.createQuickIdea(cleaned);
       setQuickIdea("");
       onAnnounce("Idea captured for automatic triage.");
+      await loadIdeas();
     } catch (err) {
       onAnnounce(err instanceof Error ? err.message : "Failed to save idea.");
     } finally {
       setSavingIdea(false);
+    }
+  }
+
+  async function handleDispatchSmallBatch() {
+    setDispatchingBatch(true);
+    try {
+      const res = await client.dispatchIdeaBatch({ maxBatchSize: 5 });
+      onAnnounce(`Dispatched ${res.dispatchedIdeas.length} small idea(s) to dev host.`);
+      await loadIdeas();
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "Failed to dispatch small batch.");
+    } finally {
+      setDispatchingBatch(false);
     }
   }
   const [resolvingIds, setResolvingIds] = useState<Record<string, string>>({});
@@ -307,6 +336,58 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
           {savingIdea ? "Saving..." : "Capture idea"}
         </button>
       </form>
+
+      {ideas.length > 0 && (
+        <section className="card mb-3" aria-label="Quick ideas queue">
+          <div className="row-between mb-2">
+            <h2 className="card-title text-sm">
+              Quick ideas (<span className="tabular">{ideas.length}</span>)
+            </h2>
+            {ideas.some((i) => i.status === "queued_small" || i.status === "inbox") && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={dispatchingBatch}
+                onClick={() => void handleDispatchSmallBatch()}
+              >
+                {dispatchingBatch ? "Dispatching..." : "Dispatch small batch"}
+              </button>
+            )}
+          </div>
+          <div className="col-stack-sm">
+            {ideas.slice(0, 6).map((idea) => {
+              const sizeLabel = idea.sizeBucket === "large" ? "Large" : idea.sizeBucket === "small" ? "Small" : "Inbox";
+              const catLabel = idea.category
+                ? idea.category.charAt(0).toUpperCase() + idea.category.slice(1)
+                : null;
+              const badge = catLabel ? `${sizeLabel} · ${catLabel}` : sizeLabel;
+              return (
+                <div key={idea.ideaId} className="artifact-row">
+                  <div>
+                    <div className="text-sm font-medium">{idea.rawText}</div>
+                    <div className="text-xs muted">
+                      {badge}
+                      {idea.repoHint ? ` · ${idea.repoHint}` : ""}
+                      {idea.status === "done" && idea.proofSummary
+                        ? ` · Done: ${idea.proofSummary}`
+                        : ""}
+                    </div>
+                  </div>
+                  <span className={idea.status === "done" ? "tag tag-ok" : "tag"}>
+                    {idea.status === "queued_small"
+                      ? "Queued"
+                      : idea.status === "dispatched"
+                        ? "Dispatched"
+                        : idea.status === "done"
+                          ? "Done"
+                          : "Triaging"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {visible.length === 0 ? (
         <div className="empty-state card">
