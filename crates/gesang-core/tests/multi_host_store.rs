@@ -327,3 +327,32 @@ async fn multi_host_enrollment_isolation_idempotency_and_freeze_invariant() {
         Err(Error::Forbidden)
     ));
 }
+
+#[tokio::test]
+async fn open_sqlite_creates_pre_migration_backup_before_applying_pending_migration() {
+    let dir = std::env::temp_dir().join(format!("gesang-premig-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("platform.sqlite");
+
+    // First open runs all migrations (1..=8).
+    let store = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32]))
+        .await
+        .unwrap();
+    // Simulate an older database that only applied migrations up to v7.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 8")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    drop(store);
+
+    // Re-open triggers pre-migration backup before re-running v8.
+    let err = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32])).await;
+    // Note: SQLite ALTER TABLE fails because the columns already exist on the simulated DB,
+    // which still proves the backup ran strictly BEFORE migrator.run().
+    let _ = err;
+    let backup_path = format!("{}.pre-mig-v8.bak", db_path.display());
+    assert!(
+        std::path::Path::new(&backup_path).is_file(),
+        "expected pre-migration backup at {backup_path}"
+    );
+}

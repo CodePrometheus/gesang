@@ -83,6 +83,8 @@ pub struct GesangHostBuilder {
     shutdown_rx: Option<watch::Receiver<bool>>,
     unified_push_policy: UnifiedPushPolicy,
     push_dispatcher: Option<PushDispatcher>,
+    ui_build_id: String,
+    releases_dir: Option<std::path::PathBuf>,
 }
 
 impl GesangHostBuilder {
@@ -113,7 +115,27 @@ impl GesangHostBuilder {
             shutdown_rx: None,
             unified_push_policy: UnifiedPushPolicy::default(),
             push_dispatcher: None,
+            ui_build_id: "dev-unembedded".to_owned(),
+            releases_dir: std::env::var("GESANG_RELEASES_DIR")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
         }
+    }
+
+    /// Sets the deterministic Web Console build identifier exposed by `GET /v1/version`.
+    #[must_use]
+    pub fn ui_build_id(mut self, ui_build_id: impl Into<String>) -> Self {
+        self.ui_build_id = ui_build_id.into();
+        self
+    }
+
+    /// Sets the directory hosting OTA release bundles and `manifest.json`.
+    #[must_use]
+    pub fn releases_dir(mut self, releases_dir: std::path::PathBuf) -> Self {
+        self.releases_dir = Some(releases_dir);
+        self
     }
 
     /// Configures origin allowlist and loopback policy for UnifiedPush endpoint registration.
@@ -224,6 +246,8 @@ impl GesangHostBuilder {
             self.push_dispatcher,
             shutdown_rx,
             default_shutdown_tx,
+            self.ui_build_id,
+            self.releases_dir,
         );
         let state = HostState {
             kernel: self.kernel,

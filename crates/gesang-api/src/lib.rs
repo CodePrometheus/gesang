@@ -19,11 +19,12 @@ pub use memory::{
 pub use multi_host::{
     CreateNodeEnrollmentRequest, DecisionCardView, DecisionKind, DecisionOpenPayload,
     DecisionOption, DecisionOptionStyle, DecisionSettlement, DecisionStatus, EnrollNodeRequest,
-    EnrollNodeResponse, HubSseEvent, HubSseEventKind, NodeCommandAccepted, NodeEnrollmentResponse,
-    NodeOs, NodeRecord, NodeStatus, NodeTunnelClientFrame, NodeTunnelServerFrame,
-    PushNotificationKind, RemoteSessionMessageView, RemoteSessionStatus, RemoteSessionView,
-    ResolveDecisionRequest, SendRemoteMessageRequest, SessionAdapter, SpawnRemoteSessionRequest,
-    SyncSessionItem,
+    EnrollNodeResponse, HubSseEvent, HubSseEventKind, HubVersionResponse, NodeCommandAccepted,
+    NodeEnrollmentResponse, NodeOs, NodeRecord, NodeStatus, NodeTunnelClientFrame,
+    NodeTunnelServerFrame, NodeUpgradeDispatchResponse, NodeUpgradeRequest, PushNotificationKind,
+    ReleaseArtifactEntry, ReleaseManifest, RemoteSessionMessageView, RemoteSessionStatus,
+    RemoteSessionView, ResolveDecisionRequest, SendRemoteMessageRequest, SessionAdapter,
+    SpawnRemoteSessionRequest, SyncSessionItem,
 };
 
 pub use engine::{

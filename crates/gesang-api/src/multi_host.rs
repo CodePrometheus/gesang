@@ -101,6 +101,12 @@ pub struct NodeRecord {
     /// Number of non-terminal sessions currently associated with this node.
     #[serde(default)]
     pub active_session_count: u64,
+    /// Compile-time target triple reported by the node connector (e.g. `aarch64-apple-darwin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triple: Option<String>,
+    /// Live OTA upgrade status reported by the node (`downloading`, `verifying`, `restarting`, `failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_status: Option<String>,
 }
 
 /// Owner request to create a single-use node enrollment token.
@@ -668,6 +674,9 @@ pub enum NodeTunnelClientFrame {
         /// Capabilities supported by the node.
         #[serde(default)]
         capabilities: Vec<String>,
+        /// Optional compile-time target triple (e.g., `aarch64-apple-darwin`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_triple: Option<String>,
     },
     /// Periodic liveness heartbeat from the node.
     #[serde(rename = "heartbeat")]
@@ -720,6 +729,17 @@ pub enum NodeTunnelClientFrame {
         /// Optional error message safe for display.
         #[serde(default)]
         error: Option<String>,
+    },
+    /// Real-time progress report during an in-place OTA node upgrade.
+    #[serde(rename = "upgrade.status")]
+    UpgradeStatus {
+        /// Stage status (`downloading`, `verifying`, `restarting`, `failed`).
+        status: String,
+        /// Target version being installed.
+        version: String,
+        /// Optional safe diagnostic detail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 
@@ -782,6 +802,16 @@ pub enum NodeTunnelServerFrame {
         revision: i64,
         /// Compact progressive markdown index ready for hook context injection.
         rendered_prefix: String,
+    },
+    /// Requests the node to download, verify SHA-256, atomically swap, and `execv` restart.
+    #[serde(rename = "upgrade.node")]
+    UpgradeNode {
+        /// Target semantic version string.
+        target_version: String,
+        /// Hub-relative download path under `/v1/releases/download/...`.
+        download_path: String,
+        /// Expected lowercase hex SHA-256 digest of the artifact.
+        sha256: String,
     },
 }
 
@@ -863,4 +893,94 @@ impl PushNotificationKind {
             Self::SessionFailed => "session_failed",
         }
     }
+}
+
+/// Version metadata and OTA update discovery payload returned by `GET /v1/version`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubVersionResponse {
+    /// Running hub server crate version.
+    pub server_version: String,
+    /// Wire protocol version supported by this hub.
+    pub protocol_version: u32,
+    /// Deterministic build hash for the served Web Console assets.
+    pub ui_build_id: String,
+    /// Latest node connector version advertised by the hub release mirror, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_node_version: Option<String>,
+    /// Latest Android APK `versionCode` advertised by the hub release mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_latest_version_code: Option<u32>,
+    /// Latest Android APK `versionName` advertised by the hub release mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_latest_version_name: Option<String>,
+    /// Expected lowercase hex SHA-256 digest for the Android APK artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_apk_sha256: Option<String>,
+    /// Hub-relative download path for the Android APK artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_apk_download_path: Option<String>,
+    /// Optional human-readable release notes summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+}
+
+/// Single downloadable release artifact hosted by the hub release mirror.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseArtifactEntry {
+    /// Filename stored under `<releases_dir>/` (restricted to `[A-Za-z0-9._-]+`).
+    pub name: String,
+    /// Optional platform target (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `android-nogms-apk`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Semantic version of this artifact.
+    pub version: String,
+    /// Lowercase hex SHA-256 digest of the artifact file.
+    pub sha256: String,
+    /// File size in bytes.
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+/// Manifest describing release artifacts hosted under `<releases_dir>/manifest.json`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseManifest {
+    /// Release version string.
+    #[serde(default)]
+    pub version: String,
+    /// Optional human-readable release notes summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    /// Optional Android `versionCode` corresponding to the `android-nogms-apk` artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_version_code: Option<u32>,
+    /// Hosted artifacts available for verified download.
+    #[serde(default)]
+    pub artifacts: Vec<ReleaseArtifactEntry>,
+}
+
+/// Owner request to trigger an in-place OTA upgrade on one or all connected nodes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUpgradeRequest {
+    /// Optional target version override; defaults to the manifest version.
+    #[serde(default)]
+    pub target_version: Option<String>,
+}
+
+/// Outcome of dispatching an OTA upgrade command to one or more online nodes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUpgradeDispatchResponse {
+    /// Node identifiers that received an `upgrade.node` WebSocket command.
+    pub dispatched_node_ids: Vec<Uuid>,
+    /// Version dispatched to those nodes.
+    pub target_version: String,
 }

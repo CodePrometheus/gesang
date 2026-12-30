@@ -539,6 +539,7 @@ async fn multi_host_end_to_end_ws_push_sse_isolation_and_revocation() {
             os: NodeOs::Macos,
             tags: vec!["mac-local".into()],
             capabilities: vec!["orca_chat".into()],
+            target_triple: None,
         })
         .await;
     ws_linux

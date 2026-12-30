@@ -352,10 +352,10 @@ async fn send_hub_event(
 }
 
 #[derive(Debug)]
-struct ActiveNodeConnection {
+pub(crate) struct ActiveNodeConnection {
     owner_id: Uuid,
     conn_id: Uuid,
-    tx: mpsc::Sender<NodeTunnelServerFrame>,
+    pub(crate) tx: mpsc::Sender<NodeTunnelServerFrame>,
     close_tx: watch::Sender<bool>,
     pending_fetches: Mutex<HashMap<Uuid, oneshot::Sender<Result<Value, String>>>>,
 }
@@ -422,7 +422,11 @@ impl NodeConnectionRegistry {
         }
     }
 
-    fn get_for_owner(&self, owner_id: Uuid, node_id: Uuid) -> Option<Arc<ActiveNodeConnection>> {
+    pub(crate) fn get_for_owner(
+        &self,
+        owner_id: Uuid,
+        node_id: Uuid,
+    ) -> Option<Arc<ActiveNodeConnection>> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -477,11 +481,14 @@ pub(crate) struct MultiHostState {
     pub(crate) hub_sse: HubSseHub,
     pub(crate) registry: NodeConnectionRegistry,
     pub(crate) push_dispatcher: Option<PushDispatcher>,
+    pub(crate) ui_build_id: String,
+    pub(crate) releases_dir: Option<std::path::PathBuf>,
     _default_shutdown_tx: Option<Arc<watch::Sender<bool>>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 impl MultiHostState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: Store,
         authenticator: Arc<dyn CallerAuthenticator>,
@@ -489,6 +496,8 @@ impl MultiHostState {
         push_dispatcher: Option<PushDispatcher>,
         shutdown_rx: watch::Receiver<bool>,
         default_shutdown_tx: Option<Arc<watch::Sender<bool>>>,
+        ui_build_id: String,
+        releases_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             store,
@@ -496,6 +505,8 @@ impl MultiHostState {
             hub_sse,
             registry: NodeConnectionRegistry::default(),
             push_dispatcher,
+            ui_build_id,
+            releases_dir,
             _default_shutdown_tx: default_shutdown_tx,
             shutdown_rx,
         }
@@ -504,6 +515,7 @@ impl MultiHostState {
     pub(crate) fn router(self) -> Router {
         let memory_router = crate::memory::router(self.clone());
         let lineage_router = crate::lineage::router(self.clone());
+        let releases_router = crate::releases::router(self.clone());
         Router::new()
             .route("/v1/nodes/enrollments", post(create_enrollment))
             .route("/v1/nodes/enroll", post(enroll_node))
@@ -525,6 +537,7 @@ impl MultiHostState {
             .with_state(self)
             .merge(memory_router)
             .merge(lineage_router)
+            .merge(releases_router)
     }
 
     pub(crate) async fn authenticate_owner(
@@ -1351,24 +1364,58 @@ async fn handle_client_frame(
             os,
             tags,
             capabilities,
-        } => match state
-            .store
-            .update_node_hello(&node.owner, node.node_id, &version, os, tags, capabilities)
-            .await
-        {
-            Ok(record) => {
-                if let Ok(data) = serde_json::to_value(&record) {
-                    state.hub_sse.publish(
-                        node.owner.id,
-                        HubSseEventKind::NodeUpdated,
-                        Some(node.node_id),
-                        data,
-                    );
-                }
+            target_triple,
+        } => {
+            if target_triple.is_some() {
+                let _ = state
+                    .store
+                    .set_node_target_triple(&node.owner, node.node_id, target_triple.as_deref())
+                    .await;
             }
-            Err(CoreError::Forbidden) => return false,
-            Err(_) => {}
-        },
+            let _ = state
+                .store
+                .set_node_upgrade_status(&node.owner, node.node_id, None)
+                .await;
+            match state
+                .store
+                .update_node_hello(&node.owner, node.node_id, &version, os, tags, capabilities)
+                .await
+            {
+                Ok(record) => {
+                    if let Ok(data) = serde_json::to_value(&record) {
+                        state.hub_sse.publish(
+                            node.owner.id,
+                            HubSseEventKind::NodeUpdated,
+                            Some(node.node_id),
+                            data,
+                        );
+                    }
+                }
+                Err(CoreError::Forbidden) => return false,
+                Err(_) => {}
+            }
+        }
+        NodeTunnelClientFrame::UpgradeStatus {
+            status,
+            version,
+            detail,
+        } => {
+            let _ = state
+                .store
+                .set_node_upgrade_status(&node.owner, node.node_id, Some(&status))
+                .await;
+            state.hub_sse.publish(
+                node.owner.id,
+                HubSseEventKind::NodeUpdated,
+                Some(node.node_id),
+                json!({
+                    "nodeId": node.node_id,
+                    "upgradeStatus": status,
+                    "targetVersion": version,
+                    "detail": detail,
+                }),
+            );
+        }
         NodeTunnelClientFrame::Heartbeat { .. } => {
             match state
                 .store

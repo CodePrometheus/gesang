@@ -127,7 +127,54 @@ impl Database {
 
     pub(crate) async fn migrate(&self) -> Result<()> {
         self.validate_durability().await?;
-        sqlx::migrate!("./migrations-sqlite").run(&self.0).await?;
+        let migrator = sqlx::migrate!("./migrations-sqlite");
+        self.backup_before_pending_migrations(&migrator).await?;
+        migrator.run(&self.0).await?;
+        Ok(())
+    }
+
+    async fn backup_before_pending_migrations(
+        &self,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<()> {
+        // Resolve the backing file path via PRAGMA database_list (empty for :memory: DBs).
+        let db_path: Option<String> = sqlx::query_scalar(
+            "SELECT file FROM pragma_database_list() WHERE name = 'main' LIMIT 1",
+        )
+        .fetch_optional(&self.0)
+        .await?;
+        let Some(db_path) = db_path.filter(|p| !p.trim().is_empty()) else {
+            return Ok(());
+        };
+        let has_migrations_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(&self.0)
+        .await?;
+        if has_migrations_table == 0 {
+            return Ok(());
+        }
+        let applied_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(&self.0)
+                .await?;
+        let total_count = migrator.iter().count() as i64;
+        if applied_count <= 0 || applied_count >= total_count {
+            return Ok(());
+        }
+        let latest_version = migrator
+            .iter()
+            .map(|m| m.version)
+            .max()
+            .unwrap_or(total_count);
+        let backup_path = format!("{db_path}.pre-mig-v{latest_version}.bak");
+        if Path::new(&backup_path).exists() {
+            return Ok(());
+        }
+        sqlx::query("VACUUM INTO ?1")
+            .bind(&backup_path)
+            .execute(&self.0)
+            .await?;
         Ok(())
     }
 

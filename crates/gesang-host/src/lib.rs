@@ -14,6 +14,7 @@ mod multi_host;
 mod openapi;
 mod personal_model;
 mod push;
+mod releases;
 mod routes;
 mod rsi_memory;
 mod sandbox;

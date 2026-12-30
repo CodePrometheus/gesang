@@ -370,6 +370,7 @@ impl Store {
             self.database.executor(),
             "SELECT n.node_id, n.owner_id, n.name, n.os, n.tags_json, n.capabilities_json, \
                     n.version, n.status, n.last_seen_at, n.created_at, \
+                    n.target_triple, n.upgrade_status, \
                     (SELECT COUNT(*) FROM gesang_remote_sessions s \
                      WHERE s.owner_id = n.owner_id AND s.node_id = n.node_id \
                        AND s.status NOT IN ('done', 'failed')) AS active_session_count \
@@ -393,6 +394,7 @@ impl Store {
             self.database.executor(),
             "SELECT n.node_id, n.owner_id, n.name, n.os, n.tags_json, n.capabilities_json, \
                     n.version, n.status, n.last_seen_at, n.created_at, \
+                    n.target_triple, n.upgrade_status, \
                     (SELECT COUNT(*) FROM gesang_remote_sessions s \
                      WHERE s.owner_id = n.owner_id AND s.node_id = n.node_id \
                        AND s.status NOT IN ('done', 'failed')) AS active_session_count \
@@ -405,6 +407,48 @@ impl Store {
         .await?
         .ok_or(Error::NotFound)?;
         read_node_record(&row)
+    }
+
+    /// Records the compile-time target triple advertised by a node during `hello`.
+    pub async fn set_node_target_triple(
+        &self,
+        owner: &Owner,
+        node_id: Uuid,
+        target_triple: Option<&str>,
+    ) -> Result<()> {
+        let cleaned = target_triple.map(str::trim).filter(|s| !s.is_empty());
+        query(
+            self.database.executor(),
+            "UPDATE gesang_nodes SET target_triple = $1 \
+             WHERE owner_id = $2 AND node_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(cleaned)
+        .bind(owner.id)
+        .bind(node_id)
+        .execute()
+        .await?;
+        Ok(())
+    }
+
+    /// Updates the live OTA upgrade status reported by a node (`None` clears it on reconnect).
+    pub async fn set_node_upgrade_status(
+        &self,
+        owner: &Owner,
+        node_id: Uuid,
+        upgrade_status: Option<&str>,
+    ) -> Result<()> {
+        let cleaned = upgrade_status.map(str::trim).filter(|s| !s.is_empty());
+        query(
+            self.database.executor(),
+            "UPDATE gesang_nodes SET upgrade_status = $1 \
+             WHERE owner_id = $2 AND node_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(cleaned)
+        .bind(owner.id)
+        .bind(node_id)
+        .execute()
+        .await?;
+        Ok(())
     }
 
     /// Revokes a node belonging to `owner` and marks it offline immediately.
@@ -1504,6 +1548,8 @@ fn read_node_record(row: &Row) -> Result<NodeRecord> {
         last_seen_at: row.optional_timestamp("last_seen_at")?,
         created_at: row.timestamp("created_at")?,
         active_session_count: active_count.max(0) as u64,
+        target_triple: row.try_get("target_triple").ok().flatten(),
+        upgrade_status: row.try_get("upgrade_status").ok().flatten(),
     })
 }
 
