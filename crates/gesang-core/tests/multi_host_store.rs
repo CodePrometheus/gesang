@@ -178,14 +178,35 @@ async fn multi_host_enrollment_isolation_idempotency_and_freeze_invariant() {
     else {
         panic!("expected Created");
     };
-    // Duplicate open with same external_ref returns Existing.
-    assert!(matches!(
-        store
-            .open_decision(&owner_a, mac.node_id, &freeze_payload)
-            .await
-            .unwrap(),
-        OpenDecisionOutcome::Existing(_)
-    ));
+    // Duplicate open with same external_ref returns Existing and refreshes pending metadata in place.
+    let mut refreshed_payload = freeze_payload.clone();
+    refreshed_payload.title = "Updated freeze title".into();
+    refreshed_payload.summary = "Refreshed summary".into();
+    refreshed_payload.detail = json!({ "source": "orca_item", "context": "Updated context" });
+    refreshed_payload.recommended_option_id = Some("approve".into());
+    let OpenDecisionOutcome::Existing(refreshed) = store
+        .open_decision(&owner_a, mac.node_id, &refreshed_payload)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Existing");
+    };
+    assert_eq!(refreshed.decision_id, freeze_card.decision_id);
+    assert_eq!(refreshed.title, "Updated freeze title");
+    assert_eq!(refreshed.summary, "Refreshed summary");
+    assert_eq!(refreshed.detail["context"], "Updated context");
+    // Re-read from store to confirm persistence without duplicate card creation.
+    let pending_after = store
+        .list_decisions(&owner_a, Some(DecisionStatus::Pending), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_after
+            .iter()
+            .filter(|d| d.decision_id == freeze_card.decision_id)
+            .count(),
+        1
+    );
     // Node trying to settle approval_freeze must be rejected.
     let node_settle = store
         .settle_decision(

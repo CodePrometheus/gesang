@@ -8,6 +8,7 @@ import type {
   SessionAdapter,
 } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
+import { MarkdownContent } from "./MarkdownContent.js";
 
 interface FleetViewProps {
   client: GesangClient;
@@ -29,6 +30,48 @@ function adapterLabel(adapter: SessionAdapter): string {
     case "cloud_chopin":
       return "Cloud";
   }
+}
+
+function sessionStatusLabel(status: RemoteSessionView["status"]): string {
+  switch (status) {
+    case "working":
+      return "Working";
+    case "needs_decision":
+      return "Needs decision";
+    case "done":
+      return "Done";
+    case "failed":
+      return "Failed";
+    case "idle":
+      return "Idle";
+  }
+}
+
+function summarizeToolEntry(role: string, text: string): string {
+  const trimmed = text.trim();
+  const toolMatch = /^\[tool:\s*([^\s(\]]+)(?:\s*\(([^)]+)\))?\]$/i.exec(trimmed);
+  if (toolMatch) {
+    const toolName = toolMatch[1] ?? "tool";
+    const state = (toolMatch[2] ?? "").toLowerCase();
+    if (state === "completed" || state === "done" || state === "ok") {
+      return `${toolName} executed`;
+    }
+    if (state === "running" || state === "pending") {
+      return `${toolName} running`;
+    }
+    if (state === "failed" || state === "error") {
+      return `${toolName} failed`;
+    }
+    return `Tool: ${toolName}`;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    return role === "tool" ? "Command output" : "System notice";
+  }
+  const firstLine = (trimmed.split("\n")[0] ?? "").trim();
+  if (!firstLine) {
+    return role === "tool" ? "Tool executed" : "System notice";
+  }
+  return firstLine.length > 90 ? `${firstLine.slice(0, 90)}...` : firstLine;
 }
 
 function sessionDotClass(status: RemoteSessionView["status"]): string {
@@ -150,7 +193,7 @@ export function FleetView({
 
   return (
     <div className="view-container flush">
-      <div className="split-pane">
+      <div className={selectedSession ? "split-pane mobile-detail-open" : "split-pane"}>
         <aside className="split-list" aria-label="Connected hosts and sessions">
           <div className="split-list-header">
             <div className="row-between">
@@ -275,7 +318,7 @@ export function FleetView({
                                 )}
                               </span>
                               <span className="muted text-xs truncate">
-                                {adapterLabel(sess.adapter)} ·{" "}
+                                {adapterLabel(sess.adapter)} · {sessionStatusLabel(sess.status)} ·{" "}
                                 <span className="mono">{sess.workspace}</span>
                                 {sess.branch ? ` (${sess.branch})` : ""} ·{" "}
                                 <span className="tabular">
@@ -306,10 +349,18 @@ export function FleetView({
             <>
               <header className="split-detail-header">
                 <div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm mobile-only mb-2"
+                    onClick={() => setSelectedKey(null)}
+                  >
+                    Back to Fleet
+                  </button>
                   <h2>{selectedSession.title}</h2>
                   <p className="muted text-xs mt-2">
                     <span className={sessionDotClass(selectedSession.status)} />{" "}
-                    {selectedSession.nodeName} · {adapterLabel(selectedSession.adapter)} ·{" "}
+                    {sessionStatusLabel(selectedSession.status)} · {selectedSession.nodeName} ·{" "}
+                    {adapterLabel(selectedSession.adapter)} ·{" "}
                     <span className="mono">{selectedSession.workspace}</span>
                     {selectedSession.branch ? ` (${selectedSession.branch})` : ""}
                   </p>
@@ -366,15 +417,12 @@ export function FleetView({
                           ? msg.role
                           : "assistant";
                     if (role === "tool" || role === "system") {
-                      const firstLine = (msg.text.split("\n")[0] ?? "").trim();
-                      const preview =
-                        firstLine.length > 100 ? `${firstLine.slice(0, 100)}...` : firstLine;
+                      const summary = summarizeToolEntry(role, msg.text);
                       return (
                         <details key={msg.id} className="transcript-disclosure">
                           <summary>
-                            <span className="font-medium">{msg.role}</span>
+                            <span className="font-medium">{summary}</span>
                             {msg.createdAt ? ` · ${formatRelativeTime(msg.createdAt)}` : ""}
-                            {preview ? ` — ${preview}` : ""}
                           </summary>
                           <pre>{msg.text}</pre>
                         </details>
@@ -382,11 +430,13 @@ export function FleetView({
                     }
                     return (
                       <article key={msg.id} className={`msg-card ${role}`}>
-                        <div className="muted text-xs">
-                          <span className="font-medium">{msg.role}</span>
+                        <div className="muted text-xs mb-2">
+                          <span className="font-medium">
+                            {role === "user" ? "You" : "Assistant"}
+                          </span>
                           {msg.createdAt ? ` · ${formatRelativeTime(msg.createdAt)}` : ""}
                         </div>
-                        <p className="msg-body">{msg.text}</p>
+                        <MarkdownContent text={msg.text} />
                       </article>
                     );
                   })

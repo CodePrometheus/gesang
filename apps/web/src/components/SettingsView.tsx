@@ -130,7 +130,7 @@ export function SettingsView({
                             node.status === "online" ? "status-dot ok" : "status-dot"
                           }
                         />
-                        <span>{node.status}</span>
+                        <span>{node.status === "online" ? "Online" : "Offline"}</span>
                       </span>
                     </td>
                     <td>{node.os === "macos" ? "macOS" : "Linux"}</td>

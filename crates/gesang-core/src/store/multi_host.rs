@@ -848,9 +848,44 @@ impl Store {
         .fetch_optional()
         .await?
         {
-            let card = read_decision_card(&existing_row)?;
+            let existing = read_decision_card(&existing_row)?;
+            if existing.status == DecisionStatus::Pending {
+                query(
+                    tx.executor(),
+                    "UPDATE gesang_decisions \
+                     SET kind = $1, title = $2, summary = $3, detail_json = $4, \
+                         options_json = $5, recommended_option_id = $6 \
+                     WHERE decision_id = $7 AND owner_id = $8 AND status = 'pending'",
+                )
+                .bind(payload.kind.as_str())
+                .bind(&payload.title)
+                .bind(&payload.summary)
+                .bind(&detail_json)
+                .bind(&options_json)
+                .bind(payload.recommended_option_id.as_deref())
+                .bind(existing.decision_id)
+                .bind(owner.id)
+                .execute()
+                .await?;
+                let detail = if matches!(payload.detail, Value::Object(_)) {
+                    payload.detail.clone()
+                } else {
+                    Value::Object(serde_json::Map::new())
+                };
+                let refreshed = DecisionCardView {
+                    kind: payload.kind,
+                    title: payload.title.clone(),
+                    summary: payload.summary.clone(),
+                    detail,
+                    options: payload.options.clone(),
+                    recommended_option_id: payload.recommended_option_id.clone(),
+                    ..existing
+                };
+                tx.commit().await?;
+                return Ok(OpenDecisionOutcome::Existing(refreshed));
+            }
             tx.commit().await?;
-            return Ok(OpenDecisionOutcome::Existing(card));
+            return Ok(OpenDecisionOutcome::Existing(existing));
         }
 
         let decision_id = Uuid::new_v4();

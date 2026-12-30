@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DecisionCardView, DecisionKind, GesangClient } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
+import { MarkdownContent } from "./MarkdownContent.js";
 
 interface InboxViewProps {
   client: GesangClient;
@@ -23,6 +24,43 @@ function decisionKindLabel(kind: DecisionKind): string {
     case "approval_freeze":
       return "Approval freeze";
   }
+}
+
+function decisionStatusLabel(status: DecisionCardView["status"]): string {
+  switch (status) {
+    case "resolved":
+      return "Resolved";
+    case "pending":
+      return "Pending";
+    case "superseded":
+      return "Superseded";
+    case "expired":
+      return "Expired";
+    case "canceled":
+      return "Canceled";
+  }
+}
+
+function winnerLabel(winner: string): string {
+  switch (winner) {
+    case "owner":
+      return "You";
+    case "mobile":
+      return "Mobile";
+    case "terminal":
+      return "Terminal";
+    case "timeout":
+      return "Timed out";
+    default:
+      return winner;
+  }
+}
+
+function shouldShowSessionTag(sessionId: string): boolean {
+  if (!sessionId) return false;
+  if (sessionId === "memory-hub") return false;
+  if (sessionId.startsWith("orca-item:")) return false;
+  return true;
 }
 
 function statusTagClass(status: DecisionCardView["status"]): string {
@@ -272,24 +310,29 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                   <span>{decisionKindLabel(card.kind)}</span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular">{formatRelativeTime(card.createdAt)}</span>
-                  <span className="tag mono">{card.sessionId}</span>
+                  {shouldShowSessionTag(card.sessionId) && (
+                    <span className="tag mono">{card.sessionId}</span>
+                  )}
                   {card.status !== "pending" && (
-                    <span className={statusTagClass(card.status)}>{card.status}</span>
+                    <span className={statusTagClass(card.status)}>
+                      {decisionStatusLabel(card.status)}
+                    </span>
                   )}
                 </div>
 
                 <h2 className="card-title">{card.title}</h2>
                 {detail.context && (
-                  <p className="detail-context">{detail.context}</p>
+                  <MarkdownContent text={detail.context} className="detail-context" />
                 )}
-                <p className="secondary text-sm">{card.summary}</p>
+                <MarkdownContent text={card.summary} className="secondary" />
                 {detail.proseBody && (
-                  <p className="detail-prose">{detail.proseBody}</p>
+                  <MarkdownContent text={detail.proseBody} className="detail-prose" />
                 )}
                 {detail.doneMeans && (
-                  <p className="muted text-xs mt-2">
-                    <span className="font-medium">Done when:</span> {detail.doneMeans}
-                  </p>
+                  <div className="muted text-xs mt-2">
+                    <span className="font-medium">Done when:</span>
+                    <MarkdownContent text={detail.doneMeans} className="muted" />
+                  </div>
                 )}
 
                 {detail.pills.length > 0 && (
@@ -447,7 +490,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
 
                 {card.status !== "pending" && card.resolution && (
                   <div className="callout mt-3 text-xs">
-                    Winner: <span className="font-medium">{card.resolution.winner}</span>
+                    Resolved by:{" "}
+                    <span className="font-medium">{winnerLabel(card.resolution.winner)}</span>
                     {card.resolution.optionId ? ` · Option: ${card.resolution.optionId}` : ""}
                     {card.resolution.freeText ? ` · Reply: ${card.resolution.freeText}` : ""}
                     {card.resolution.approved !== undefined && card.resolution.approved !== null

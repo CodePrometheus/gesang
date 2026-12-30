@@ -5,6 +5,7 @@ import type {
   PublishedArtifact,
   TranscriptEntry,
 } from "@gesang/sdk";
+import { MarkdownContent } from "./MarkdownContent.js";
 import type { UiPermissionTier } from "../state/storage";
 
 interface WorkspaceViewProps {
@@ -59,7 +60,7 @@ function renderEntryText(entry: TranscriptEntry): string {
     if (typeof d.text === "string") return d.text;
     if (typeof d.message === "string") return d.message;
     if (typeof d.summary === "string") return d.summary;
-    return JSON.stringify(d, null, 2);
+    return "Structured event recorded.";
   }
   if (Array.isArray(entry.model) && entry.model.length > 0) {
     return entry.model
@@ -67,8 +68,9 @@ function renderEntryText(entry: TranscriptEntry): string {
         if (item && typeof item === "object" && "text" in item && typeof (item as { text: unknown }).text === "string") {
           return (item as { text: string }).text;
         }
-        return JSON.stringify(item);
+        return "";
       })
+      .filter(Boolean)
       .join("\n");
   }
   return entry.data ? String(entry.data) : "(empty entry)";
@@ -201,7 +203,7 @@ export function WorkspaceView({
                       <span>{entry.kind}</span>
                       <span className="mono">#{entry.id}</span>
                     </header>
-                    <div className="entry-body">{renderEntryText(entry)}</div>
+                    <MarkdownContent text={renderEntryText(entry)} className="entry-body" />
                   </article>
                 ))
               )}

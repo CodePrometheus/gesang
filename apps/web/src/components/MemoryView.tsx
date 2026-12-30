@@ -9,6 +9,7 @@ import type {
 } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
+import { MarkdownContent } from "./MarkdownContent.js";
 
 interface MemoryViewProps {
   client: GesangClient;
@@ -20,6 +21,32 @@ interface MemoryViewProps {
 }
 
 type MemorySegment = "rules" | "lineage";
+
+function memoryCategoryLabel(category: MemoryCategory): string {
+  switch (category) {
+    case "rule":
+      return "Rule";
+    case "decision":
+      return "Decision";
+    case "pitfall":
+      return "Pitfall";
+    case "preference":
+      return "Preference";
+  }
+}
+
+function memoryStatusLabel(status: MemoryRecord["status"]): string {
+  switch (status) {
+    case "approved":
+      return "Approved";
+    case "candidate":
+      return "Pending review";
+    case "superseded":
+      return "Superseded";
+    case "revoked":
+      return "Revoked";
+  }
+}
 
 function computeDepth(doc: LineageDocRecord, byId: Map<string, LineageDocRecord>): number {
   let depth = 0;
@@ -58,6 +85,7 @@ export function MemoryView({
   const [revokeTarget, setRevokeTarget] = useState<MemoryRecord | null>(null);
 
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [docDialogMode, setDocDialogMode] = useState<"create" | "edit" | null>(null);
 
   const docsById = useMemo(
@@ -283,7 +311,7 @@ export function MemoryView({
               {visibleMemories.map((mem) => (
                 <article key={mem.memoryId} className="card">
                   <div className="card-meta">
-                    <span className="tag">{mem.category}</span>
+                    <span className="tag">{memoryCategoryLabel(mem.category)}</span>
                     <span className="mono muted">{mem.scope}</span>
                     <span className="mono muted tabular">r{mem.revision}</span>
                     <span
@@ -295,7 +323,7 @@ export function MemoryView({
                             : "tag"
                       }
                     >
-                      {mem.status}
+                      {memoryStatusLabel(mem.status)}
                     </span>
                     <span className="tabular">{formatRelativeTime(mem.validAt ?? mem.createdAt)}</span>
                   </div>
@@ -312,14 +340,14 @@ export function MemoryView({
                       </button>
                     )}
                   </div>
-                  <p className="secondary text-sm">{mem.body}</p>
+                  <MarkdownContent text={mem.body} className="secondary mt-2" />
                 </article>
               ))}
             </div>
           )}
         </>
       ) : (
-        <div className="split-pane">
+        <div className={mobileDetailOpen && selectedDoc ? "split-pane mobile-detail-open" : "split-pane"}>
           <aside className="split-list" aria-label="Lineage document tree">
             <div className="split-list-header">
               <div className="row-between">
@@ -371,7 +399,10 @@ export function MemoryView({
                       key={doc.docId}
                       type="button"
                       className={`lineage-node ${indentCls} ${isSelected ? "selected" : ""}`}
-                      onClick={() => setSelectedDocId(doc.docId)}
+                      onClick={() => {
+                        setSelectedDocId(doc.docId);
+                        setMobileDetailOpen(true);
+                      }}
                     >
                       <span className="row-between">
                         <span className="inline-title">
@@ -405,13 +436,20 @@ export function MemoryView({
               <>
                 <header className="split-detail-header">
                   <div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm mobile-only mb-2"
+                      onClick={() => setMobileDetailOpen(false)}
+                    >
+                      Back to Lineage
+                    </button>
                     <div className="card-meta">
                       <span className="tag mono">{selectedDoc.kind}</span>
                       <span className="mono">{selectedDoc.slug}</span>
                       <span
                         className={selectedDoc.status === "frozen" ? "tag tag-ok" : "tag"}
                       >
-                        {selectedDoc.status}
+                        {selectedDoc.status === "frozen" ? "Frozen" : "Draft"}
                       </span>
                       <span className="mono tabular">r{selectedDoc.revision}</span>
                       <span className="mono muted" title={selectedDoc.contentSha256}>
@@ -465,7 +503,9 @@ export function MemoryView({
                       ))}
                     </div>
                   )}
-                  <pre className="code-block">{selectedDoc.bodyMarkdown}</pre>
+                  <div className="doc-reader">
+                    <MarkdownContent text={selectedDoc.bodyMarkdown} />
+                  </div>
                 </div>
               </>
             )}
