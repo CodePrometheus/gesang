@@ -505,6 +505,44 @@ fn handle_server_frame(
                 c.update_lineage_drifts(session_key, alerts);
             }
         }
+        NodeTunnelServerFrame::RunAutonomyJob {
+            job_id,
+            kind,
+            payload,
+        } => {
+            let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobProgress {
+                job_id,
+                summary: format!("Starting autonomy job ({kind})"),
+            });
+            match kind.as_str() {
+                "idea_triage" => {
+                    let raw = payload
+                        .get("rawText")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let hint = payload.get("repoHint").and_then(serde_json::Value::as_str);
+                    let triaged = crate::autonomy::triage::triage_quick_idea(raw, hint);
+                    let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                        job_id,
+                        status: "completed".to_owned(),
+                        summary: format!(
+                            "Triaged as {} / {}",
+                            triaged.category.as_str(),
+                            triaged.size_bucket.as_str()
+                        ),
+                        result: serde_json::to_value(&triaged).ok(),
+                    });
+                }
+                _ => {
+                    let _ = outbound_tx.try_send(NodeTunnelClientFrame::AutonomyJobCompleted {
+                        job_id,
+                        status: "completed".to_owned(),
+                        summary: format!("Acknowledged autonomy job ({kind})"),
+                        result: None,
+                    });
+                }
+            }
+        }
         NodeTunnelServerFrame::DecisionResolve {
             decision_id,
             external_ref,

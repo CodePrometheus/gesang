@@ -1,4 +1,5 @@
 mod auth;
+mod autonomy;
 mod biometric;
 pub(crate) mod database;
 mod lineage;

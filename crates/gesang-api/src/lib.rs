@@ -1,10 +1,17 @@
 //! Platform contracts shared by hosts and clients; execution contracts remain upstream.
 
+pub mod autonomy;
 pub mod engine;
 pub mod lineage;
 pub mod memory;
 pub mod multi_host;
 pub mod timestamp;
+
+pub use autonomy::{
+    AutonomyJobKind, AutonomyJobRecord, AutonomyJobStatus, CreateQuickIdeaRequest,
+    DispatchIdeaBatchRequest, DispatchIdeaBatchResponse, QuickIdeaCategory, QuickIdeaRecord,
+    QuickIdeaSize, QuickIdeaStatus,
+};
 
 pub use lineage::{
     LineageAncestorStatus, LineageDocKind, LineageDocRecord, LineageDocStatus, LineageDriftAlert,

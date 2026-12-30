@@ -517,6 +517,7 @@ impl MultiHostState {
         let lineage_router = crate::lineage::router(self.clone());
         let releases_router = crate::releases::router(self.clone());
         let biometric_router = crate::biometric_auth::router(self.clone());
+        let autonomy_router = crate::autonomy::router(self.clone());
         Router::new()
             .route("/v1/nodes/enrollments", post(create_enrollment))
             .route("/v1/nodes/enroll", post(enroll_node))
@@ -540,6 +541,7 @@ impl MultiHostState {
             .merge(lineage_router)
             .merge(releases_router)
             .merge(biometric_router)
+            .merge(autonomy_router)
     }
 
     pub(crate) async fn authenticate_owner(
@@ -1222,6 +1224,21 @@ async fn handle_node_socket(state: MultiHostState, node: AuthenticatedNode, mut 
         });
     }
     replay_pending_commands(&state, &node, &conn).await;
+    if let Ok(jobs) = state
+        .store
+        .list_queued_autonomy_jobs(node.owner.id, node.node_id)
+        .await
+    {
+        for (job, payload_str) in jobs {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+                let _ = conn.tx.try_send(NodeTunnelServerFrame::RunAutonomyJob {
+                    job_id: job.job_id,
+                    kind: job.kind.as_str().to_owned(),
+                    payload,
+                });
+            }
+        }
+    }
 
     let mut shutdown_rx = state.shutdown_rx.clone();
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
@@ -1469,6 +1486,29 @@ async fn handle_client_frame(
                     "detail": detail,
                 }),
             );
+        }
+        NodeTunnelClientFrame::AutonomyJobProgress { job_id, summary } => {
+            let _ = state
+                .store
+                .update_autonomy_job_status(
+                    job_id,
+                    gesang_api::AutonomyJobStatus::Running,
+                    Some(&summary),
+                )
+                .await;
+        }
+        NodeTunnelClientFrame::AutonomyJobCompleted {
+            job_id,
+            status,
+            summary,
+            result: _,
+        } => {
+            let parsed = gesang_api::AutonomyJobStatus::parse(&status)
+                .unwrap_or(gesang_api::AutonomyJobStatus::Completed);
+            let _ = state
+                .store
+                .update_autonomy_job_status(job_id, parsed, Some(&summary))
+                .await;
         }
         NodeTunnelClientFrame::Heartbeat { .. } => {
             match state

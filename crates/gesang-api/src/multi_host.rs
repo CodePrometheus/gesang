@@ -741,6 +741,27 @@ pub enum NodeTunnelClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Progress update for a running autonomy flywheel job.
+    #[serde(rename = "autonomy.progress")]
+    AutonomyJobProgress {
+        /// Autonomy job identifier.
+        job_id: Uuid,
+        /// Human-readable progress summary.
+        summary: String,
+    },
+    /// Completion report for an autonomy flywheel job.
+    #[serde(rename = "autonomy.completed")]
+    AutonomyJobCompleted {
+        /// Autonomy job identifier.
+        job_id: Uuid,
+        /// Resulting status (`completed`, `failed`, or `awaiting_decision`).
+        status: String,
+        /// Human-readable outcome summary.
+        summary: String,
+        /// Optional structured result payload.
+        #[serde(default)]
+        result: Option<Value>,
+    },
 }
 
 /// Frames sent from the hub to a connected node connector over `/v1/nodes/connect`.
@@ -821,6 +842,16 @@ pub enum NodeTunnelServerFrame {
         session_key: String,
         /// Drift alerts describing each changed document.
         alerts: Vec<crate::LineageDriftAlert>,
+    },
+    /// Dispatches an asynchronous autonomy flywheel job to an online node.
+    #[serde(rename = "autonomy.run")]
+    RunAutonomyJob {
+        /// Autonomy job identifier.
+        job_id: Uuid,
+        /// Autonomy job kind (`review_council`, `idea_triage`, `idea_batch_execute`, `transcript_distill`).
+        kind: String,
+        /// Structured job payload JSON.
+        payload: Value,
     },
 }
 

@@ -1,6 +1,7 @@
 //! Shared transport adapters for standalone and embedded application hosts.
 
 mod auth;
+mod autonomy;
 mod biometric_auth;
 mod commands;
 mod control;

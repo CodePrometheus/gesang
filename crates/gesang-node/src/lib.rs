@@ -1,5 +1,6 @@
 //! Outbound multi-host node connector with macOS Orca and Linux Claude Code adapters.
 
+pub mod autonomy;
 pub mod claude;
 pub mod credentials;
 pub mod error;
