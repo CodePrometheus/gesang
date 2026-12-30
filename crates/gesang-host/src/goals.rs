@@ -16,12 +16,10 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chopin_protocol::{ConversationState, GoalPage, GoalSnapshot, PublishedArtifact};
-use gesang_api::CapabilityScope;
+use gesang_api::{CapabilityScope, ConversationState, GoalPage, GoalSnapshot, PublishedArtifact};
 use gesang_core::{ConfigurationAccess, Error, Kernel, PluginCatalog, Runtime};
 use gesang_plugins::{Authority, Graph};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -122,7 +120,7 @@ impl GoalGateway {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct PageQuery {
     limit: NonZeroU64,
     cursor: Option<String>,
@@ -134,17 +132,11 @@ async fn list(
     Path(agent_id): Path<Uuid>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<GoalPage>, ApiFailure> {
-    let cursor = query
-        .cursor
-        .map(|cursor| serde_json::from_str::<serde_json::Map<String, Value>>(&cursor))
-        .transpose()
-        .map_err(|_| ApiFailure::invalid())?
-        .map(Value::Object);
     let runtime = gateway.runtime(&headers, agent_id).await?;
     Ok(Json(
         gateway
             .engine
-            .goals(&runtime, query.limit, cursor)
+            .goals(&runtime, query.limit, query.cursor.as_deref())
             .await
             .map_err(|error| match error {
                 Error::InvalidCommand(_) => ApiFailure::invalid(),

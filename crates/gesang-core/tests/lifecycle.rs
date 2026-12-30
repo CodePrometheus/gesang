@@ -3,7 +3,6 @@
 
 use std::{
     collections::BTreeMap,
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -21,10 +20,6 @@ use gesang_core::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 
 struct Fixture {
@@ -35,35 +30,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::migrated_to(None).await
-    }
-
-    async fn migrated_to(version: Option<i64>) -> Self {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let dir =
+            std::env::temp_dir().join(format!("gesang-lifecycle-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([32; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([32; 32]));
-        match version {
-            Some(version) => sqlx::migrate!("./migrations")
-                .run_to(version, store.pool())
-                .await
-                .unwrap(),
-            None => store.migrate().await.unwrap(),
-        }
         let owner = store
             .bind_owner(&VerifiedIdentity {
                 issuer: "lifecycle-fixture".into(),
@@ -694,7 +666,9 @@ async fn coordinator_reconciles_lost_allocation_and_renews_the_same_paused_insta
         Err(Error::StaleGeneration)
     ));
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(fixture.agent_id)
     .execute(fixture.store.pool())
@@ -746,10 +720,20 @@ async fn completed_migration_gets_a_new_generation_before_execution_can_resume()
 #[tokio::test]
 #[ignore = "requires a real isolated transactional database"]
 async fn schema_upgrade_preserves_an_existing_admission_without_reviving_an_expired_writer() {
-    let fixture = Fixture::migrated_to(Some(7)).await;
+    let fixture = Fixture::new().await;
     let controller_id = Uuid::new_v4();
-    let gesang_core::PostgresTimestamp(expires_at) = sqlx::query_scalar("UPDATE gesang_agents SET generation=1,controller_id=$2,lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1 RETURNING lease_until")
-        .bind(fixture.agent_id).bind(controller_id).fetch_one(fixture.store.pool()).await.unwrap();
+    let expires_micros: i64 = sqlx::query_scalar(
+        "UPDATE gesang_agents \
+         SET generation=1,controller_id=$2,\
+             lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) + 60000000 \
+         WHERE id=$1 RETURNING lease_until",
+    )
+    .bind(fixture.agent_id)
+    .bind(controller_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    let expires_at = jiff::Timestamp::from_microsecond(expires_micros).unwrap();
     let claim = RuntimeClaim {
         agent: fixture
             .store
@@ -771,9 +755,36 @@ async fn schema_upgrade_preserves_an_existing_admission_without_reviving_an_expi
         locator: "existing-service".into(),
         engine_owner: "local".into(),
     };
-    sqlx::query("UPDATE gesang_agents SET runtime_id=$2,runtime_generation=$3,runtime_locator=$4 WHERE id=$1")
-        .bind(fixture.agent_id).bind(runtime.id).bind(runtime.generation).bind(&runtime.locator)
-        .execute(fixture.store.pool()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO gesang_instance_intents(id,agent_id,generation,plan,phase,locator) \
+         VALUES($1,$2,$3,$4,'ready',$5)",
+    )
+    .bind(runtime.id)
+    .bind(fixture.agent_id)
+    .bind(claim.generation)
+    .bind(serde_json::to_value(plan(InstancePurpose::Execution)).unwrap())
+    .bind(&runtime.locator)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gesang_instance_events(instance_id,revision,phase,detail) \
+         VALUES($1,1,'ready','{}')",
+    )
+    .bind(runtime.id)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE gesang_agents SET runtime_id=$2,runtime_generation=$3,runtime_locator=$4 WHERE id=$1",
+    )
+    .bind(fixture.agent_id)
+    .bind(runtime.id)
+    .bind(runtime.generation)
+    .bind(&runtime.locator)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
     fixture.store.migrate().await.unwrap();
     fixture.store.migrate().await.unwrap();
     assert_eq!(
@@ -788,7 +799,7 @@ async fn schema_upgrade_preserves_an_existing_admission_without_reviving_an_expi
         .unwrap();
     assert_eq!(intent.id, runtime.id);
     assert_eq!(intent.phase, InstancePhase::Ready);
-    assert_eq!(intent.plan.provider, "existing");
+    assert_eq!(intent.plan.provider, "lifecycle-fixture");
     assert_eq!(intent.plan.purpose, InstancePurpose::Execution);
     let events: i64 =
         sqlx::query_scalar("SELECT count(*) FROM gesang_instance_events WHERE instance_id=$1")
@@ -798,7 +809,9 @@ async fn schema_upgrade_preserves_an_existing_admission_without_reviving_an_expi
             .unwrap();
     assert_eq!(events, 1);
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(fixture.agent_id)
     .execute(fixture.store.pool())

@@ -60,7 +60,7 @@ impl CommandGatewayPolicy for ServiceAccess {
         caller: &Caller,
         capability: &CapabilityScope,
     ) -> gesang_core::Result<()> {
-        let CoordinationTransaction::Postgres(tx) = tx else {
+        let CoordinationTransaction::Sqlite(tx) = tx else {
             return Err(Error::StorageBackend);
         };
         self.authorize_in(tx, caller, capability)

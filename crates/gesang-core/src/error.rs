@@ -13,6 +13,9 @@ pub enum Error {
     /// A delegation, owner scope, or required capability does not permit the action.
     #[error("permission denied")]
     Forbidden,
+    /// A previously rotated refresh token was presented again, revoking the device session.
+    #[error("refresh token replay detected for device {0}")]
+    RefreshTokenReplayed(uuid::Uuid),
     /// One stable request identifier was reused with different immutable content.
     #[error("request identifier already has different content")]
     RequestConflict,

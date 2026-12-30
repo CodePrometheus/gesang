@@ -723,7 +723,7 @@ test("serveIsolatedExtension also works over HTTP transport", async () => {
 test("parseSseFrames handles split CRLF and chunked multi-byte UTF-8 cleanly", async () => {
   const { parseSseFrames } = await import("../src/sse.js");
   const encoder = new TextEncoder();
-  const payload = "id: 42\r\nevent: update\r\ndata: {\"msg\":\"你好 gesang 🚀\"}\r\n\r\n";
+  const payload = "id: 42\r\nevent: update\r\ndata: {\"msg\":\"h\u00e9llo gesang \u2713 \ud83d\ude80\"}\r\n\r\n";
   const rawBytes = encoder.encode(payload);
   // Find the first '\r' byte and split right between '\r' and '\n',
   // and also split inside the multi-byte emoji sequence.
@@ -751,7 +751,7 @@ test("parseSseFrames handles split CRLF and chunked multi-byte UTF-8 cleanly", a
   assert.equal(frames.length, 1);
   assert.equal(frames[0]?.id, "42");
   assert.equal(frames[0]?.event, "update");
-  assert.equal(frames[0]?.data, '{"msg":"你好 gesang 🚀"}');
+  assert.equal(frames[0]?.data, '{"msg":"h\u00e9llo gesang \u2713 \ud83d\ude80"}');
 });
 
 test("validateExtensionManifest rejects array permissions and invalid networkHosts", () => {

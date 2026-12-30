@@ -1,6 +1,43 @@
 //! Platform contracts shared by hosts and clients; execution contracts remain upstream.
 
+pub mod engine;
+pub mod lineage;
+pub mod memory;
+pub mod multi_host;
 pub mod timestamp;
+
+pub use lineage::{
+    LineageAncestorStatus, LineageDocKind, LineageDocRecord, LineageDocStatus, LineageDriftReport,
+    ProposeLineageFreezeResponse, SyncLineageParentRequest, UpsertLineageDocRequest,
+};
+pub use memory::{
+    BatchGetMemoriesRequest, DistillMemoriesRequest, DistillMemoriesResponse, MemoryCategory,
+    MemoryRecord, MemorySearchHit, MemorySnapshotMode, MemorySnapshotResponse, MemoryStatus,
+    ProposeMemoryRequest, ProposeMemoryResponse,
+};
+
+pub use multi_host::{
+    CreateNodeEnrollmentRequest, DecisionCardView, DecisionKind, DecisionOpenPayload,
+    DecisionOption, DecisionOptionStyle, DecisionSettlement, DecisionStatus, EnrollNodeRequest,
+    EnrollNodeResponse, HubSseEvent, HubSseEventKind, NodeCommandAccepted, NodeEnrollmentResponse,
+    NodeOs, NodeRecord, NodeStatus, NodeTunnelClientFrame, NodeTunnelServerFrame,
+    PushNotificationKind, RemoteSessionMessageView, RemoteSessionStatus, RemoteSessionView,
+    ResolveDecisionRequest, SendRemoteMessageRequest, SessionAdapter, SpawnRemoteSessionRequest,
+    SyncSessionItem,
+};
+
+pub use engine::{
+    ArtifactContentPage, ConversationRef, ConversationState, ConversationView, CorrectionKind,
+    ENGINE_PROTOCOL_VERSION, EngineCommand, EngineConversationEntry, EngineConversationLive,
+    EngineHealth, EngineModelCatalog, EngineReceipt, EngineResetEvent, EngineRsiUpdated,
+    EngineSseEvent, EngineSseFrame, EngineWake, GoalArtifact, GoalCommand, GoalContinuation,
+    GoalEvidence, GoalGrant, GoalGrantInput, GoalModelRef, GoalPage, GoalResult, GoalSnapshot,
+    GoalStatus, GoalWaiting, HeldChange, LoopChange, LoopSettings, LoopSettingsPatch, LoopStanding,
+    McpServerConfig, ModelChoice, ModelChoices, ModelCredentialInfo, ModelLoginWay,
+    ModelProviderEntry, ModelRef, ModelSettingsSnapshot, PersonalModelClaimRequest,
+    PersonalModelClaimResponse, PersonalModelsInfo, PublishedArtifact, RsiEvolveResult, RsiSummary,
+    TranscriptEntry, TranscriptPage,
+};
 
 use std::collections::BTreeMap;
 
@@ -163,8 +200,11 @@ pub struct SessionSnapshot {
     pub owner_id: Uuid,
     /// Same logical agent used by all authenticated clients in this deployment.
     pub agent: Agent,
-    /// Absent until the owner explicitly selects a policy.
+    /// Absent until the owner explicitly selects a task policy.
     pub grant: Option<Grant>,
+    /// Absent until the owner explicitly selects an improvement policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvement_grant: Option<Grant>,
 }
 
 /// Explicit permission selection; the host revokes the previous grant atomically.
@@ -204,6 +244,8 @@ pub struct ServerConfiguration {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PushProvider {
+    /// UnifiedPush distributor endpoint (default for self-hosted deployments).
+    UnifiedPush,
     /// Android cloud messaging, using the deployment's matching project credentials.
     Fcm,
 }
@@ -213,6 +255,11 @@ pub enum PushProvider {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PushTarget {
+    /// A UnifiedPush / ntfy endpoint URL registered by the device connector.
+    UnifiedPush {
+        /// HTTPS or loopback HTTP distributor endpoint URL.
+        endpoint: String,
+    },
     /// A current installation identifier obtained from the configured native provider.
     FirebaseInstallation {
         /// Installation identifier; do not log or expose it in a notification payload.
@@ -227,7 +274,8 @@ pub enum PushTarget {
 pub struct PushRegistration {
     /// Delivery adapter configured by the deployment.
     pub provider: PushProvider,
-    /// Must match the native application's provider project and the server sender identity.
+    /// Empty or omitted for `unified_push`; Firebase project ID for `fcm`.
+    #[serde(default)]
     pub project_id: String,
     /// Exact typed destination, never a provider sending credential.
     pub target: PushTarget,
@@ -336,6 +384,37 @@ pub enum AgentEventKind {
     Update,
     /// Cursor fell outside the server replay window; client should reload snapshots.
     ResyncRequired,
+    /// Authoritative goal snapshot update from `/engine/v1/events`.
+    #[serde(rename = "goal.updated")]
+    GoalUpdated,
+    /// Live generation/tool state update from `/engine/v1/events`.
+    #[serde(rename = "conversation.live")]
+    ConversationLive,
+    /// Newly appended transcript entry from `/engine/v1/events`.
+    #[serde(rename = "conversation.entry")]
+    ConversationEntry,
+    /// Cloud RSI state change from `/engine/v1/events`.
+    #[serde(rename = "rsi.updated")]
+    RsiUpdated,
+    /// Engine cursor expired or restarted; client must refresh REST snapshots.
+    Reset,
+}
+
+impl AgentEventKind {
+    /// Returns the SSE `event:` wire name for this kind.
+    #[must_use]
+    pub fn event_name(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Update => "update",
+            Self::ResyncRequired => "resync_required",
+            Self::GoalUpdated => "goal.updated",
+            Self::ConversationLive => "conversation.live",
+            Self::ConversationEntry => "conversation.entry",
+            Self::RsiUpdated => "rsi.updated",
+            Self::Reset => "reset",
+        }
+    }
 }
 
 /// Typed envelope carried in each SSE `data` frame on `/v1/agents/{agent_id}/events`.
@@ -343,8 +422,12 @@ pub enum AgentEventKind {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEvent {
-    /// Monotonic per-agent event sequence used as the SSE `id` and `Last-Event-ID`.
+    /// Monotonic per-agent numeric sequence used by platform-generated events.
+    #[serde(default)]
     pub id: u64,
+    /// Opaque `<bootId>:<seq>` cursor propagated from `/engine/v1/events`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
     /// Event classification.
     pub kind: AgentEventKind,
     /// Target goal identifier, when observing a goal.
@@ -365,6 +448,131 @@ pub struct AgentEvent {
     /// Retired member names (present on `update` events).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_members: Vec<String>,
+    /// Forwarded `/engine/v1/events` payload when `kind` is an engine thin-bridge event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// Public summary of a registered client device token (never includes secret hashes).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSummary {
+    /// Stable device identifier.
+    pub id: Uuid,
+    /// Owner identifier bound to this device.
+    pub owner_id: Uuid,
+    /// Human-readable device label.
+    pub name: String,
+    /// OAuth scopes granted to this device.
+    pub scopes: Vec<String>,
+    /// Time the device was authorized.
+    #[serde(serialize_with = "timestamp::serialize")]
+    pub created_at: Timestamp,
+    /// Most recent time the device used an access or refresh token.
+    #[serde(serialize_with = "timestamp::serialize_optional")]
+    pub last_used_at: Option<Timestamp>,
+    /// Revocation timestamp, if revoked.
+    #[serde(serialize_with = "timestamp::serialize_optional")]
+    pub revoked_at: Option<Timestamp>,
+}
+
+/// OAuth2 token response returned by `POST /oauth/token`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OAuthTokenResponse {
+    /// Short-lived bearer access token.
+    pub access_token: String,
+    /// Token type (`Bearer`).
+    pub token_type: String,
+    /// Access token lifetime in seconds.
+    pub expires_in: u64,
+    /// Rotating refresh token.
+    pub refresh_token: String,
+    /// Space-delimited granted scopes.
+    pub scope: String,
+    /// Stable platform device identifier.
+    pub device_id: Uuid,
+}
+
+impl std::fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .field("device_id", &self.device_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opaque privacy-preserving push payload containing only locators, never message content.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PushNotificationPayload {
+    /// Payload schema version (always `1`).
+    pub version: u32,
+    /// Unique event identifier for deduplication and deep-linking.
+    pub event_id: Uuid,
+    /// Logical agent identifier (present for single-agent goal pushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<Uuid>,
+    /// Target goal identifier (present for single-agent goal pushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Multi-host notification classification (present for hub pushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PushNotificationKind>,
+    /// Multi-host node identifier (present for hub pushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<Uuid>,
+    /// Decision identifier when `kind` is `decision_required`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<Uuid>,
+    /// Node-scoped session identifier for multi-host pushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl PushNotificationPayload {
+    /// Constructs a version-1 opaque locator payload for a cloud agent goal transition.
+    #[must_use]
+    pub fn v1(event_id: Uuid, agent_id: Uuid, goal_id: String) -> Self {
+        Self {
+            version: 1,
+            event_id,
+            agent_id: Some(agent_id),
+            goal_id: Some(goal_id),
+            kind: None,
+            node_id: None,
+            decision_id: None,
+            session_id: None,
+        }
+    }
+
+    /// Constructs a version-1 opaque locator payload for a multi-host hub notification.
+    ///
+    /// Carries only identifiers and classification, never message prose, commands, or secrets.
+    #[must_use]
+    pub fn hub(
+        event_id: Uuid,
+        kind: PushNotificationKind,
+        node_id: Uuid,
+        decision_id: Option<Uuid>,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            version: 1,
+            event_id,
+            agent_id: None,
+            goal_id: None,
+            kind: Some(kind),
+            node_id: Some(node_id),
+            decision_id,
+            session_id,
+        }
+    }
 }
 
 /// Recurrence specification for a durable 7x24 agent schedule.

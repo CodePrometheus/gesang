@@ -16,7 +16,7 @@ use crate::{Client, ClientError};
 const REDIRECT_URI: &str = "dev.gesang.app:/oauth/callback";
 
 /// Public discovery fields projected from the shared platform contract.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfiguration {
     /// Platform contract version supported by this deployment.
@@ -36,7 +36,7 @@ pub struct ServerConfiguration {
 }
 
 /// Device credentials for platform-keystore storage; debug output redacts their contents.
-#[derive(Clone)]
+#[derive(Clone, uniffi::Record)]
 pub struct TokenSet {
     /// Bearer credential used only for the paired deployment's private API.
     pub access_token: String,
@@ -94,6 +94,7 @@ impl TokenResponse {
 }
 
 /// One browser authorization attempt with a fresh proof key and one-use callback.
+#[derive(uniffi::Object)]
 pub struct AuthorizationAttempt {
     http: reqwest::Client,
     configuration: ServerConfiguration,
@@ -110,6 +111,7 @@ impl std::fmt::Debug for AuthorizationAttempt {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Fetch and validate public discovery without forwarding a device bearer token.
     pub async fn configuration(&self) -> Result<ServerConfiguration, ClientError> {
@@ -190,6 +192,7 @@ impl Client {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl AuthorizationAttempt {
     /// Encode the pending proof key for encrypted device storage; never log these bytes.
     pub fn encode(&self) -> Result<Vec<u8>, ClientError> {

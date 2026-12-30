@@ -9,7 +9,7 @@ use gesang_plugins::{Authority, BindingScope, PrincipalId, ResourceScope};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -165,8 +165,8 @@ impl ServiceAccess {
 
     /// Applies numbered service migrations using a separate, stable component ledger.
     pub async fn migrate(&self) -> Result<()> {
-        let mut migrations = sqlx::migrate!("./migrations");
-        migrations.dangerous_set_table_name(include_str!("../migrations/table-name").trim());
+        let mut migrations = sqlx::migrate!("./migrations-sqlite");
+        migrations.dangerous_set_table_name(include_str!("../migrations-sqlite/table-name").trim());
         migrations.run(self.store.pool()).await?;
         Ok(())
     }
@@ -264,7 +264,7 @@ impl ServiceAccess {
     /// while waiting on a provider or a client connection.
     pub async fn authorize_in(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
+        transaction: &mut Transaction<'_, Sqlite>,
         caller: &Caller,
         scope: &CapabilityScope,
     ) -> Result<Authority> {
@@ -287,7 +287,7 @@ impl ServiceAccess {
 
     pub(crate) async fn resume_in(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
+        transaction: &mut Transaction<'_, Sqlite>,
         record: &StoredCaller,
         scope: &CapabilityScope,
     ) -> Result<Authority> {
@@ -314,7 +314,7 @@ impl ServiceAccess {
 
     pub(crate) async fn authorize_record_in(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
+        transaction: &mut Transaction<'_, Sqlite>,
         binding: BindingScope,
         principal: PrincipalId,
         reference: &AuthorizationRef,

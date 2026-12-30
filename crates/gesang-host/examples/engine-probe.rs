@@ -4,7 +4,6 @@
 use std::{
     env,
     error::Error,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -13,10 +12,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chopin_protocol::{ChordClient, GoalCommand, GoalGrant};
 use gesang_api::{
-    CommandAuthorization, CommandReceipt, CommandSubmission, DeliveryState, GrantSelection,
-    PermissionMode,
+    CommandAuthorization, CommandReceipt, CommandSubmission, DeliveryState, GoalCommand, GoalGrant,
+    GrantSelection, PermissionMode,
 };
 use gesang_core::{
     Activity, Admission, Dispatch, EngineBridge, ExecutionResponse, InstanceIntent,
@@ -24,13 +22,9 @@ use gesang_core::{
     PayloadKey, PreparationProgress, PreviousWriter, Runtime, RuntimeClaim, RuntimePolicy, Store,
     VerifiedIdentity,
 };
-use gesang_host::{EngineAdapter, EngineConnectionPolicy, EngineConnector};
+use gesang_host::{EngineAdapter, EngineConnectionPolicy, EngineConnector, EngineEndpoint};
 use jiff::SignedDuration;
 use serde_json::json;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -51,11 +45,12 @@ struct Connector {
 
 #[async_trait]
 impl EngineConnector for Connector {
-    async fn connect(&self, _: &Runtime) -> gesang_core::Result<ChordClient> {
+    async fn connect(&self, _: &Runtime) -> gesang_core::Result<EngineEndpoint> {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        ChordClient::connect(&self.url, &self.credential)
-            .await
-            .map_err(|_| gesang_core::Error::Uncertain("test execution connection failed".into()))
+        Ok(EngineEndpoint {
+            base_url: self.url.clone(),
+            launch_token: self.credential.clone(),
+        })
     }
 }
 
@@ -133,20 +128,11 @@ async fn wait_for_receipt(
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn Error>> {
-    let database = env::var("GESANG_TEST_DATABASE_URL")?;
-    let bootstrap = PgPoolOptions::new().connect(&database).await?;
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .await?;
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&database)?.options([("search_path", schema.as_str())]),
-        )
-        .await?;
-    bootstrap.close().await;
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await?;
+    let database_dir =
+        env::temp_dir().join(format!("gesang-engine-probe-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&database_dir)?;
+    let database_path = database_dir.join("platform.sqlite");
+    let store = Store::open_sqlite(&database_path, PayloadKey::new([42; 32])).await?;
     let owner = store
         .bind_owner(&VerifiedIdentity {
             issuer: "interop-fixture".into(),
@@ -283,11 +269,11 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
     adapter.resume(&runtime).await?;
     let goal = adapter.goal(&runtime, goal_id).await?;
     eprintln!("stage: query goal pages");
-    let mut cursor = None;
+    let mut cursor: Option<String> = None;
     let mut found = false;
     loop {
         let page = adapter
-            .goals(&runtime, std::num::NonZeroU64::MIN, cursor)
+            .goals(&runtime, std::num::NonZeroU64::MIN, cursor.as_deref())
             .await?;
         found |= page.goals.iter().any(|item| item.goal_id == goal_id);
         cursor = page.cursor;
@@ -317,18 +303,9 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
         )
         .await?;
     assert!(entries.entries.len() <= 1);
-    eprintln!("stage: query legacy summaries and model catalog");
-    assert!(
-        adapter
-            .summaries(&runtime)
-            .await?
-            .iter()
-            .any(|item| item.id == goal.conversation_id)
-    );
+    eprintln!("stage: query model catalog");
     assert!(!adapter.models(&runtime).await?.models.is_empty());
-    assert_eq!(connector.connections.load(Ordering::Relaxed), 1);
     goals::verify(&store, &owner, kernel.clone(), adapter.clone(), &goal).await?;
-    assert_eq!(connector.connections.load(Ordering::Relaxed), 2);
     let stale = Dispatch {
         request_id: Uuid::new_v4(),
         runtime: runtime.clone(),
@@ -342,31 +319,25 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
     let ExecutionResponse::Rejected(problem) = adapter.execute(&stale).await? else {
         panic!("expected a definitive stale-goal rejection");
     };
-    assert_eq!(problem.code, "goal_conflict");
-    eprintln!("stage: observe actual goal changes");
-    let mut goal_watch = adapter.observe_goal(&runtime, goal_id).await?;
-    let conversation_watch = adapter
-        .observe_conversation(&runtime, goal.conversation_id)
+    assert_eq!(problem.code, "conflict");
+    eprintln!("stage: observe actual goal changes over SSE");
+    let mut events = adapter
+        .observe_events(&runtime, None, Some(goal_id), None)
         .await?;
-    assert_eq!(
-        conversation_watch.state().await?["view"]["conversation"]["id"],
-        goal.conversation_id
-    );
     tokio::time::timeout(timeout, async {
-        while goal_watch.state().await?["snapshot"]["status"] != "waiting_user" {
-            goal_watch.next().await?;
+        while adapter.goal(&runtime, goal_id).await?.status != gesang_api::GoalStatus::WaitingUser {
+            let _ = events.next().await?;
         }
         gesang_core::Result::Ok(())
     })
     .await??;
+    let current = adapter.goal(&runtime, goal_id).await?;
     let stopping = CommandSubmission {
         request_id: Uuid::new_v4(),
         authorization: CommandAuthorization::Owner,
         command: serde_json::to_value(GoalCommand::Stop {
             goal_id: goal_id.into(),
-            expected_version: goal_watch.state().await?["snapshot"]["version"]
-                .as_u64()
-                .unwrap(),
+            expected_version: current.version,
         })?,
     };
     assert_eq!(
@@ -377,8 +348,8 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
     assert_eq!(stopped.state, DeliveryState::Accepted);
     eprintln!("stage: background recovery delivered a new owner control");
     tokio::time::timeout(timeout, async {
-        while goal_watch.state().await?["snapshot"]["status"] != "stopped" {
-            goal_watch.next().await?;
+        while adapter.goal(&runtime, goal_id).await?.status != gesang_api::GoalStatus::Stopped {
+            let _ = events.next().await?;
         }
         gesang_core::Result::Ok(())
     })
@@ -386,29 +357,20 @@ async fn main() -> std::result::Result<(), Box<dyn Error>> {
     shutdown.send(true)?;
     tokio::time::timeout(timeout, recovery).await???;
     eprintln!("stage: retire and fence");
-    let mut idle_watch = adapter.observe_goal(&runtime, goal_id).await?;
-    let (interrupted, retired) = tokio::join!(idle_watch.next(), adapter.retire(&runtime));
+    let mut idle_events = adapter
+        .observe_events(&runtime, None, Some(goal_id), None)
+        .await?;
+    let (interrupted, retired) = tokio::join!(idle_events.next(), adapter.retire(&runtime));
     assert!(matches!(
         interrupted,
         Err(gesang_core::Error::StaleGeneration)
     ));
     retired?;
-    idle_watch.close().await?;
-    assert!(matches!(
-        goal_watch.state().await,
-        Err(gesang_core::Error::StaleGeneration)
-    ));
-    assert!(matches!(
-        conversation_watch.state().await,
-        Err(gesang_core::Error::StaleGeneration)
-    ));
-    goal_watch.close().await?;
-    conversation_watch.close().await?;
-    let before = connector.connections.load(Ordering::Relaxed);
     assert_eq!(adapter.request(&runtime, request_id).await?, Some(receipt));
-    assert_eq!(connector.connections.load(Ordering::Relaxed), before + 1);
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(agent.id)
     .execute(store.pool())

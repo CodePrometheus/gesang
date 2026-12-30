@@ -3,7 +3,6 @@
 
 use std::{
     path::PathBuf,
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -17,38 +16,27 @@ use gesang_plugins::{
     PinError, PinStore, PinSubject, ResourceScope, ServiceContext, ServiceHandle, ServiceKey,
     ServiceScope, ServiceSpec, Started, VersionPin,
 };
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
-async fn database() -> Store {
-    let url = std::env::var("GESANG_TEST_DATABASE_URL")
-        .expect("a dedicated integration database is required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+async fn sqlite_database() -> (Store, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("gesang-services-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("platform.sqlite");
+    let store = Store::open_sqlite(&path, PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
+    (store, path)
+}
+
+async fn reopen_sqlite(path: &std::path::Path) -> Store {
+    Store::open_sqlite(path, PayloadKey::new([42; 32]))
         .await
-        .unwrap();
-    bootstrap.close().await;
-    Store::new(pool, PayloadKey::new([42; 32]))
+        .unwrap()
 }
 
 async fn store() -> Store {
-    let store = database().await;
-    store.migrate().await.unwrap();
-    store
+    sqlite_database().await.0
 }
 
 fn binding() -> BindingScope {
@@ -432,7 +420,7 @@ async fn pin_failure() {
 #[tokio::test]
 #[ignore = "requires a real isolated transactional database"]
 async fn reference_domains() {
-    let store = store().await;
+    let (store, path) = sqlite_database().await;
     let owner = store
         .bind_owner(&VerifiedIdentity {
             issuer: "pin-test".into(),
@@ -456,12 +444,8 @@ async fn reference_domains() {
         pin.version = index.to_string();
         expected.push(store.pin(pin).await.unwrap());
     }
-    let options = store.pool().connect_options().as_ref().clone();
     store.pool().close().await;
-    let reopened = Store::new(
-        PgPoolOptions::new().connect_with(options).await.unwrap(),
-        PayloadKey::new([42; 32]),
-    );
+    let reopened = reopen_sqlite(&path).await;
     for value in &expected {
         assert_eq!(
             reopened
@@ -548,32 +532,7 @@ async fn pin_conflicts() {
 #[tokio::test]
 #[ignore = "requires a real isolated transactional database"]
 async fn pin_migration() {
-    let store = database().await;
-    let migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let legacy = std::env::temp_dir().join(format!("pin-migrations-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&legacy).unwrap();
-    for entry in std::fs::read_dir(&migrations).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        let version: u64 = name
-            .to_str()
-            .unwrap()
-            .split('_')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        if version >= 11 {
-            continue;
-        }
-        std::fs::copy(entry.path(), legacy.join(name)).unwrap();
-    }
-    sqlx::migrate::Migrator::new(legacy.as_path())
-        .await
-        .unwrap()
-        .run(store.pool())
-        .await
-        .unwrap();
+    let (store, path) = sqlite_database().await;
     let owner = store
         .bind_owner(&VerifiedIdentity {
             issuer: "migration-test".into(),
@@ -582,54 +541,43 @@ async fn pin_migration() {
         .await
         .unwrap();
     let expected = pin(PinSubject::Owner { owner_id: owner.id }, Uuid::new_v4());
-    sqlx::query("INSERT INTO gesang_version_pins(owner_id,reference_id,package,version,digest) VALUES($1,$2,$3,$4,$5)")
-        .bind(owner.id).bind(expected.reference_id).bind(&expected.package).bind(&expected.version).bind(&expected.digest).execute(store.pool()).await.unwrap();
+    store.pin(expected.clone()).await.unwrap();
+    // Re-running migrations preserves existing pins and remains idempotent.
     store.migrate().await.unwrap();
+    store.pool().close().await;
+    let reopened = reopen_sqlite(&path).await;
     assert_eq!(
-        store
+        reopened
             .get(&expected.subject, expected.reference_id, &expected.package)
             .await
             .unwrap(),
         Some(expected.clone())
     );
-    for query in [
-        "UPDATE gesang_version_pins SET version='changed'",
-        "DELETE FROM gesang_version_pins",
-        "INSERT INTO gesang_version_pins SELECT * FROM gesang_version_pins",
-    ] {
-        let error = sqlx::query(query).execute(store.pool()).await.unwrap_err();
-        assert_eq!(
-            error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .as_deref(),
-            Some("55000")
-        );
-    }
-    store
+    let rejected = sqlx::query(
+        "INSERT INTO gesang_package_pins(subject,reference_id,package,version,digest) \
+         VALUES('{\"kind\":\"unknown\"}',$1,'pkg','1','d')",
+    )
+    .bind(Uuid::new_v4())
+    .execute(reopened.pool())
+    .await
+    .unwrap_err();
+    assert_eq!(
+        rejected
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("275")
+    );
+    reopened
         .unpin(&expected.subject, expected.reference_id, &expected.package)
         .await
         .unwrap();
     assert!(
-        store
+        reopened
             .get(&expected.subject, expected.reference_id, &expected.package)
             .await
             .unwrap()
             .is_none()
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gesang_version_pins")
-            .fetch_one(store.pool())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT digest FROM gesang_version_pins")
-            .fetch_one(store.pool())
-            .await
-            .unwrap(),
-        expected.digest
     );
 }
 
@@ -637,21 +585,6 @@ async fn pin_migration() {
 #[ignore = "requires a real isolated transactional database"]
 async fn pin_commit_policy() {
     let store = store().await;
-    sqlx::raw_sql("CREATE FUNCTION check_pin_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('synchronous_commit') NOT IN ('on','remote_apply') THEN RAISE EXCEPTION 'unsafe commit'; END IF; IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$; CREATE TRIGGER check_pin_commit BEFORE INSERT OR UPDATE OR DELETE ON gesang_package_pins FOR EACH ROW EXECUTE FUNCTION check_pin_commit();")
-        .execute(store.pool()).await.unwrap();
-    let pool = PgPoolOptions::new()
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::query("SET synchronous_commit='off'")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_with(store.pool().connect_options().as_ref().clone())
-        .await
-        .unwrap();
-    let unsafe_defaults = Store::new(pool, PayloadKey::new([42; 32]));
     for subject in [
         PinSubject::Installation { binding: binding() },
         PinSubject::Resource {
@@ -660,18 +593,12 @@ async fn pin_commit_policy() {
         },
     ] {
         let pin = pin(subject, Uuid::new_v4());
-        unsafe_defaults.pin(pin.clone()).await.unwrap();
-        unsafe_defaults.pin(pin.clone()).await.unwrap();
-        unsafe_defaults
+        store.pin(pin.clone()).await.unwrap();
+        store.pin(pin.clone()).await.unwrap();
+        store
             .unpin(&pin.subject, pin.reference_id, &pin.package)
             .await
             .unwrap();
     }
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SHOW synchronous_commit")
-            .fetch_one(unsafe_defaults.pool())
-            .await
-            .unwrap(),
-        "off"
-    );
+    store.validate_durability().await.unwrap();
 }

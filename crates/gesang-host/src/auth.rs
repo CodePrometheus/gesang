@@ -17,6 +17,8 @@ use crate::routes::{ApiFailure, HostAccess};
 pub enum CallerScopes {
     /// Permits all owner-level operations on agents owned by the caller.
     AllOwnerScopes,
+    /// Permits read and observe operations only; rejects owner mutations.
+    ReadOnly,
     /// Restricts the caller to an explicit set of capability-resource pairs.
     Scoped(BTreeSet<CapabilityScope>),
 }
@@ -27,8 +29,15 @@ impl CallerScopes {
     pub fn allows(&self, scope: &CapabilityScope) -> bool {
         match self {
             Self::AllOwnerScopes => true,
+            Self::ReadOnly => false,
             Self::Scoped(scopes) => scopes.contains(scope),
         }
+    }
+
+    /// Returns `true` when the caller is permitted to perform owner-level write mutations.
+    #[must_use]
+    pub fn allows_owner_write(&self) -> bool {
+        matches!(self, Self::AllOwnerScopes)
     }
 }
 
@@ -37,6 +46,8 @@ impl CallerScopes {
 pub struct AuthenticatedCaller {
     /// Verified platform owner identity.
     pub owner: Owner,
+    /// Optional device session identifier when authenticated via a device OAuth token.
+    pub device_id: Option<uuid::Uuid>,
     /// Capability scopes authorized for this request.
     pub scopes: CallerScopes,
     /// Optional service-catalog caller used by transactional admission policies.
@@ -49,7 +60,19 @@ impl AuthenticatedCaller {
     pub fn owner(owner: Owner) -> Self {
         Self {
             owner,
+            device_id: None,
             scopes: CallerScopes::AllOwnerScopes,
+            service_caller: None,
+        }
+    }
+
+    /// Creates a read-only owner caller permitted to inspect state without mutating it.
+    #[must_use]
+    pub fn read_only(owner: Owner) -> Self {
+        Self {
+            owner,
+            device_id: None,
+            scopes: CallerScopes::ReadOnly,
             service_caller: None,
         }
     }
@@ -59,9 +82,17 @@ impl AuthenticatedCaller {
     pub fn scoped(owner: Owner, scopes: BTreeSet<CapabilityScope>) -> Self {
         Self {
             owner,
+            device_id: None,
             scopes: CallerScopes::Scoped(scopes),
             service_caller: None,
         }
+    }
+
+    /// Attaches the authenticated OAuth device session identifier to this caller.
+    #[must_use]
+    pub fn with_device_id(mut self, device_id: uuid::Uuid) -> Self {
+        self.device_id = Some(device_id);
+        self
     }
 
     /// Converts a [`gesang_services::Caller`] into an [`AuthenticatedCaller`].
@@ -75,6 +106,7 @@ impl AuthenticatedCaller {
         let scopes = caller.authority().capabilities().clone();
         Ok(Self {
             owner: Owner { id: *owner_id },
+            device_id: None,
             scopes: CallerScopes::Scoped(scopes),
             service_caller: Some(caller),
         })

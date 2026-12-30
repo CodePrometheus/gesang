@@ -1,0 +1,679 @@
+//! Outbound WebSocket tunnel client with exponential backoff, heartbeats, and adapter dispatch.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use gesang_api::{
+    EnrollNodeRequest, EnrollNodeResponse, NodeOs, NodeTunnelClientFrame, NodeTunnelServerFrame,
+    SessionAdapter,
+};
+use jiff::Timestamp;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest as _,
+        http::{HeaderValue, header},
+    },
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    claude::{ClaudeAdapter, PendingResolution},
+    credentials::{NodeCredentials, save_credentials},
+    error::{NodeError, Result},
+    hook_server::start_hook_server,
+    orca::OrcaAdapter,
+    workspace::WorkspaceAllowlist,
+};
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const DEFAULT_ORCA_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Selection of local adapters enabled inside `gesang-node run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterMode {
+    /// Detect based on host OS (`orca` on macOS, `claude` on Linux).
+    Auto,
+    /// Enable only the Orca adapter.
+    Orca,
+    /// Enable only the Claude Code adapter.
+    Claude,
+    /// Enable both Orca and Claude Code adapters simultaneously.
+    Both,
+}
+
+impl AdapterMode {
+    fn resolve(self) -> (bool, bool) {
+        match self {
+            Self::Auto => {
+                if cfg!(target_os = "macos") {
+                    (true, false)
+                } else {
+                    (false, true)
+                }
+            }
+            Self::Orca => (true, false),
+            Self::Claude => (false, true),
+            Self::Both => (true, true),
+        }
+    }
+}
+
+/// Runtime options for [`run_node_daemon`].
+#[derive(Clone, Debug)]
+pub struct RunNodeOptions {
+    /// Directory containing `credentials.json` and where `hook-endpoint.json` is written.
+    pub state_dir: PathBuf,
+    /// Enabled adapter mode.
+    pub adapter: AdapterMode,
+    /// Allowlisted canonical workspace roots for remote `spawn_session`.
+    pub workspace_roots: Vec<PathBuf>,
+    /// Optional path to the `orca` executable.
+    pub orca_bin: String,
+    /// Optional path to the `claude` executable.
+    pub claude_bin: String,
+    /// Loopback hook server port (`0` selects an ephemeral port).
+    pub hook_port: u16,
+    /// Optional override for `PermissionRequest` wait timeout.
+    pub permission_timeout: Option<Duration>,
+    /// Optional override for Orca polling interval.
+    pub orca_poll_interval: Option<Duration>,
+}
+
+/// Exchanges a one-time enrollment token with `hub_url` and saves `0600` credentials locally.
+pub async fn enroll_with_hub(
+    hub_url: &str,
+    enrollment_token: &str,
+    name: Option<String>,
+    os: NodeOs,
+    tags: Vec<String>,
+    state_dir: &Path,
+) -> Result<NodeCredentials> {
+    let normalized_hub = hub_url.trim().trim_end_matches('/').to_owned();
+    validate_hub_url_scheme(&normalized_hub)?;
+    let url = format!("{normalized_hub}/v1/nodes/enroll");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let resp = client
+        .post(url)
+        .json(&EnrollNodeRequest {
+            enrollment_token: enrollment_token.trim().to_owned(),
+            name,
+            os,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            tags: tags.clone(),
+            capabilities: default_capabilities(AdapterMode::Auto),
+        })
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(NodeError::Unauthorized(status.as_u16()));
+    }
+    let body: EnrollNodeResponse = resp.json().await?;
+    let creds = NodeCredentials {
+        node_id: body.node_id,
+        node_token: Zeroizing::new(body.node_token),
+        hub_url: normalized_hub,
+        name: body.name,
+        os,
+        tags,
+    };
+    save_credentials(state_dir, &creds)?;
+    Ok(creds)
+}
+
+/// Starts the loopback hook server, local adapters, and persistent outbound WebSocket tunnel.
+///
+/// Exits cleanly with `Ok(())` when `shutdown_rx` becomes `true`, and returns
+/// [`NodeError::Unauthorized`] without tight-looping when the Hub rejects the node token
+/// with `401` or `403`.
+pub async fn run_node_daemon(
+    creds: NodeCredentials,
+    options: RunNodeOptions,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let allowlist = WorkspaceAllowlist::from_roots(&options.workspace_roots)?;
+    let (use_orca, use_claude) = options.adapter.resolve();
+    let capabilities = default_capabilities(options.adapter);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<NodeTunnelClientFrame>(256);
+
+    let claude = if use_claude {
+        let mut adapter = ClaudeAdapter::new(
+            options.claude_bin.clone(),
+            allowlist.clone(),
+            outbound_tx.clone(),
+        )
+        .with_hub_memory(creds.hub_url.clone(), creds.node_token.clone());
+        if let Some(timeout) = options.permission_timeout {
+            adapter = adapter.with_permission_timeout(timeout);
+        }
+        Some(Arc::new(adapter))
+    } else {
+        None
+    };
+
+    let orca = if use_orca {
+        Some(Arc::new(OrcaAdapter::new(
+            options.orca_bin.clone(),
+            allowlist,
+            outbound_tx.clone(),
+        )))
+    } else {
+        None
+    };
+
+    let orca_refresh = Arc::new(Notify::new());
+    let _hook_server = start_hook_server(
+        &options.state_dir,
+        options.hook_port,
+        claude.clone(),
+        orca_refresh.clone(),
+    )
+    .await?;
+
+    // Spawn periodic Orca poller if enabled.
+    let orca_poll_interval = options
+        .orca_poll_interval
+        .unwrap_or(DEFAULT_ORCA_POLL_INTERVAL);
+    let poller_handle = orca.as_ref().map(|orca_adapter| {
+        let orca_adapter = orca_adapter.clone();
+        let claude_adapter = claude.clone();
+        let outbound_tx = outbound_tx.clone();
+        let notify = orca_refresh.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(orca_sessions) = orca_adapter.poll_sessions().await {
+                    let mut merged = Vec::new();
+                    if let Some(c) = &claude_adapter {
+                        merged.extend(c.snapshot_sessions());
+                    }
+                    merged.extend(orca_sessions);
+                    let _ = outbound_tx
+                        .send(NodeTunnelClientFrame::SessionsSync {
+                            sessions: merged,
+                            full_snapshot: true,
+                        })
+                        .await;
+                }
+                orca_adapter.poll_bot_items().await;
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep(orca_poll_interval) => {}
+                }
+            }
+        })
+    });
+
+    let ws_url = build_ws_url(&creds.hub_url)?;
+    let mut backoff = INITIAL_BACKOFF;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut request = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| NodeError::InvalidConfig(format!("invalid WS URL: {err}")))?;
+        let auth_val = HeaderValue::from_str(&format!("Bearer {}", creds.node_token.as_str()))
+            .map_err(|_| NodeError::InvalidConfig("invalid node token header".into()))?;
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, auth_val);
+
+        let connect_res = connect_async(request).await;
+        let ws_stream = match connect_res {
+            Ok((stream, _)) => {
+                backoff = INITIAL_BACKOFF;
+                stream
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    if let Some(handle) = poller_handle {
+                        handle.abort();
+                    }
+                    if let Some(c) = &claude {
+                        c.cancel_all_pending();
+                    }
+                    return Err(NodeError::Unauthorized(status.as_u16()));
+                }
+                if sleep_with_backoff(&mut shutdown_rx, &mut backoff).await {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => {
+                if sleep_with_backoff(&mut shutdown_rx, &mut backoff).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (mut sink, mut stream) = ws_stream.split();
+
+        // Send Hello + initial full_snapshot session sync on every connect/reconnect.
+        let hello = NodeTunnelClientFrame::Hello {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            os: creds.os,
+            tags: creds.tags.clone(),
+            capabilities: capabilities.clone(),
+        };
+        if send_frame(&mut sink, &hello).await.is_err() {
+            if sleep_with_backoff(&mut shutdown_rx, &mut backoff).await {
+                break;
+            }
+            continue;
+        }
+
+        let mut initial_sessions = Vec::new();
+        if let Some(c) = &claude {
+            initial_sessions.extend(c.snapshot_sessions());
+        }
+        if let Some(o) = &orca
+            && let Ok(orca_sessions) = o.poll_sessions().await
+        {
+            initial_sessions.extend(orca_sessions);
+        }
+        let sync_frame = NodeTunnelClientFrame::SessionsSync {
+            sessions: initial_sessions,
+            full_snapshot: true,
+        };
+        let _ = send_frame(&mut sink, &sync_frame).await;
+
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.tick().await;
+
+        let mut revoked_close = false;
+        loop {
+            if *shutdown_rx.borrow() {
+                let _ = sink.send(Message::Close(None)).await;
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    let active_sessions = claude
+                        .as_ref()
+                        .map_or(0, |c| c.snapshot_sessions().len() as u64)
+                        + orca
+                            .as_ref()
+                            .map_or(0, |o| o.cached_session_count() as u64);
+                    let hb = NodeTunnelClientFrame::Heartbeat {
+                        ts: Timestamp::now(),
+                        active_sessions,
+                    };
+                    if send_frame(&mut sink, &hb).await.is_err() {
+                        break;
+                    }
+                }
+                outbound = outbound_rx.recv() => {
+                    let Some(frame) = outbound else {
+                        break;
+                    };
+                    if send_frame(&mut sink, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                incoming = stream.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(server_frame) = serde_json::from_str::<NodeTunnelServerFrame>(&text) {
+                                handle_server_frame(
+                                    server_frame,
+                                    claude.clone(),
+                                    orca.clone(),
+                                    outbound_tx.clone(),
+                                );
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            if sink.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            // Hub closes the socket immediately on revocation; probing next connect
+                            // will confirm 401/403 and exit cleanly without tight-looping.
+                            revoked_close = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(c) = &claude {
+            c.cancel_all_pending();
+            c.mark_memory_degraded("websocket disconnected");
+        }
+        if *shutdown_rx.borrow() || revoked_close {
+            break;
+        }
+        if sleep_with_backoff(&mut shutdown_rx, &mut backoff).await {
+            break;
+        }
+    }
+
+    if let Some(handle) = poller_handle {
+        handle.abort();
+    }
+    Ok(())
+}
+
+fn handle_server_frame(
+    frame: NodeTunnelServerFrame,
+    claude: Option<Arc<ClaudeAdapter>>,
+    orca: Option<Arc<OrcaAdapter>>,
+    outbound_tx: mpsc::Sender<NodeTunnelClientFrame>,
+) {
+    match frame {
+        NodeTunnelServerFrame::Ping { ts } => {
+            let active_sessions = claude
+                .as_ref()
+                .map_or(0, |c| c.snapshot_sessions().len() as u64)
+                + orca.as_ref().map_or(0, |o| o.cached_session_count() as u64);
+            let _ = outbound_tx.try_send(NodeTunnelClientFrame::Heartbeat {
+                ts,
+                active_sessions,
+            });
+        }
+        NodeTunnelServerFrame::Pong { .. } => {}
+        NodeTunnelServerFrame::MemorySnapshot {
+            revision,
+            rendered_prefix,
+        } => {
+            if let Some(c) = &claude {
+                c.update_memory_snapshot(revision, rendered_prefix);
+            }
+        }
+        NodeTunnelServerFrame::DecisionResolve {
+            decision_id,
+            external_ref,
+            option_id,
+            free_text,
+            approved,
+            reason,
+            ..
+        } => {
+            let resolution = PendingResolution {
+                option_id,
+                free_text,
+                approved,
+                reason,
+            };
+            if let Some(c) = &claude
+                && c.resolve_decision(&external_ref, resolution.clone())
+            {
+                return;
+            }
+            if let Some(o) = orca {
+                tokio::spawn(async move {
+                    let _ = o
+                        .resolve_decision(Some(decision_id), &external_ref, &resolution)
+                        .await;
+                });
+            }
+        }
+        NodeTunnelServerFrame::CommandDispatch {
+            command_id,
+            kind,
+            session_id,
+            payload,
+        } => {
+            static COMMAND_SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                std::sync::OnceLock::new();
+            let sem = COMMAND_SEMAPHORE
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
+                .clone();
+            let Ok(permit) = sem.try_acquire_owned() else {
+                let _ = outbound_tx.try_send(NodeTunnelClientFrame::CommandResult {
+                    command_id,
+                    status: "failed".to_owned(),
+                    result: None,
+                    error: Some("node command concurrency limit reached".to_owned()),
+                });
+                return;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = dispatch_command(
+                    kind,
+                    session_id,
+                    payload,
+                    claude.as_deref(),
+                    orca.as_deref(),
+                )
+                .await;
+                let frame = match result {
+                    Ok(value) => NodeTunnelClientFrame::CommandResult {
+                        command_id,
+                        status: "completed".to_owned(),
+                        result: Some(value),
+                        error: None,
+                    },
+                    Err(err) => NodeTunnelClientFrame::CommandResult {
+                        command_id,
+                        status: "failed".to_owned(),
+                        result: None,
+                        error: Some(err.to_string()),
+                    },
+                };
+                let _ = outbound_tx.send(frame).await;
+            });
+        }
+    }
+}
+
+async fn dispatch_command(
+    kind: String,
+    session_id: Option<String>,
+    payload: Value,
+    claude: Option<&ClaudeAdapter>,
+    orca: Option<&OrcaAdapter>,
+) -> Result<Value> {
+    match kind.as_str() {
+        "fetch_messages" => {
+            let sid = session_id
+                .as_deref()
+                .ok_or_else(|| NodeError::InvalidConfig("session_id required".into()))?;
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(30);
+            if let Some(c) = claude
+                && c.owns_session(sid)
+            {
+                let msgs = c.fetch_messages(sid, limit as usize)?;
+                return Ok(serde_json::to_value(msgs)?);
+            }
+            if let Some(o) = orca
+                && o.owns_session(sid)
+            {
+                let msgs = o.fetch_messages(sid, limit).await?;
+                return Ok(serde_json::to_value(msgs)?);
+            }
+            if let Some(o) = orca {
+                let msgs = o.fetch_messages(sid, limit).await?;
+                return Ok(serde_json::to_value(msgs)?);
+            }
+            if let Some(c) = claude {
+                let msgs = c.fetch_messages(sid, limit as usize)?;
+                return Ok(serde_json::to_value(msgs)?);
+            }
+            Ok(json!([]))
+        }
+        "send_message" => {
+            let sid = session_id
+                .as_deref()
+                .ok_or_else(|| NodeError::InvalidConfig("session_id required".into()))?;
+            let text = payload
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| NodeError::InvalidConfig("text required".into()))?;
+            if let Some(c) = claude
+                && c.owns_session(sid)
+            {
+                return c.send_message(sid, text).await;
+            }
+            if let Some(o) = orca
+                && o.owns_session(sid)
+            {
+                return o.send_message(sid, text).await;
+            }
+            if let Some(o) = orca {
+                return o.send_message(sid, text).await;
+            }
+            if let Some(c) = claude {
+                return c.send_message(sid, text).await;
+            }
+            Err(NodeError::Adapter("no adapter enabled".into()))
+        }
+        "spawn_session" => {
+            let workspace = payload
+                .get("workspace")
+                .and_then(Value::as_str)
+                .ok_or_else(|| NodeError::InvalidConfig("workspace required".into()))?;
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let agent = payload.get("agent").and_then(Value::as_str);
+            let adapter_kind = payload
+                .get("adapter")
+                .and_then(Value::as_str)
+                .and_then(SessionAdapter::parse);
+            let background = payload
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match adapter_kind {
+                Some(SessionAdapter::OrcaChat | SessionAdapter::OrcaTerminal) => {
+                    if let Some(o) = orca {
+                        o.spawn_session(workspace, prompt, agent).await
+                    } else {
+                        Err(NodeError::Adapter("orca adapter not enabled".into()))
+                    }
+                }
+                _ => {
+                    if let Some(c) = claude {
+                        c.spawn_session(workspace, prompt, background).await
+                    } else if let Some(o) = orca {
+                        o.spawn_session(workspace, prompt, agent).await
+                    } else {
+                        Err(NodeError::Adapter("no adapter enabled".into()))
+                    }
+                }
+            }
+        }
+        other => Err(NodeError::Adapter(format!(
+            "unsupported command kind: {other}"
+        ))),
+    }
+}
+
+async fn send_frame<S>(sink: &mut S, frame: &NodeTunnelClientFrame) -> std::result::Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let text = serde_json::to_string(frame).map_err(|_| ())?;
+    sink.send(Message::Text(text.into())).await.map_err(|_| ())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    stripped == "localhost"
+        || stripped
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_hub_url_scheme(hub_url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(hub_url)
+        .map_err(|err| NodeError::InvalidConfig(format!("invalid hub URL: {err}")))?;
+    let host = parsed.host_str().unwrap_or_default();
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
+        "http" => Err(NodeError::InvalidConfig(
+            "non-loopback hub URL must use https://".into(),
+        )),
+        _ => Err(NodeError::InvalidConfig(
+            "hub URL must start with http:// (loopback only) or https://".into(),
+        )),
+    }
+}
+
+fn build_ws_url(hub_url: &str) -> Result<String> {
+    let trimmed = hub_url.trim().trim_end_matches('/');
+    validate_hub_url_scheme(trimmed)?;
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/v1/nodes/connect"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/v1/nodes/connect"))
+    } else {
+        Err(NodeError::InvalidConfig(
+            "hub URL must start with http:// (loopback only) or https://".into(),
+        ))
+    }
+}
+
+fn default_capabilities(mode: AdapterMode) -> Vec<String> {
+    let (use_orca, use_claude) = mode.resolve();
+    let mut caps = Vec::new();
+    if use_orca {
+        caps.push("orca_chat".to_owned());
+        caps.push("orca_terminal".to_owned());
+    }
+    if use_claude {
+        caps.push("claude_hooks".to_owned());
+        caps.push("claude_bg".to_owned());
+    }
+    caps.push("spawn_session".to_owned());
+    caps
+}
+
+async fn sleep_with_backoff(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    backoff: &mut Duration,
+) -> bool {
+    let jitter_ms = (Uuid::new_v4().as_bytes()[0] as u64) * 2;
+    let delay = (*backoff + Duration::from_millis(jitter_ms)).min(MAX_BACKOFF);
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+    tokio::select! {
+        biased;
+        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+        () = tokio::time::sleep(delay) => false,
+    }
+}

@@ -5,7 +5,7 @@ use gesang_api::{
 };
 
 /// Actionable client failures without credentials, private payloads, or raw responses.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
 pub enum ClientError {
     /// An explicitly closed observation cannot be reused; acquire a fresh snapshot.
     #[error("The observation is closed.")]
@@ -49,7 +49,7 @@ pub enum ClientError {
 }
 
 /// Authority selected explicitly by the person, within the administrator's ceiling.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum Permission {
     /// Available operations on the person's own permitted resources.
     FullAccess,
@@ -80,7 +80,7 @@ impl From<PermissionMode> for Permission {
 }
 
 /// An explicitly selected operation and resource pair.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct Scope {
     /// Stable capability identifier published by the deployment.
     pub capability: String,
@@ -107,7 +107,7 @@ impl From<CapabilityScope> for Scope {
 }
 
 /// The server's durable grant; changing a local selection does not change authority.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct GrantView {
     /// Stable grant identifier.
     pub id: String,
@@ -139,7 +139,7 @@ impl From<Grant> for GrantView {
 }
 
 /// A verified person's agent and latest authorization observation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct SessionView {
     /// Deployment-local owner identifier, never an unverified email address.
     pub owner_id: String,
@@ -147,6 +147,8 @@ pub struct SessionView {
     pub agent_id: String,
     /// Current grant, absent until the person explicitly chooses permissions.
     pub grant: Option<GrantView>,
+    /// Independent Cloud RSI improvement grant, isolated from normal task permission.
+    pub improvement_grant: Option<GrantView>,
     /// Client observation time in Unix milliseconds.
     pub synchronized_at_ms: i64,
 }
@@ -157,13 +159,14 @@ impl From<SessionSnapshot> for SessionView {
             owner_id: value.owner_id.to_string(),
             agent_id: value.agent.id.to_string(),
             grant: value.grant.map(Into::into),
+            improvement_grant: value.improvement_grant.map(Into::into),
             synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
         }
     }
 }
 
 /// Delivery acceptance is independent of the goal's execution phase.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum ReceiptState {
     /// The platform has persisted delivery work; engine acceptance is outstanding.
     Pending,
@@ -174,7 +177,7 @@ pub enum ReceiptState {
 }
 
 /// The original request's delivery result, suitable for reconciling a lost response.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct ReceiptView {
     /// Original immutable request identifier.
     pub request_id: String,
@@ -196,7 +199,7 @@ impl TryFrom<CommandReceipt> for ReceiptView {
     fn try_from(value: CommandReceipt) -> Result<Self, ClientError> {
         let engine = value
             .engine_receipt
-            .map(serde_json::from_value::<chopin_protocol::EngineReceipt>)
+            .map(serde_json::from_value::<gesang_api::EngineReceipt>)
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?;
         if let Some(engine) = &engine

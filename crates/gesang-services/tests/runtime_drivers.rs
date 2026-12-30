@@ -418,7 +418,7 @@ async fn local_provider_integrates_with_kernel_admission_and_idle_reclaim() {
     sqlx::query("UPDATE gesang_agents SET idle_since = ? WHERE id = ?")
         .bind(past_us)
         .bind(agent_id)
-        .execute(store.sqlite_pool().unwrap())
+        .execute(store.pool())
         .await
         .unwrap();
 

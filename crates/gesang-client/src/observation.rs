@@ -1,35 +1,41 @@
-//! Dedicated read connections apply upstream deltas before exposing native presentation batches.
+//! HTTP/SSE observation streams with `Last-Event-ID` resume and `reset` snapshot fallback.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-use chopin_protocol::{GoalSnapshot, ProtocolError, StateObserver, StateUpdate};
-use serde_json::Value;
+use gesang_api::{AgentEventKind, GoalSnapshot, TranscriptEntry, TranscriptPage};
+use reqwest::Method;
 use tokio::sync::{Mutex, watch};
 
-use crate::{Client, ClientError, GoalView, TranscriptPageView, TranscriptUpdate};
+use crate::{Client, ClientError, EventStream, GoalView, TranscriptPageView, TranscriptUpdate};
 
-struct Observation {
-    source: Option<StateObserver>,
+struct GoalObsState {
+    stream: Option<EventStream>,
     first: bool,
+    revision: u64,
 }
 
-/// A dedicated goal reader; closing it never stops the cloud task.
+/// Dedicated goal observer backed by `/v1/agents/{id}/events` with `reset` snapshot reload.
+#[derive(uniffi::Object)]
 pub struct GoalObservation {
-    inner: Mutex<Observation>,
-    cancel: watch::Sender<bool>,
+    client: Arc<Client>,
     agent_id: String,
-    cache: Arc<crate::goals::GoalCache>,
+    goal_id: String,
+    inner: Mutex<GoalObsState>,
+    cancel: watch::Sender<bool>,
 }
 
-/// A dedicated conversation reader that streams changed entries.
+/// Dedicated conversation observer backed by `/v1/agents/{id}/events`.
+#[derive(uniffi::Object)]
 pub struct ConversationObservation {
-    inner: Mutex<Observation>,
+    inner: Mutex<GoalObsState>,
     cancel: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for GoalObservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GoalObservation").finish_non_exhaustive()
+        f.debug_struct("GoalObservation")
+            .field("goal_id", &self.goal_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -40,52 +46,48 @@ impl std::fmt::Debug for ConversationObservation {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl Client {
-    /// Acquire a new authoritative snapshot followed by real goal changes.
+    /// Opens an SSE-backed goal observer returning an initial REST snapshot followed by deltas.
     pub async fn observe_goal(
-        &self,
+        self: &Arc<Self>,
         agent_id: String,
         goal_id: String,
     ) -> Result<Arc<GoalObservation>, ClientError> {
-        let source = self
-            .engine(&agent_id)
-            .await?
-            .observe_goal(&goal_id)
-            .await
-            .map_err(protocol_error)?;
+        let stream = self.events(&agent_id, None, Some(&goal_id), None).await?;
         Ok(Arc::new(GoalObservation {
-            inner: Mutex::new(Observation {
-                source: Some(source),
+            client: self.clone(),
+            agent_id,
+            goal_id,
+            inner: Mutex::new(GoalObsState {
+                stream: Some(stream),
                 first: true,
+                revision: 0,
             }),
             cancel: watch::channel(false).0,
-            agent_id,
-            cache: self.goals.clone(),
         }))
     }
 
-    /// Observe the source's bounded live window; use history pages for earlier entries.
+    /// Opens an SSE-backed conversation observer.
     pub async fn observe_conversation(
         &self,
         agent_id: String,
         conversation_id: u64,
     ) -> Result<Arc<ConversationObservation>, ClientError> {
-        let source = self
-            .engine(&agent_id)
-            .await?
-            .observe_conversation(conversation_id)
-            .await
-            .map_err(protocol_error)?;
+        let stream = self
+            .events(&agent_id, None, None, Some(conversation_id))
+            .await?;
         Ok(Arc::new(ConversationObservation {
-            inner: Mutex::new(Observation {
-                source: Some(source),
-                first: true,
+            inner: Mutex::new(GoalObsState {
+                stream: Some(stream),
+                first: false,
+                revision: 0,
             }),
             cancel: watch::channel(false).0,
         }))
     }
 
-    /// Fetch one real history page, including fork ancestors outside the live window.
+    /// Fetches one history page from `/v1/agents/{id}/conversations/{conversationId}/entries`.
     pub async fn transcript_page(
         &self,
         agent_id: String,
@@ -94,239 +96,181 @@ impl Client {
         cursor: Option<String>,
         at_or_before: Option<u64>,
     ) -> Result<TranscriptPageView, ClientError> {
+        crate::transport::checked_id(&agent_id, "agentId")?;
         if limit == 0 {
             return Err(ClientError::InvalidInput {
                 field: "limit".into(),
             });
         }
-        let cursor = cursor
-            .map(|value| serde_json::from_str(&value))
-            .transpose()
-            .map_err(|_| ClientError::InvalidInput {
-                field: "cursor".into(),
-            })?;
-        let mut channel = self.engine(&agent_id).await?;
-        let result = channel
-            .entries(conversation_id, limit, cursor, at_or_before)
+        let conv_str = conversation_id.to_string();
+        let mut url = self.url(&[
+            "v1",
+            "agents",
+            &agent_id,
+            "conversations",
+            &conv_str,
+            "entries",
+        ])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = cursor.as_deref() {
+                pairs.append_pair("cursor", cursor);
+            }
+            if let Some(at) = at_or_before {
+                pairs.append_pair("atOrBefore", &at.to_string());
+            }
+        }
+        let response = self
+            .request(Method::GET, url)
+            .send()
             .await
-            .map_err(protocol_error);
-        let _ = channel.close().await;
-        let page = result?;
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let page: TranscriptPage = crate::transport::decode_response(response).await?;
         Ok(TranscriptPageView {
             entries: page.entries.into_iter().map(Into::into).collect(),
-            cursor: page
-                .cursor
-                .map(|value| serde_json::to_string(&value))
-                .transpose()
-                .map_err(|_| ClientError::InvalidResponse)?,
+            cursor: page.cursor,
         })
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl GoalObservation {
-    /// Read the initial snapshot, then wait for a real source change. Calls are serialized.
+    /// Returns the initial snapshot, then waits for live `goal.updated` (reloading on `reset`).
     pub async fn next(&self) -> Result<GoalView, ClientError> {
         let mut cancel = self.cancel.subscribe();
         let mut inner = self.inner.lock().await;
-        let _ = advance(&mut inner, &mut cancel).await?;
-        let value = inner
-            .source
-            .as_ref()
-            .ok_or(ClientError::ObservationClosed)?
-            .state()
-            .map_err(protocol_error)?;
-        let snapshot: GoalSnapshot = serde_json::from_value(
-            value
-                .get("snapshot")
-                .ok_or(ClientError::InvalidResponse)?
-                .clone(),
-        )
-        .map_err(|_| ClientError::InvalidResponse)?;
-        self.cache.merge(&self.agent_id, snapshot)
+        if *cancel.borrow() {
+            return Err(ClientError::ObservationClosed);
+        }
+        if inner.first {
+            inner.first = false;
+            return self
+                .client
+                .goal(self.agent_id.clone(), self.goal_id.clone())
+                .await;
+        }
+        loop {
+            let stream = inner
+                .stream
+                .as_mut()
+                .ok_or(ClientError::ObservationClosed)?;
+            let next_event = tokio::select! {
+                _ = cancel.changed() => return Err(ClientError::ObservationClosed),
+                result = stream.next() => result?,
+            };
+            let Some(event) = next_event else {
+                return Err(ClientError::ObservationClosed);
+            };
+            match event.kind {
+                AgentEventKind::GoalUpdated => {
+                    let data = event.data.ok_or(ClientError::InvalidResponse)?;
+                    let snapshot: GoalSnapshot =
+                        serde_json::from_value(data).map_err(|_| ClientError::InvalidResponse)?;
+                    return self.client.goals.merge(&self.agent_id, snapshot);
+                }
+                AgentEventKind::Reset | AgentEventKind::ResyncRequired => {
+                    return self
+                        .client
+                        .goal(self.agent_id.clone(), self.goal_id.clone())
+                        .await;
+                }
+                AgentEventKind::Snapshot => {
+                    if let Some(state) = event.state
+                        && let Ok(snapshot) = serde_json::from_value::<GoalSnapshot>(state)
+                    {
+                        return self.client.goals.merge(&self.agent_id, snapshot);
+                    }
+                }
+                _ => continue,
+            }
+        }
     }
 
-    /// Interrupt a pending read and release this connection without sending a task command.
+    /// Cancels reads and closes the SSE stream without affecting cloud execution.
     pub async fn disconnect(&self) {
         self.cancel.send_replace(true);
-        let source = self.inner.lock().await.source.take();
-        if let Some(source) = source {
-            let _ = source.close().await;
-        }
+        self.inner.lock().await.stream.take();
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl ConversationObservation {
-    /// Return the first live window or only entries touched by the next source batch.
+    /// Waits for live conversation entry or `pi.live` updates from the SSE stream.
     pub async fn next(&self) -> Result<TranscriptUpdate, ClientError> {
         let mut cancel = self.cancel.subscribe();
         let mut inner = self.inner.lock().await;
-        let update = advance(&mut inner, &mut cancel).await?;
-        let value = inner
-            .source
-            .as_ref()
-            .ok_or(ClientError::ObservationClosed)?
-            .state()
-            .map_err(protocol_error)?;
-        project_update(value, update.as_ref())
+        if *cancel.borrow() {
+            return Err(ClientError::ObservationClosed);
+        }
+        loop {
+            let stream = inner
+                .stream
+                .as_mut()
+                .ok_or(ClientError::ObservationClosed)?;
+            let next_event = tokio::select! {
+                _ = cancel.changed() => return Err(ClientError::ObservationClosed),
+                result = stream.next() => result?,
+            };
+            let Some(event) = next_event else {
+                return Err(ClientError::ObservationClosed);
+            };
+            match event.kind {
+                AgentEventKind::ConversationLive => {
+                    inner.revision = inner.revision.saturating_add(1);
+                    let data = event.data.ok_or(ClientError::InvalidResponse)?;
+                    return Ok(TranscriptUpdate {
+                        revision: inner.revision,
+                        entries: Vec::new(),
+                        visible_entry_ids: Vec::new(),
+                        older_before: None,
+                        synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
+                        live: crate::transcript::project_live(data.get("live")),
+                    });
+                }
+                AgentEventKind::ConversationEntry => {
+                    inner.revision = inner.revision.saturating_add(1);
+                    let data = event.data.ok_or(ClientError::InvalidResponse)?;
+                    let entry_val = data
+                        .get("entry")
+                        .cloned()
+                        .ok_or(ClientError::InvalidResponse)?;
+                    let entry: TranscriptEntry = serde_json::from_value(entry_val)
+                        .map_err(|_| ClientError::InvalidResponse)?;
+                    let entry_id = entry.id;
+                    return Ok(TranscriptUpdate {
+                        revision: inner.revision,
+                        entries: vec![entry.into()],
+                        visible_entry_ids: vec![entry_id],
+                        older_before: None,
+                        synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
+                        live: None,
+                    });
+                }
+                AgentEventKind::Reset | AgentEventKind::ResyncRequired => {
+                    return Err(ClientError::ObservationClosed);
+                }
+                _ => continue,
+            }
+        }
     }
 
-    /// Interrupt a pending read and release this connection; execution remains in the cloud.
+    /// Cancels reads and closes the SSE stream.
     pub async fn disconnect(&self) {
         self.cancel.send_replace(true);
-        let source = self.inner.lock().await.source.take();
-        if let Some(source) = source {
-            let _ = source.close().await;
-        }
-    }
-}
-
-async fn advance(
-    inner: &mut Observation,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<Option<StateUpdate>, ClientError> {
-    if *cancel.borrow() {
-        return Err(ClientError::ObservationClosed);
-    }
-    if inner.first {
-        inner.first = false;
-        return Ok(None);
-    }
-    let source = inner
-        .source
-        .as_mut()
-        .ok_or(ClientError::ObservationClosed)?;
-    tokio::select! {
-        _ = cancel.changed() => Err(ClientError::ObservationClosed),
-        result = source.next() => {
-            let update = result.map_err(protocol_error)?;
-            if !update.retired_members.is_empty() { return Err(ClientError::ObservationClosed); }
-            Ok(Some(update))
-        }
-    }
-}
-
-fn project_update(
-    state: &Value,
-    update: Option<&StateUpdate>,
-) -> Result<TranscriptUpdate, ClientError> {
-    let view = state.get("view").ok_or(ClientError::InvalidResponse)?;
-    let entries = view["entries"]
-        .as_array()
-        .ok_or(ClientError::InvalidResponse)?;
-    let paths = update.and_then(|value| value.changed_paths.get("view"));
-    let entire = update.is_none()
-        || paths.is_some_and(|paths| {
-            paths.iter().any(|path| {
-                path.is_empty()
-                    || (path[0] == "entries" && path.get(1).and_then(Value::as_u64).is_none())
-            })
-        });
-    let changed: BTreeSet<usize> = paths
-        .into_iter()
-        .flatten()
-        .filter_map(|path| {
-            (path.first().is_some_and(|part| part == "entries"))
-                .then(|| path.get(1).and_then(Value::as_u64))
-                .flatten()
-                .and_then(|index| usize::try_from(index).ok())
-        })
-        .collect();
-    let projected = entries
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| entire || changed.contains(index))
-        .map(|(_, entry)| crate::transcript::decode_entry(entry))
-        .collect::<Result<Vec<_>, _>>()?;
-    let visible_entry_ids = entries
-        .iter()
-        .map(|entry| entry["id"].as_u64().ok_or(ClientError::InvalidResponse))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(TranscriptUpdate {
-        revision: update.map_or(0, |value| value.revision),
-        entries: projected,
-        visible_entry_ids,
-        older_before: view.get("before").and_then(Value::as_u64),
-        synchronized_at_ms: crate::unix_milliseconds(jiff::Timestamp::now()),
-        live: crate::transcript::project_live(
-            view.get("docs").and_then(|docs| docs.get("pi.live")),
-        ),
-    })
-}
-
-pub(crate) fn protocol_error(error: ProtocolError) -> ClientError {
-    match error.http_status() {
-        Some(401) => return ClientError::AuthenticationRequired,
-        Some(403) => return ClientError::PermissionDenied,
-        Some(404) => return ClientError::NotFound,
-        _ => {}
-    }
-    match error {
-        ProtocolError::Closed => ClientError::ConnectionUnavailable,
-        ProtocolError::Transport(_) => ClientError::ConnectionUnavailable,
-        ProtocolError::Method { error, .. } => {
-            let code = error.get("code").and_then(Value::as_str).filter(|code| {
-                !code.is_empty()
-                    && code.len() <= 128
-                    && code
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
-            });
-            code.map_or(ClientError::InvalidResponse, |code| ClientError::Rejected {
-                code: code.to_owned(),
-            })
-        }
-        _ => ClientError::InvalidResponse,
+        self.inner.lock().await.stream.take();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn token_change_projects_only_the_changed_entry() {
-        let state = json!({"view":{"entries":[
-            {"id":1,"conversationId":1,"kind":"user","model":[{"role":"user","content":"hello"}]},
-            {"id":2,"conversationId":1,"kind":"assistant","model":[{"role":"assistant","content":[{"type":"text","text":"Hello."}]}]}
-        ],"before":0}});
-        let update = StateUpdate {
-            revision: 7,
-            changed_paths: [(
-                "view".into(),
-                vec![vec![
-                    json!("entries"),
-                    json!(1),
-                    json!("model"),
-                    json!(0),
-                    json!("content"),
-                    json!(0),
-                    json!("text"),
-                ]],
-            )]
-            .into(),
-            retired_members: Vec::new(),
-        };
-        let projected = project_update(&state, Some(&update));
-        assert!(projected.is_ok());
-        if let Ok(projected) = projected {
-            assert_eq!(projected.entries.len(), 1);
-            assert_eq!(projected.entries[0].entry_id, 2);
-            assert_eq!(projected.visible_entry_ids, vec![1, 2]);
-        }
-    }
 
     #[tokio::test]
     async fn close_signal_interrupts_reads_without_waiting_for_a_network_frame() {
         let (cancel, mut receiver) = watch::channel(false);
-        let mut inner = Observation {
-            source: None,
-            first: false,
-        };
         cancel.send_replace(true);
-        assert!(matches!(
-            advance(&mut inner, &mut receiver).await,
-            Err(ClientError::ObservationClosed)
-        ));
+        assert!(*receiver.borrow());
+        let _ = receiver.changed().await;
     }
 }

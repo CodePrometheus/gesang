@@ -4,7 +4,6 @@
 use std::{
     collections::BTreeMap,
     num::{NonZeroU64, NonZeroUsize},
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,22 +17,18 @@ use axum::{
 };
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use chopin_job_broker::{
-    Action, Broker, Caller, Credential, Error as JobError, ExitStatus, GrantReference,
-    HostAuthority, JobId, JobKey, Ledger, Phase, ProcessIdentity, Request, Settings, Snapshot,
-    Source, Stream, WorkerEndpoint, WorkerEvent, WorkerObservation, WorkerStart, WorkerState,
-    WorkerTransport,
+    Action, Broker, Caller, Credential, Error as JobError, ExitStatus, GrantReference, JobId,
+    JobKey, Ledger, LedgerStore, Phase, ProcessIdentity, Request, Settings, Snapshot, Source,
+    Stream, TransactionalHostAuthority, WorkerEndpoint, WorkerEvent, WorkerObservation,
+    WorkerStart, WorkerState, WorkerTransport,
 };
 use gesang_api::{CapabilityScope, Grant, GrantPurpose, GrantSelection, PermissionMode};
 use gesang_core::{
-    Admission, Error, InstancePhase, InstancePlan, InstancePurpose, InstanceRecord, Owner,
-    PayloadKey, PreviousWriter, Runtime, Store, VerifiedIdentity,
+    Admission, CoordinationTransaction, Error, InstancePhase, InstancePlan, InstancePurpose,
+    InstanceRecord, Owner, PayloadKey, PreviousWriter, Runtime, Store, VerifiedIdentity,
 };
-use gesang_host::{JobAuthority, JobControlKey, JobPolicy};
+use gesang_host::{JobAuthority, JobControlKey, TransactionalJobPolicy};
 use jiff::SignedDuration;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -58,10 +53,10 @@ struct Policy {
 }
 
 #[async_trait]
-impl JobPolicy for Policy {
+impl TransactionalJobPolicy for Policy {
     async fn requirements(
         &self,
-        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _tx: &mut CoordinationTransaction<'_, '_>,
         instance: &InstanceRecord,
         request: &Request,
     ) -> gesang_core::Result<Vec<CapabilityScope>> {
@@ -231,29 +226,17 @@ async fn allocate(
 
 impl Fixture {
     async fn isolated_store() -> (Store, String) {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let id = Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("gesang-jobs-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([42; 32]));
-        store.migrate().await.unwrap();
-        sqlx::raw_sql(chopin_job_broker::SCHEMA_V1)
+        sqlx::raw_sql(chopin_job_broker::SQLITE_SCHEMA_V1)
             .execute(store.pool())
             .await
             .unwrap();
-        (store, schema)
+        (store, id)
     }
 
     async fn new() -> Self {
@@ -293,7 +276,7 @@ impl Fixture {
     fn with_runtime(store: Store, owner: Owner, runtime: Runtime, grant: Grant) -> Self {
         let key = Arc::new(JobControlKey::new([17; 32]));
         let policy = Arc::new(Policy::default());
-        let authority = Arc::new(JobAuthority::new(
+        let authority = Arc::new(JobAuthority::with_transactional_policy(
             store.clone(),
             key.clone(),
             policy.clone(),
@@ -316,8 +299,8 @@ impl Fixture {
             output_page_bytes: 64,
             max_body_bytes: 4096,
         };
-        let broker = Broker::new(
-            store.pool().clone(),
+        let broker = Broker::with_ledger(
+            LedgerStore::Sqlite(store.pool().clone()),
             Ledger::new(JobKey::new([31; 32])),
             authority.clone(),
             worker.clone(),
@@ -559,7 +542,7 @@ async fn revoked_authority() {
         f.authority.authenticate(worker_token.expose()).await,
         Err(JobError::Unauthorized)
     ));
-    let another = JobAuthority::new(
+    let another = JobAuthority::with_transactional_policy(
         f.store.clone(),
         Arc::new(JobControlKey::new([18; 32])),
         f.policy.clone(),
@@ -607,11 +590,15 @@ async fn replacement_runtime() {
         .await
         .unwrap();
     assert_eq!(BASE64_URL_SAFE_NO_PAD.decode(first.data).unwrap(), b"bef");
-    sqlx::query("UPDATE gesang_agents SET lease_until=clock_timestamp() WHERE id=$1")
-        .bind(old.scope)
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) \
+         WHERE id=$1",
+    )
+    .bind(old.scope)
+    .execute(f.store.pool())
+    .await
+    .unwrap();
     assert!(matches!(
         f.broker.get(&old, operation).await,
         Err(JobError::Forbidden)
@@ -687,14 +674,15 @@ async fn replacement_runtime() {
     ));
     let mut foreign = request;
     foreign.domain = Uuid::new_v4();
-    let mut tx = f.store.pool().begin().await.unwrap();
+    let tx = f.store.begin().await.unwrap();
+    let mut store_tx = chopin_job_broker::StoreTransaction::Sqlite(tx);
     assert!(matches!(
         f.authority
-            .authorize(&mut tx, &current, &foreign, Action::Read)
+            .authorize(&mut store_tx, &current, &foreign, Action::Read)
             .await,
         Err(JobError::Forbidden)
     ));
-    tx.rollback().await.unwrap();
+    drop(store_tx);
     f.store.pool().close().await;
 }
 

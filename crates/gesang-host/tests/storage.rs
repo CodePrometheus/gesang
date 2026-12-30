@@ -2,9 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{
-    num::NonZeroUsize, path::PathBuf, process::Stdio, str::FromStr, sync::Arc, time::Duration,
-};
+use std::{num::NonZeroUsize, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -17,10 +15,6 @@ use gesang_core::{
 use gesang_host::{ControlKey, ControlPlane, ControlPolicy, ExecutionAction};
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -119,8 +113,6 @@ impl Fixture {
     }
 
     async fn with_purpose(purpose: InstancePurpose) -> Self {
-        let database = std::env::var("GESANG_TEST_DATABASE_URL")
-            .expect("the isolated integration database is required");
         let script = std::env::var("GESANG_TEST_STORAGE_PROBE")
             .expect("the built upstream storage probe is required");
         let module = std::env::var("CHOPIN_STORAGE_NATIVE")
@@ -131,23 +123,12 @@ impl Fixture {
             .unwrap();
         assert!(milliseconds > 0);
         let deadline = Duration::from_millis(milliseconds);
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&database).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let id = Uuid::new_v4().simple().to_string();
+        let db_dir = std::env::temp_dir().join(format!("gesang-storage-{id}"));
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let store = Store::open_sqlite(&db_dir.join("platform.sqlite"), PayloadKey::new([49; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .connect_with(
-                PgConnectOptions::from_str(&database)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([49; 32]));
-        store.migrate().await.unwrap();
         let owner = store
             .bind_owner(&VerifiedIdentity {
                 issuer: "native-storage-fixture".into(),
@@ -163,7 +144,7 @@ impl Fixture {
             .bind_placement(
                 &owner,
                 agent.id,
-                &[format!("native-storage:{schema}")],
+                &[format!("native-storage:{id}")],
                 "isolated-storage-fixture",
             )
             .await
@@ -353,7 +334,15 @@ impl Fixture {
 
     async fn replace(&mut self) {
         let old = self.runtime.clone();
-        sqlx::query("UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1").bind(old.agent_id).execute(self.store.pool()).await.unwrap();
+        sqlx::query(
+            "UPDATE gesang_agents \
+             SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+             WHERE id=$1",
+        )
+        .bind(old.agent_id)
+        .execute(self.store.pool())
+        .await
+        .unwrap();
         let claim = self
             .store
             .claim_runtime(

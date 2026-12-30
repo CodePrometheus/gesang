@@ -184,3 +184,12 @@ google-services.json
 # Android Profiling
 *.hprof
 
+# Local agent state and secrets
+.agents/
+.env
+.env.*
+!.env.example
+*.key
+*.token
+
+

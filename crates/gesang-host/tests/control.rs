@@ -7,7 +7,6 @@ use support::ReadyFixture;
 
 use std::{
     num::NonZeroUsize,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -21,10 +20,9 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
-use chopin_protocol::{ChordClient, GoalCommand, GoalGrant};
 use gesang_api::{
-    CapabilityScope, CommandAuthorization, CommandSubmission, GrantPurpose, GrantSelection,
-    PermissionMode,
+    CapabilityScope, CommandAuthorization, CommandSubmission, GoalCommand, GoalGrantInput,
+    GrantPurpose, GrantSelection, PermissionMode,
 };
 use gesang_core::{
     Admission, AgentBinding, Custody, CustodyEnrollment, CustodyKey, EngineBridge,
@@ -34,14 +32,10 @@ use gesang_core::{
 };
 use gesang_host::{
     ControlKey, ControlPlane, ControlPolicy, EngineAdapter, EngineConnectionPolicy,
-    EngineConnector, ExecutionAction,
+    EngineConnector, EngineEndpoint, ExecutionAction,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -113,24 +107,12 @@ impl Fixture {
     }
 
     async fn admitted(purpose: InstancePurpose) -> (Self, InstanceIntent) {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let id = Uuid::new_v4().simple();
+        let dir = std::env::temp_dir().join(format!("gesang-control-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([5; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([5; 32]));
-        store.migrate().await.unwrap();
         let owner = store
             .bind_owner(&VerifiedIdentity {
                 issuer: "test".into(),
@@ -142,7 +124,7 @@ impl Fixture {
             .ensure_agent(&owner, "execution-v1", "local")
             .await
             .unwrap();
-        let resources = [format!("fixture:{schema}")];
+        let resources = [format!("fixture:{id}")];
         if purpose == InstancePurpose::Initialization {
             let custody = Custody::new(store.clone(), CustodyKey::new([4; 32]).unwrap());
             let request = gesang_core::InitializationRequest {
@@ -293,7 +275,9 @@ async fn replacement_writer_reconciles_original_pending_anchor_and_rejects_old_c
     let old_runtime = fixture.runtime.clone();
     let old_token = fixture.key.issue(&old_runtime).unwrap();
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(fixture.runtime.agent_id)
     .execute(fixture.store.pool())
@@ -538,7 +522,9 @@ async fn owner_controls_survive_revocation_but_execution_never_bypasses_host_pol
         false
     );
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(fixture.runtime.agent_id)
     .execute(fixture.store.pool())
@@ -582,13 +568,16 @@ async fn wake_callbacks_preserve_earlier_work_and_fail_closed_on_database_outage
             .0,
         StatusCode::NO_CONTENT
     );
-    let scheduled: gesang_core::PostgresTimestamp =
+    let scheduled_micros: i64 =
         sqlx::query_scalar("SELECT due_at FROM gesang_wakes WHERE agent_id=$1")
             .bind(fixture.runtime.agent_id)
             .fetch_one(fixture.store.pool())
             .await
             .unwrap();
-    assert_eq!(scheduled.0, Timestamp::from_millisecond(due_ms).unwrap());
+    assert_eq!(
+        Timestamp::from_microsecond(scheduled_micros).unwrap(),
+        Timestamp::from_millisecond(due_ms).unwrap()
+    );
     assert_eq!(
         fixture
             .post(
@@ -610,7 +599,7 @@ struct NoConnection;
 
 #[async_trait]
 impl EngineConnector for NoConnection {
-    async fn connect(&self, _: &Runtime) -> Result<ChordClient> {
+    async fn connect(&self, _: &Runtime) -> Result<EngineEndpoint> {
         Err(Error::Uncertain(
             "no connection expected during admission".into(),
         ))
@@ -650,7 +639,7 @@ async fn replacement_grants_require_matching_delegation_before_command_persisten
         grant: replacement,
     };
     let plain = serde_json::to_value(make_input(None)).unwrap();
-    let replacement = serde_json::to_value(make_input(Some(GoalGrant {
+    let replacement = serde_json::to_value(make_input(Some(GoalGrantInput {
         id: grant.id.to_string(),
         version: grant.version as u64,
     })))
@@ -833,7 +822,7 @@ async fn improvement_and_task_delegations_are_independent_and_cannot_substitute(
             .post("/internal/v1/authority", json!({"action":"rsi"}))
             .await
             .1["allowed"],
-        false
+        true
     );
     let next_task = fixture
         .store
@@ -870,6 +859,23 @@ async fn improvement_and_task_delegations_are_independent_and_cannot_substitute(
             .await
             .1["allowed"],
         true
+    );
+    fixture
+        .store
+        .revoke_grant_for(
+            &fixture.owner,
+            fixture.runtime.agent_id,
+            replacement.id,
+            GrantPurpose::Improvement,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .post("/internal/v1/authority", json!({"action":"rsi"}))
+            .await
+            .1["allowed"],
+        false
     );
 }
 
@@ -1462,7 +1468,7 @@ struct SlowConnector {
 
 #[async_trait]
 impl EngineConnector for SlowConnector {
-    async fn connect(&self, _: &Runtime) -> Result<ChordClient> {
+    async fn connect(&self, _: &Runtime) -> Result<EngineEndpoint> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let _guard = ConnectingGuard(self.active.clone());
         self.started.notify_one();

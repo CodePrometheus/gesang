@@ -1,108 +1,153 @@
-<p>
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gesang-flower-dark.svg">
-    <img src="docs/assets/gesang-flower-light.svg" alt="Gesang flower" width="80" height="80">
+    <img src="docs/assets/gesang-flower-light.svg" alt="gesang emblem" width="148" height="148">
   </picture>
-</p>
 
-# gesang
+  <h1>gesang</h1>
 
-A self-hosted personal cloud agent.
+  <p>
+    <strong>Self-hosted dynamic multi-host command, memory, and document-lineage hub for personal AI agents.</strong>
+  </p>
 
-gesang is built for work that continues after you leave the conversation. Give your agent a goal, return to its progress, answer when it needs you, and collect verified results. Your server owns execution; your clients are thin interfaces over OpenAPI 3.1 and Server-Sent Events (SSE).
+  <p>
+    Control any number of macOS and Linux agent hosts from one SQLite-backed control plane and an ultra-light, zero-local-storage, no-GMS Android app.
+  </p>
+
+  <p>
+    <a href="https://github.com/CodePrometheus/gesang/actions/workflows/ci.yml"><img src="https://github.com/CodePrometheus/gesang/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1F5E4B.svg" alt="License: Apache-2.0"></a>
+    <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-1F5E4B.svg" alt="Rust 1.100+"></a>
+    <a href="apps/android"><img src="https://img.shields.io/badge/android-no--GMS%20%7C%20UnifiedPush-1F5E4B.svg" alt="Android no-GMS"></a>
+  </p>
+</div>
+
+---
+
+## Why gesang
+
+Running coding agents across multiple laptops, workstations, and cloud Linux hosts quickly fragments approvals, memory, and specifications. **gesang** gives a single decision-maker one calm, auditable control plane without opening inbound ports on development machines or relying on Google Mobile Services:
+
+- **Dynamic `1..N` Multi-Host Fleet** — Enroll any number of macOS (Orca) and Linux (Claude Code) machines via outbound WebSocket tunnels (`gesang-node`). Inspect live sessions, send instructions, spawn allowlisted workspaces, and arbitrate permission prompts race-safely from your phone.
+- **Progressive Global Memory Hub & 9-Tool MCP** — SQLite FTS5 + bi-temporal (`valid_at` / `invalid_at`) global rules governed strictly by human approval. The Hub pushes a compact index (`<= 4,000` chars) to each node's RAM over the tunnel for sub-15ms `SessionStart` (`startup|compact`) injection with loud offline degradation, while `gesang-mcp` delivers cross-tool instructions and 2-step recall (`memory_search` -> `memory_get`) to Claude Code, Codex, and Orca.
+- **Document Lineage DAG with Hard Drift Blocking** — Track `idea -> spec -> plan -> pr` documents with cycle rejection, optimistic concurrency (`expectedRevision`), full ancestor drift detection, hard `409 Conflict` freeze blocking when upstream specs move, and atomic mobile `ApprovalFreeze` promotion.
+- **Automatic Cross-Node Decision Distillation** — Periodically (or on demand via `POST /v1/memory/distill`) distills recurring human denials and corrections across hosts into candidate memories with FTS5 deduplication, superseding links, and a weekly candidate budget — never auto-activating without human sign-off.
+- **Ultra-Light, Zero-Local-Storage, No-GMS Android Console** — Pure Jetpack Compose + Rust UniFFI (`arm64-v8a`), zero Firebase/GMS dependencies, zero local transcript SQLite or draft persistence on the phone (only `< 2 KB` AndroidKeyStore-encrypted OAuth2 session, UnifiedPush endpoint, and theme preference), and opaque zero-content UnifiedPush wakeups.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    APP["Android App (No-GMS · Zero Local DB)"] -->|OAuth2 PKCE + SSE| HUB["gesang Hub (Axum + SQLite WAL/FTS5)"]
+    PUSH["UnifiedPush Distributor (e.g. ntfy)"] -->|Opaque v1 Locator| APP
+    HUB -->|SSRF-Guarded HTTPS Push| PUSH
+    MAC["gesang-node (macOS · Orca + Claude)"] <-->|Outbound WSS + RAM Memory Sync| HUB
+    LIN["gesang-node (Linux · Claude Code)"] <-->|Outbound WSS + RAM Memory Sync| HUB
+    MCP["gesang-mcp (Stdio JSON-RPC · 9 Tools)"] -->|Read / Propose Only| HUB
+```
 
 ## Quick Start
 
-Build and run the single-binary `gesang` server and CLI:
+### 1. Build and Run the Hub
 
 ```sh
-cargo build --release -p gesang-cli
+cargo build --release --bin gesang --bin gesang-node --bin gesang-mcp
+
 ./target/release/gesang init --data-dir ./gesang-data --driver local
 ./target/release/gesang doctor --config ./gesang-data/gesang.toml
 ./target/release/gesang serve --config ./gesang-data/gesang.toml --bind 127.0.0.1:8787
 ```
 
-In another terminal, authenticate and submit a goal:
+Issue a one-time OAuth2 invite for your phone and an enrollment token for each host machine:
 
 ```sh
-./target/release/gesang login --endpoint http://127.0.0.1:8787 --token-file ./gesang-data/keys/owner.token
-./target/release/gesang run "Check workspace health" --wait
+./target/release/gesang invite issue --config ./gesang-data/gesang.toml
+./target/release/gesang node invite --config ./gesang-data/gesang.toml --name dev-box --tag linux
+./target/release/gesang node list --config ./gesang-data/gesang.toml
+./target/release/gesang node revoke --config ./gesang-data/gesang.toml <node-id>
 ```
 
-See the [CLI and server guide](docs/cli.md) for multi-profile management, 7x24 schedules, HMAC-SHA256 pre-filtered webhooks, artifact downloads, and RSI controls.
+### 2. Enroll a macOS or Linux Host (`gesang-node`)
 
-## Architecture
-
-gesang runs either as a standalone single-binary server (`gesang serve`) or embedded inside an existing Rust application via [`GesangHostBuilder`](docs/embedding.md). Each logical agent has one controlling deployment and one fenced storage writer at a time.
-
-```mermaid
-flowchart LR
-    CLI[gesang CLI] --> GW[GesangHost OpenAPI 3.1 + SSE]
-    SDK["@gesang/sdk & Web UI"] --> GW
-    GW --> K[gesang-core Kernel]
-    K --> DB[(SQLite / PostgreSQL)]
-    K --> DRV[Local or Kubernetes InstanceProvider]
-    DRV --> ENG[Per-user Execution Runtime]
+```sh
+gesang-node enroll --hub https://hub.example.com --token-file /path/to/enroll.token --name dev-box
+gesang-node install-claude-hooks
+gesang-node service generate --adapter both --workspace-root /path/to/workspaces --install
 ```
 
-- **`gesang-core`**: Owns delegated authorization, durable command delivery, `RuntimeCapabilities` fail-closed admission, 7x24 schedules, webhook pre-filtering, idle scale-to-zero, and wake records.
-- **`gesang-host`**: Provides [`GesangHostBuilder`](docs/embedding.md) and the unified OpenAPI 3.1 + SSE (`Last-Event-ID`) gateway.
-- **`gesang-services`**: Provides the official `LocalRuntimeProvider` and `KubernetesRuntimeProvider` drivers.
-- **`gesang-client` & `gesang-cli`**: Pure-Rust client library and single-binary `gesang` CLI/server.
+- On **Linux**, `service generate --install` writes a hardened `systemd --user` unit (`NoNewPrivileges=true`, `PrivateTmp=true`).
+- On **macOS**, it writes a `launchd` LaunchAgent wrapped in `/usr/bin/caffeinate -dimsu`. For instant Orca session status updates, load [`plugins/orca-gesang-bridge`](plugins/orca-gesang-bridge/) as a local trusted-worker plugin.
+- Set `GESANG_MEMORY_INJECT=0` in any subagent environment to suppress `SessionStart` memory injection for that session.
 
-## Runtime Drivers
+### 3. Connect `gesang-mcp` (Claude Code, Codex, or Orca)
 
-Every `InstanceProvider` declares explicit [`RuntimeCapabilities`](docs/runtimes.md) and fails closed if a deployment policy requires capabilities the driver cannot guarantee:
+`gesang-mcp` reads the enrolled `gesang-node` state directory automatically and exposes 9 read/propose/drift tools (`memory_snapshot`, `memory_search`, `memory_get`, `memory_propose`, `lineage_tree`, `lineage_get`, `lineage_upsert`, `lineage_check_drift`, `lineage_propose_freeze`) with **physically zero approve, freeze, revoke, or delete tools**:
 
-| Driver / Class | Isolation Level | Survives Controller Restart | Fencing Capabilities | Scale to Zero |
-| --- | --- | --- | --- | --- |
-| `LocalRuntimeProvider` (`docker` / `podman` / `bwrap`) | `ProcessNamespace` | `true` | `ProcessTermination` | `true` |
-| `KubernetesRuntimeProvider` (`NativeLinux`) | `ProcessNamespace` | `true` | `ProcessTermination`, `StorageRevocation` | `true` |
-| `KubernetesRuntimeProvider` (`GVisor`) | `UserSpaceKernel` | `false` | `ProcessTermination`, `StorageRevocation` | `true` |
-| `KubernetesRuntimeProvider` (`KataMicroVm` / `NitroSandbox`) | `HardwareMicroVm` | `true` | `ProcessTermination`, `StorageRevocation` | `true` |
+```json
+{
+  "mcpServers": {
+    "gesang": {
+      "command": "gesang-mcp"
+    }
+  }
+}
+```
 
-See [the runtime driver guide](docs/runtimes.md) for configuration and fencing details.
+### 4. Android App (No-GMS / UnifiedPush)
 
-## Embedding and TypeScript SDK
+See [`apps/android/README.md`](apps/android/README.md) for local build instructions, `ntfy` distributor setup, and OEM background delivery tips. Prebuilt debug APKs and Light/Dark emulator visual test artifacts are produced automatically by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-- **Rust hosts**: Use `GesangHostBuilder` in `gesang-host` to mount the full OpenAPI 3.1 + SSE router into an existing Axum service. See the [embedding guide](docs/embedding.md) and [API reference](docs/api.md).
-- **TypeScript / Web**: `@gesang/sdk` (`packages/sdk`) provides a typed OpenAPI 3.1 + SSE client and isolated out-of-process extension helpers, paired with the static PWA frontend in `apps/web` (which `gesang serve --web-dir` can serve directly).
+## Security Model
 
-## Repository Guide
+gesang is designed around least privilege and zero trust in remote execution nodes:
+
+- **Strict OAuth2 PKCE (`S256`) & Scoped Devices**: Rejects `plain` challenges, accepts one-time invite codes only via `POST` form bodies (never URL query strings), enforces device `scopes` (`gesang:owner` vs read-only `gesang:read`), detects refresh-token replay with immediate family revocation, and terminates active SSE streams instantly when a device is revoked.
+- **Human-Only Atomic `ApprovalFreeze`**: Node tokens and `gesang-mcp` can only propose memories or lineage freezes. Only an authenticated owner with write scope can approve or reject them, settled fail-closed inside a single SQLite transaction that refuses to freeze drifted documents or let nodes tamper with frozen lineage.
+- **DNS-Rebinding-Safe SSRF Defense & Zero-Content Push**: UnifiedPush delivery uses a custom DNS resolver pinning validated public IPs at connect time (blocking private, loopback, link-local, metadata, and IPv6 transition ranges) with HTTP redirects disabled. Push payloads carry strictly opaque v1 locators — never prompts, titles, memories, or secrets.
+- **Host Isolation Controls**: `gesang-node` binds its hook server strictly to `127.0.0.1` with constant-time `X-Gesang-Hook-Token` auth, enforces `--workspace-root` canonicalization against symlink traversal, defends CLI subprocesses against argument injection (`--` and `--flag=value`), scrubs parent environment variables for managed runtimes (`.env_clear()`), and requires HTTPS/WSS for non-loopback hubs.
+
+## Container Deployment
+
+The multi-stage [`Dockerfile`](Dockerfile) builds `gesang`, `gesang-node`, and `gesang-mcp` into a minimal `debian:bookworm-slim` runtime running as non-root (`uid=10001`, `gid=10001`, compatible with `readOnlyRootFilesystem: true`) with SQLite data at `/var/lib/gesang` on port `8080`:
+
+| Environment Variable | Purpose | Default |
+| --- | --- | --- |
+| `GESANG_DATA_DIR` | Persistent SQLite & key directory | `/var/lib/gesang` |
+| `GESANG_BIND_ADDR` | HTTP listen address when `--bind` is omitted | `0.0.0.0:8080` |
+| `GESANG_PUBLIC_ORIGIN` | Public HTTPS origin advertised at `/.well-known/gesang-configuration` | — |
+| `GESANG_PUSH_ALLOWED_ORIGINS` | Comma-separated allowlist of HTTPS UnifiedPush origins | — |
+
+## Repository Layout
 
 | Path | Contents |
 | --- | --- |
-| [`crates/gesang-api`](crates/gesang-api/) | Shared OpenAPI 3.1 and SSE platform contracts |
-| [`crates/gesang-core`](crates/gesang-core/) | Embeddable kernel, capabilities, 7x24 triggers, and transactional storage |
-| [`crates/gesang-host`](crates/gesang-host/) | `GesangHostBuilder`, OpenAPI 3.1 spec generation, SSE hub, and execution bridge |
-| [`crates/gesang-services`](crates/gesang-services/) | `LocalRuntimeProvider`, `KubernetesRuntimeProvider`, and authorized resource services |
+| [`crates/gesang-api`](crates/gesang-api/) | OpenAPI 3.1, SSE, multi-host, memory, lineage, and push wire contracts |
+| [`crates/gesang-core`](crates/gesang-core/) | Embeddable kernel, capabilities, triggers, and unified SQLite + FTS5 store |
+| [`crates/gesang-host`](crates/gesang-host/) | [`GesangHostBuilder`](docs/embedding.md), WS tunnel, SSE hubs, memory/lineage routes, RSI distillation, SSRF-safe push |
+| [`crates/gesang-cli`](crates/gesang-cli/) | Single-binary `gesang` server/CLI with built-in OAuth2 PKCE and process runtime driver |
+| [`crates/gesang-node`](crates/gesang-node/) | Outbound macOS (Orca) & Linux (Claude Code) host connector, hook bridge, and service unit generator |
+| [`crates/gesang-mcp`](crates/gesang-mcp/) | Pure-Rust stdio JSON-RPC 2.0 MCP server (9 read/propose/drift tools) |
+| [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust UniFFI client transport, Hub SSE observer, memory & lineage APIs |
+| [`crates/gesang-services`](crates/gesang-services/) | Local/Kubernetes runtime providers and scoped service authorization |
 | [`crates/gesang-plugins`](crates/gesang-plugins/) | Scoped service dependencies and plugin lifecycle coordination |
-| [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust OpenAPI + SSE client transport and state cache |
-| [`crates/gesang-cli`](crates/gesang-cli/) | Single-binary `gesang` CLI and self-hosted server |
-| [`xtask`](xtask/) | Workspace formatting, lint, SQLx, and test runner |
+| [`plugins/orca-gesang-bridge`](plugins/orca-gesang-bridge/) | Thin trusted-worker Orca plugin forwarding session status updates over loopback |
+| [`apps/android`](apps/android/) | Native Jetpack Compose zero-local-storage no-GMS Android app |
+| [`xtask`](xtask/) | Workspace formatting, clippy, SQLite migration validation, and transactional test runner |
 | [`docs`](docs/) | [CLI](docs/cli.md), [API](docs/api.md), [Embedding](docs/embedding.md), [Runtimes](docs/runtimes.md), [Architecture](docs/architecture.md), and [Rust conventions](docs/rust.md) |
 
-## Development
-
-Read the [contribution guide](CONTRIBUTING.md) and [Rust conventions](docs/rust.md). The repository pins its toolchain in [`rust-toolchain.toml`](rust-toolchain.toml) and shares workspace dependencies in [`Cargo.toml`](Cargo.toml).
-
-Run the full workspace verification gate:
-
-```sh
-cargo xtask check
-```
-
-For transactional PostgreSQL, storage recovery, and engine interoperability checks, set `GESANG_TEST_DATABASE_URL` and see [the verification guide](docs/verification.md):
+## Verification
 
 ```sh
 cargo xtask check-sql
+cargo xtask check
 cargo xtask test-store
 ```
 
-## Contributing
+## Contributing & Security
 
-Read the [contribution guide](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md), and [security policy](SECURITY.md). Public source comments and technical documentation are English; product text is localized.
+- Please read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`docs/rust.md`](docs/rust.md). All commits require DCO sign-off (`git commit -s`).
+- To report a vulnerability privately, follow [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE).

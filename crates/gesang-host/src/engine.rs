@@ -1,9 +1,9 @@
+//! Thin HTTP/JSON and SSE bridge client for `/engine/v1/*`.
+
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    future::Future,
-    num::NonZeroUsize,
-    pin::Pin,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -13,27 +13,49 @@ use std::{
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chopin_protocol::{
-    ChordClient, ConversationState, ConversationSummary, CorrectionKind, EngineCommand,
-    GoalCommand, GoalPage, GoalSnapshot, HeldChange, LoopChange, LoopSettings, LoopSettingsPatch,
-    LoopStanding, ModelChoices, ModelSettingsSnapshot, ProtocolError, PublishedArtifact,
-    StateObserver, TranscriptPage,
+use gesang_api::{
+    ApiProblem, ArtifactContentPage, CommandAuthorization, ConversationRef, ConversationState,
+    ConversationView, CorrectionKind, EngineCommand, EngineHealth, EngineModelCatalog,
+    EngineReceipt, EngineWake, GoalCommand, GoalPage, GoalSnapshot, HeldChange, LoopChange,
+    LoopSettings, LoopSettingsPatch, LoopStanding, McpServerConfig, ModelChoices,
+    ModelSettingsSnapshot, PersonalModelClaimRequest, PersonalModelClaimResponse,
+    PublishedArtifact, RsiEvolveResult, RsiSummary, TranscriptPage,
 };
-use gesang_api::{ApiProblem, CommandAuthorization};
 use gesang_core::{
     CommandRequirements, Dispatch, EngineBridge, EnginePreparation, Error, ExecutionResponse,
     InstancePhase, InstancePurpose, RequiredAuthority, Result, Runtime, Store, Wake,
 };
 use jiff::Timestamp;
-use serde_json::Value;
+use reqwest::{Client as HttpClient, Method, Response, StatusCode, Url, header};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
+use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::{PersonalCredentialChange, PersonalCredentialClaims, SubscriptionChallenge};
+use crate::{PersonalCredentialChange, PersonalCredentialClaims};
 
 mod observation;
-pub use observation::EngineObservation;
+pub use observation::EngineEventStream;
+use observation::{build_default_http_client, encode_path_segment};
+
+/// Authenticated loopback or private HTTP endpoint for one engine writer instance.
+#[derive(Clone)]
+pub struct EngineEndpoint {
+    /// Base URL of the engine process (for example `http://127.0.0.1:8080`).
+    pub base_url: String,
+    /// Per-instance bearer token sent on every `/engine/v1/*` request.
+    pub launch_token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for EngineEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineEndpoint")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The checked bytes from one original publication.
 #[derive(Debug)]
@@ -57,63 +79,35 @@ pub enum ArtifactRead {
     Complete(ArtifactDownload),
 }
 
-/// Credential-free commands for the owner's original subscription service.
-#[derive(Debug)]
-pub enum SubscriptionChange {
-    /// Starts a connection or prepares a separate switch candidate.
-    Start {
-        /// Provider selected by the owner.
-        provider: String,
-        /// Whether to keep the active account until the replacement is confirmed.
-        switch_account: bool,
-    },
-    /// Cancels just the selected sign-in attempt.
-    Cancel {
-        /// The original attempt identity.
-        attempt: Uuid,
-    },
-    /// Disconnects the selected provider's expected account.
-    Disconnect {
-        /// Provider selected by the owner.
-        provider: String,
-        /// Stable identity of the account to disconnect.
-        expected_account_id: Uuid,
-    },
-}
-
-/// Explicit host configuration for sequential execution RPC connections.
+/// Explicit host configuration for `/engine/v1/*` HTTP/SSE bridge operations.
 #[derive(Clone, Debug)]
 pub struct EngineConnectionPolicy {
-    /// Whole-operation deadline, including queueing, connection setup, and a response.
+    /// Whole-operation deadline for request/response calls (SSE streams stay open).
     pub operation_timeout: Duration,
-    /// Idle duration after which an unused cached connection is retired.
+    /// Idle duration after which a cached endpoint entry is retired.
     pub idle_timeout: Duration,
 }
 
-/// Host routing, protected credential lookup, and custody unlock for an exact writer.
+/// Host routing and per-instance bearer token lookup for an exact engine writer.
 #[async_trait]
 pub trait EngineConnector: Send + Sync {
-    /// Independently verifies the locator and returns an authenticated, unlocked client.
-    async fn connect(&self, runtime: &Runtime) -> Result<ChordClient>;
+    /// Independently verifies the runtime locator and returns its bearer-authenticated endpoint.
+    async fn connect(&self, runtime: &Runtime) -> Result<EngineEndpoint>;
 }
 
-struct Connection {
+struct CachedEndpoint {
     runtime: Runtime,
-    client: AsyncMutex<Option<ChordClient>>,
+    endpoint: EngineEndpoint,
     active: watch::Sender<bool>,
-}
-
-struct CachedConnection {
     last_used: Instant,
-    connection: Arc<Connection>,
 }
 
-struct PreparingConnection {
+struct PreparingEndpoint {
     runtime: Runtime,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
-impl Drop for PreparingConnection {
+impl Drop for PreparingEndpoint {
     fn drop(&mut self) {
         if let Some(task) = &self.task {
             task.abort();
@@ -121,13 +115,14 @@ impl Drop for PreparingConnection {
     }
 }
 
-/// Shared protocol bridge with explicit reconciliation and cancellation-safe connection reuse.
+/// Shared HTTP/JSON and SSE bridge to `/engine/v1/*` with writer fencing and bounded downloads.
 pub struct EngineAdapter {
     store: Store,
     connector: Arc<dyn EngineConnector>,
     policy: EngineConnectionPolicy,
-    connections: Mutex<HashMap<Uuid, CachedConnection>>,
-    preparations: Mutex<HashMap<Uuid, PreparingConnection>>,
+    http: HttpClient,
+    endpoints: Arc<Mutex<HashMap<Uuid, CachedEndpoint>>>,
+    preparations: Mutex<HashMap<Uuid, PreparingEndpoint>>,
     accepting: Arc<AtomicBool>,
     calls: Arc<RwLock<()>>,
 }
@@ -144,18 +139,18 @@ impl std::fmt::Debug for EngineAdapter {
 impl Drop for EngineAdapter {
     fn drop(&mut self) {
         self.accepting.store(false, Ordering::Release);
-        let connections = self
-            .connections
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
-        for connection in connections.values() {
-            connection.connection.active.send_replace(false);
+        let endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cached in endpoints.values() {
+            cached.active.send_replace(false);
         }
     }
 }
 
 impl EngineAdapter {
-    /// Builds the shared adapter without supplying hidden connection or retry limits.
+    /// Builds the thin HTTP/SSE adapter without hidden connection or retry limits.
     pub fn new(
         store: Store,
         connector: Arc<dyn EngineConnector>,
@@ -166,50 +161,78 @@ impl EngineAdapter {
                 "connection durations must be positive".into(),
             ));
         }
+        let http = build_default_http_client(policy.operation_timeout)?;
         Ok(Self {
             store,
             connector,
             policy,
-            connections: Mutex::new(HashMap::new()),
+            http,
+            endpoints: Arc::new(Mutex::new(HashMap::new())),
             preparations: Mutex::new(HashMap::new()),
             accepting: Arc::new(AtomicBool::new(true)),
             calls: Arc::new(RwLock::new(())),
         })
     }
 
-    /// Retires unused idle sockets; an in-flight RPC keeps its original connection alive.
+    /// Retires idle cached endpoint entries.
     pub fn reap_idle(&self) -> Result<()> {
-        self.connections
+        self.endpoints
             .lock()
             .map_err(|_| pool_unavailable())?
-            .retain(|_, cached| {
-                cached.last_used.elapsed() < self.policy.idle_timeout
-                    || Arc::strong_count(&cached.connection) > 1
-            });
+            .retain(|_, cached| cached.last_used.elapsed() < self.policy.idle_timeout);
         Ok(())
     }
 
-    /// Reads one authoritative goal through the same fenced connection used for delivery.
-    pub async fn goal(&self, runtime: &Runtime, goal_id: &str) -> Result<GoalSnapshot> {
-        self.goal_call(runtime, goal_id, |client, id| {
-            Box::pin(async move { client.snapshot(&id).await })
-        })
-        .await
+    /// Checks `/engine/v1/health` on the exact fenced writer.
+    pub async fn health(&self, runtime: &Runtime) -> Result<EngineHealth> {
+        self.get_json(runtime, "/engine/v1/health", &[]).await
     }
 
-    /// Lists immutable publications using the current fenced owner connection.
+    /// Reads one authoritative goal snapshot from `/engine/v1/goals/{goalId}`.
+    pub async fn goal(&self, runtime: &Runtime, goal_id: &str) -> Result<GoalSnapshot> {
+        let path = format!("/engine/v1/goals/{}", encode_path_segment(goal_id));
+        let snapshot: GoalSnapshot = self.get_json(runtime, &path, &[]).await?;
+        self.store.verify_generation(runtime).await?;
+        Ok(snapshot)
+    }
+
+    /// Resolves the goal bound to a conversation via `/engine/v1/goals/by-conversation/{id}`.
+    pub async fn goal_for_conversation(
+        &self,
+        runtime: &Runtime,
+        conversation_id: u64,
+    ) -> Result<Option<GoalSnapshot>> {
+        let path = format!("/engine/v1/goals/by-conversation/{conversation_id}");
+        match self.get_json::<GoalSnapshot>(runtime, &path, &[]).await {
+            Ok(snapshot) => {
+                self.store.verify_generation(runtime).await?;
+                Ok(Some(snapshot))
+            }
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Lists immutable publications via `/engine/v1/goals/{goalId}/artifacts`.
     pub async fn goal_artifacts(
         &self,
         runtime: &Runtime,
         goal_id: &str,
     ) -> Result<Vec<PublishedArtifact>> {
-        self.goal_call(runtime, goal_id, |client, id| {
-            Box::pin(async move { client.goal_artifacts(&id).await })
-        })
-        .await
+        #[derive(serde::Deserialize)]
+        struct ArtifactsEnvelope {
+            artifacts: Vec<PublishedArtifact>,
+        }
+        let path = format!(
+            "/engine/v1/goals/{}/artifacts",
+            encode_path_segment(goal_id)
+        );
+        let response: ArtifactsEnvelope = self.get_json(runtime, &path, &[]).await?;
+        self.store.verify_generation(runtime).await?;
+        Ok(response.artifacts)
     }
 
-    /// Reads and verifies every page of the exact original publication before returning bytes.
+    /// Downloads and SHA-256-verifies every chunk of a published artifact within `max_file_bytes`.
     pub async fn goal_artifact(
         &self,
         runtime: &Runtime,
@@ -217,179 +240,242 @@ impl EngineAdapter {
         artifact_id: Uuid,
         max_file_bytes: NonZeroUsize,
     ) -> Result<ArtifactRead> {
-        self.goal_call(runtime, goal_id, |client, goal_id| {
-            Box::pin(async move {
-                let Some(metadata) = client
-                    .goal_artifacts(&goal_id)
-                    .await?
-                    .into_iter()
-                    .find(|entry| entry.artifact_id == artifact_id)
-                else {
-                    return Ok(ArtifactRead::Missing);
+        let read = async {
+            let Some(metadata) = self
+                .goal_artifacts(runtime, goal_id)
+                .await?
+                .into_iter()
+                .find(|entry| entry.artifact_id == artifact_id)
+            else {
+                return Ok(ArtifactRead::Missing);
+            };
+            let Ok(size) = usize::try_from(metadata.size_bytes) else {
+                return Ok(ArtifactRead::TooLarge);
+            };
+            if size > max_file_bytes.get() {
+                return Ok(ArtifactRead::TooLarge);
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| Error::InvalidCommand("artifact exceeds available memory".into()))?;
+            let mut offset = 0_u64;
+            let mut digest = Sha256::new();
+            let page_path = format!(
+                "/engine/v1/goals/{}/artifacts/{}",
+                encode_path_segment(goal_id),
+                artifact_id
+            );
+            loop {
+                let offset_str = offset.to_string();
+                let page: ArtifactContentPage = match self
+                    .get_json(runtime, &page_path, &[("offset", &offset_str)])
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(Error::NotFound) => return Ok(ArtifactRead::Missing),
+                    Err(err) => return Err(err),
                 };
-                let Ok(size) = usize::try_from(metadata.size_bytes) else {
-                    return Ok(ArtifactRead::TooLarge);
+                let remaining = size - bytes.len();
+                if page.data.len() > base64::encoded_len(remaining, false).unwrap_or(usize::MAX) {
+                    return Err(Error::Uncertain(
+                        "artifact page exceeds announced size".into(),
+                    ));
+                }
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(&page.data)
+                    .map_err(|_| Error::Uncertain("artifact page base64url invalid".into()))?;
+                let end = offset
+                    .checked_add(decoded.len() as u64)
+                    .ok_or_else(|| Error::Uncertain("artifact offset overflow".into()))?;
+                if end > metadata.size_bytes
+                    || page.next_offset != (end < metadata.size_bytes).then_some(end)
+                    || (decoded.is_empty() && metadata.size_bytes != 0)
+                {
+                    return Err(Error::Uncertain("artifact pagination inconsistent".into()));
+                }
+                digest.update(&decoded);
+                bytes.extend_from_slice(&decoded);
+                let Some(next) = page.next_offset else {
+                    break;
                 };
-                if size > max_file_bytes.get() {
-                    return Ok(ArtifactRead::TooLarge);
-                }
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(size)
-                    .map_err(|_| ProtocolError::MessageTooLarge)?;
-                let mut offset = 0;
-                let mut digest = Sha256::new();
-                loop {
-                    let page = client
-                        .goal_artifact_page(&goal_id, artifact_id, offset)
-                        .await?
-                        .ok_or(ProtocolError::InvalidState)?;
-                    let remaining = size - bytes.len();
-                    if page.data.len() > base64::encoded_len(remaining, false).unwrap_or(usize::MAX)
-                    {
-                        return Err(ProtocolError::InvalidState);
-                    }
-                    let decoded = URL_SAFE_NO_PAD
-                        .decode(&page.data)
-                        .map_err(|_| ProtocolError::InvalidState)?;
-                    let end = offset
-                        .checked_add(decoded.len() as u64)
-                        .ok_or(ProtocolError::InvalidState)?;
-                    if end > metadata.size_bytes
-                        || page.next_offset != (end < metadata.size_bytes).then_some(end)
-                        || (decoded.is_empty() && metadata.size_bytes != 0)
-                    {
-                        return Err(ProtocolError::InvalidState);
-                    }
-                    digest.update(&decoded);
-                    bytes.extend_from_slice(&decoded);
-                    let Some(next) = page.next_offset else { break };
-                    offset = next;
-                }
-                let digest = digest.finalize();
-                let mut sha256 = String::with_capacity(digest.len() * 2);
-                for byte in digest.as_slice() {
-                    let _ = write!(sha256, "{byte:02x}");
-                }
-                if sha256 != metadata.sha256 {
-                    return Err(ProtocolError::InvalidState);
-                }
-                Ok(ArtifactRead::Complete(ArtifactDownload {
-                    metadata,
-                    bytes,
-                    digest: digest.into(),
-                }))
-            })
-        })
-        .await
+                offset = next;
+            }
+            let digest = digest.finalize();
+            let mut sha256 = String::with_capacity(digest.len() * 2);
+            for byte in digest.as_slice() {
+                let _ = write!(sha256, "{byte:02x}");
+            }
+            if sha256 != metadata.sha256 {
+                return Err(Error::Uncertain(
+                    "artifact SHA-256 verification failed".into(),
+                ));
+            }
+            self.store.verify_generation(runtime).await?;
+            Ok(ArtifactRead::Complete(ArtifactDownload {
+                metadata,
+                bytes,
+                digest: digest.into(),
+            }))
+        };
+        tokio::time::timeout(self.policy.operation_timeout, read)
+            .await
+            .map_err(|_| Error::Uncertain("artifact download deadline exceeded".into()))?
     }
 
-    /// Reads exactly one source page; hosts preserve the cursor and supply their configured page size.
+    /// Reads one cursor-paginated page from `/engine/v1/goals`.
     pub async fn goals(
         &self,
         runtime: &Runtime,
-        limit: std::num::NonZeroU64,
-        cursor: Option<Value>,
+        limit: NonZeroU64,
+        cursor: Option<&str>,
     ) -> Result<GoalPage> {
-        let page = self
-            .call(runtime, |client| {
-                Box::pin(async move { client.goals(limit.get(), cursor).await })
-            })
-            .await
-            .map_err(|error| {
-                if matches!(error, CallError::Protocol(ProtocolError::InvalidArguments))
-                    || plugin_code(&error) == Some("invalid_cursor")
-                {
-                    Error::InvalidCommand("invalid goal page request".into())
-                } else {
-                    error.into()
-                }
-            })?;
+        let limit_str = limit.get().to_string();
+        let mut query = vec![("limit", limit_str.as_str())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        let page: GoalPage = self.get_json(runtime, "/engine/v1/goals", &query).await?;
         self.store.verify_generation(runtime).await?;
         Ok(page)
     }
 
-    /// Reads the producer's bounded current conversation window and releases its observation.
+    /// Reads one page of durable conversation entries from `/engine/v1/conversations/{id}/entries`.
+    pub async fn entries(
+        &self,
+        runtime: &Runtime,
+        conversation_id: u64,
+        limit: NonZeroU64,
+        cursor: Option<&str>,
+        at_or_before: Option<u64>,
+    ) -> Result<TranscriptPage> {
+        let path = format!("/engine/v1/conversations/{conversation_id}/entries");
+        let limit_str = limit.get().to_string();
+        let at_str = at_or_before.map(|v| v.to_string());
+        let mut query = vec![("limit", limit_str.as_str())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        if let Some(at) = at_str.as_deref() {
+            query.push(("atOrBefore", at));
+        }
+        let page: TranscriptPage = self.get_json(runtime, &path, &query).await?;
+        self.store.verify_generation(runtime).await?;
+        Ok(page)
+    }
+
+    /// Builds a bounded [`ConversationState`] view from `/engine/v1/conversations/{id}/entries`.
     pub async fn conversation(
         &self,
         runtime: &Runtime,
         conversation_id: u64,
     ) -> Result<ConversationState> {
-        let state = self
-            .call(runtime, |client| {
-                Box::pin(async move {
-                    let value = client
-                        .state_snapshot(
-                            "chopin.conversation",
-                            serde_json::json!({"conversation":conversation_id}),
-                        )
-                        .await?;
-                    let state: ConversationState = serde_json::from_value(value)?;
-                    if state.view.conversation.id != conversation_id {
-                        return Err(ProtocolError::InvalidState);
-                    }
-                    Ok(state)
-                })
-            })
-            .await
-            .map_err(Error::from)?;
-        self.store.verify_generation(runtime).await?;
-        Ok(state)
+        let limit = NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN);
+        let page = self
+            .entries(runtime, conversation_id, limit, None, None)
+            .await?;
+        let before = page.entries.first().map(|entry| entry.id);
+        Ok(ConversationState {
+            view: ConversationView {
+                conversation: ConversationRef {
+                    id: conversation_id,
+                },
+                entries: page.entries,
+                docs: Default::default(),
+                before,
+            },
+            mode: "read".into(),
+            name: String::new(),
+            submissions: Default::default(),
+            running: None,
+        })
     }
 
-    /// Preserves existing conversations and their actual sidebar metadata.
-    pub async fn summaries(&self, runtime: &Runtime) -> Result<Vec<ConversationSummary>> {
-        self.call(runtime, |client| Box::pin(client.summaries()))
-            .await
-            .map_err(Error::from)
-    }
-
-    /// Resolves the exact execution-owned conversation binding; only an explicit absent goal returns `None`.
-    pub async fn goal_for_conversation(
+    /// Opens a live SSE stream on `/engine/v1/events`, forwarding `Last-Event-ID` verbatim.
+    pub async fn observe_events(
         &self,
         runtime: &Runtime,
-        conversation_id: u64,
-    ) -> Result<Option<GoalSnapshot>> {
-        self.call(runtime, |client| {
-            Box::pin(async move { client.goal_for_conversation(conversation_id).await })
-        })
-        .await
-        .map_err(Error::from)
+        last_event_id: Option<&str>,
+        goal_id: Option<&str>,
+        conversation_id: Option<u64>,
+    ) -> Result<EngineEventStream> {
+        let _admitted = self.calls.read().await;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(Error::Uncertain("engine adapter is draining".into()));
+        }
+        self.store.verify_execution(runtime).await?;
+        let (endpoint, active) = self.endpoint_and_watch(runtime).await?;
+        let conv_str = conversation_id.map(|id| id.to_string());
+        let mut query = Vec::new();
+        if let Some(goal_id) = goal_id {
+            query.push(("goalId", goal_id));
+        }
+        if let Some(conv) = conv_str.as_deref() {
+            query.push(("conversationId", conv));
+        }
+        let url = build_url(&endpoint.base_url, "/engine/v1/events", &query)?;
+        let mut request = self
+            .http
+            .request(Method::GET, url)
+            .bearer_auth(endpoint.launch_token.as_str())
+            .header(header::ACCEPT, "text/event-stream");
+        if let Some(cursor) = last_event_id {
+            request = request.header("Last-Event-ID", cursor);
+        }
+        let response = tokio::time::timeout(self.policy.operation_timeout, request.send())
+            .await
+            .map_err(|_| Error::Uncertain("engine SSE open deadline exceeded".into()))?
+            .map_err(|_| Error::Uncertain("engine SSE connection failed".into()))?;
+        let response = check_http_status(response).await?;
+        self.store.verify_execution(runtime).await?;
+        Ok(EngineEventStream::new(
+            self.store.clone(),
+            runtime.clone(),
+            active,
+            response,
+        ))
     }
 
-    /// Reads available models and the service's actual default selection.
-    pub async fn models(&self, runtime: &Runtime) -> Result<ModelChoices> {
-        self.call(runtime, |client| Box::pin(client.models()))
-            .await
-            .map_err(Error::from)
-    }
-
-    /// Reads one authoritative personal model settings snapshot from the current writer.
-    pub async fn model_settings(&self, runtime: &Runtime) -> Result<ModelSettingsSnapshot> {
-        let snapshot = self
-            .call(runtime, |client| {
-                Box::pin(async move {
-                    let value = client
-                        .invoke(
-                            "chopin.credentials",
-                            serde_json::json!({}),
-                            "snapshot",
-                            None,
-                        )
-                        .await?;
-                    serde_json::from_value(value).map_err(ProtocolError::from)
-                })
-            })
-            .await
-            .map_err(model_settings_error)?;
+    /// Reads `/engine/v1/models/catalog`.
+    pub async fn model_catalog(&self, runtime: &Runtime) -> Result<EngineModelCatalog> {
+        let catalog: EngineModelCatalog = self
+            .get_json(runtime, "/engine/v1/models/catalog", &[])
+            .await?;
         self.store.verify_generation(runtime).await?;
-        Ok(snapshot)
+        Ok(catalog)
     }
 
-    /// Stages a single private claim and waits for the current writer's durable confirmation.
-    ///
-    /// Dropping or timing out the call discards an unclaimed change. A claimed change's result
-    /// remains uncertain until an explicit confirmation arrives.
+    /// Reads available models formatted as [`ModelChoices`].
+    pub async fn models(&self, runtime: &Runtime) -> Result<ModelChoices> {
+        let catalog = self.model_catalog(runtime).await?;
+        Ok(ModelChoices {
+            models: catalog.models,
+            current: None,
+        })
+    }
+
+    /// Reads personal model availability and providers formatted as [`ModelSettingsSnapshot`].
+    pub async fn model_settings(&self, runtime: &Runtime) -> Result<ModelSettingsSnapshot> {
+        let catalog = self.model_catalog(runtime).await?;
+        let credentials = catalog
+            .personal_models
+            .providers
+            .into_iter()
+            .map(|provider| gesang_api::ModelCredentialInfo {
+                provider,
+                kind: "api_key".into(),
+            })
+            .collect();
+        Ok(ModelSettingsSnapshot {
+            providers: Vec::new(),
+            credentials,
+            models: catalog.models,
+            execution: None,
+            review: None,
+        })
+    }
+
+    /// Stages a single-use personal credential claim and triggers `POST /engine/v1/models/personal/claim`.
     pub async fn apply_personal_credential_change(
         &self,
         runtime: &Runtime,
@@ -397,253 +483,158 @@ impl EngineAdapter {
         change: PersonalCredentialChange,
     ) -> Result<()> {
         let claim = claims.stage(runtime.clone(), self.policy.operation_timeout, change)?;
-        let operation_id = claim.id;
-        let result = self
-            .call(runtime, move |client| {
-                Box::pin(async move {
-                    let confirmation = client
-                        .invoke(
-                            "chopin.credentials",
-                            serde_json::json!({}),
-                            "applyPersonalCredentialChange",
-                            Some(serde_json::json!({"operationId": operation_id})),
-                        )
-                        .await?;
-                    if confirmation.is_null() {
-                        Ok(())
-                    } else {
-                        Err(ProtocolError::InvalidFrame)
-                    }
-                })
-            })
-            .await
-            .map_err(model_settings_error);
+        let body = PersonalModelClaimRequest {
+            operation_id: claim.id.to_string(),
+        };
+        let result: Result<PersonalModelClaimResponse> = self
+            .post_json(runtime, "/engine/v1/models/personal/claim", &body)
+            .await;
         drop(claim);
-        result
-    }
-
-    /// Reads the execution owner's public subscription status, if the producer supports it.
-    pub async fn subscription_snapshot(&self, runtime: &Runtime) -> Result<Option<Value>> {
-        match self
-            .subscription_rpc(runtime, "subscriptionSnapshot", None)
-            .await
-        {
-            Ok(value) => {
-                self.store.verify_generation(runtime).await?;
-                Ok(Some(value))
-            }
-            Err(CallError::Protocol(ProtocolError::UnknownMember)) => Ok(None),
-            Err(error) if plugin_code(&error) == Some("credential_refused") => Ok(None),
-            Err(error) => Err(subscription_error(error)),
-        }
-    }
-
-    /// Starts, cancels, or disconnects an owner subscription without sending credentials.
-    pub async fn subscription_change(
-        &self,
-        runtime: &Runtime,
-        method: SubscriptionChange,
-    ) -> Result<()> {
-        let starts_attempt = matches!(&method, SubscriptionChange::Start { .. });
-        let (member, args) = match method {
-            SubscriptionChange::Start {
-                provider,
-                switch_account,
-            } => (
-                "startSubscriptionSignIn",
-                serde_json::json!({"provider": provider, "mode": if switch_account { "switch_account" } else { "connect" }}),
-            ),
-            SubscriptionChange::Cancel { attempt } => (
-                "cancelSubscriptionSignIn",
-                serde_json::json!({"attemptId": attempt}),
-            ),
-            SubscriptionChange::Disconnect {
-                provider,
-                expected_account_id,
-            } => (
-                "disconnectSubscription",
-                serde_json::json!({"provider": provider, "expectedAccountId": expected_account_id}),
-            ),
-        };
-        let response = self
-            .subscription_rpc(runtime, member, Some(args))
-            .await
-            .map_err(subscription_error)?;
-        let acknowledged = if starts_attempt {
-            response["attemptId"]
-                .as_str()
-                .is_some_and(|id| Uuid::parse_str(id).is_ok())
-        } else {
-            response.is_null()
-        };
-        if !acknowledged {
+        let response = result?;
+        if response.status != "applied" && response.status != "unchanged" {
             return Err(Error::Uncertain(
-                "the subscription operation was not acknowledged".into(),
+                "unexpected personal model claim status".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Installs or replaces a user-scoped MCP server via `PUT /engine/v1/mcp/{name}`.
+    pub async fn set_mcp_server(
+        &self,
+        runtime: &Runtime,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Result<()> {
+        let path = format!("/engine/v1/mcp/{}", encode_path_segment(name));
+        self.send_no_content(runtime, Method::PUT, &path, Some(config))
+            .await?;
         self.store.verify_generation(runtime).await
     }
 
-    /// Accepts a challenge only from the exact authenticated writer over the private callback.
-    pub async fn subscription_challenge(
-        &self,
-        runtime: &Runtime,
-        claims: &PersonalCredentialClaims,
-        attempt: Uuid,
-    ) -> Result<SubscriptionChallenge> {
-        let guard =
-            claims
-                .challenges
-                .reserve(runtime.clone(), attempt, self.policy.operation_timeout)?;
-        let response = self
-            .subscription_rpc(
-                runtime,
-                "deliverSubscriptionChallenge",
-                Some(serde_json::json!({"attemptId": attempt, "operationId": guard.id})),
-            )
-            .await
-            .map_err(subscription_error)?;
-        if !response.is_null() {
-            return Err(Error::Uncertain(
-                "the subscription challenge delivery was not acknowledged".into(),
-            ));
-        }
+    /// Removes a user-scoped MCP server via `DELETE /engine/v1/mcp/{name}`.
+    pub async fn remove_mcp_server(&self, runtime: &Runtime, name: &str) -> Result<()> {
+        let path = format!("/engine/v1/mcp/{}", encode_path_segment(name));
+        self.send_no_content::<Value>(runtime, Method::DELETE, &path, None)
+            .await?;
+        self.store.verify_generation(runtime).await
+    }
+
+    /// Reads the combined cloud RSI state from `GET /engine/v1/rsi/summary`.
+    pub async fn rsi_summary(&self, runtime: &Runtime) -> Result<RsiSummary> {
+        let summary: RsiSummary = self
+            .get_json(runtime, "/engine/v1/rsi/summary", &[])
+            .await?;
         self.store.verify_generation(runtime).await?;
-        guard.take()
+        Ok(summary)
     }
 
-    async fn subscription_rpc(
-        &self,
-        runtime: &Runtime,
-        member: &'static str,
-        args: Option<Value>,
-    ) -> std::result::Result<Value, CallError> {
-        self.call(runtime, move |client| {
-            Box::pin(async move {
-                client
-                    .invoke("chopin.subscriptions", serde_json::json!({}), member, args)
-                    .await
-            })
-        })
-        .await
-    }
-
-    /// Reads an authoritative history page without collecting or truncating the remaining history.
-    pub async fn entries(
-        &self,
-        runtime: &Runtime,
-        conversation_id: u64,
-        limit: std::num::NonZeroU64,
-        cursor: Option<Value>,
-        at_or_before: Option<u64>,
-    ) -> Result<TranscriptPage> {
-        self.call(runtime, |client| {
-            Box::pin(async move {
-                client
-                    .entries(conversation_id, limit.get(), cursor, at_or_before)
-                    .await
-            })
-        })
-        .await
-        .map_err(Error::from)
-    }
-
-    /// Reads the execution-owned improvement summary without changing its budget or scheduler.
+    /// Reads the cloud RSI standing summary.
     pub async fn loop_standing(&self, runtime: &Runtime) -> Result<LoopStanding> {
-        self.call(runtime, |client| Box::pin(client.loop_standing()))
-            .await
-            .map_err(Error::from)
+        self.rsi_summary(runtime)
+            .await?
+            .standing
+            .ok_or(Error::NotFound)
     }
 
-    /// Reads evaluated changes from the execution authority.
+    /// Reads adopted and archived RSI changes.
     pub async fn loop_changes(&self, runtime: &Runtime) -> Result<Vec<LoopChange>> {
-        self.call(runtime, |client| Box::pin(client.loop_changes()))
-            .await
-            .map_err(Error::from)
+        Ok(self.rsi_summary(runtime).await?.changes)
     }
 
-    /// Reads recurring corrections requiring an owner decision.
+    /// Reads recurring corrections awaiting owner policy.
     pub async fn loop_corrections(&self, runtime: &Runtime) -> Result<Vec<CorrectionKind>> {
-        self.call(runtime, |client| Box::pin(client.loop_corrections()))
-            .await
-            .map_err(Error::from)
+        Ok(self.rsi_summary(runtime).await?.corrections)
     }
 
-    /// Reads held evaluation candidates without approving or publishing them.
+    /// Reads held RSI candidates awaiting owner approval.
     pub async fn loop_held(&self, runtime: &Runtime) -> Result<Vec<HeldChange>> {
-        self.call(runtime, |client| Box::pin(client.loop_held()))
-            .await
-            .map_err(Error::from)
+        Ok(self.rsi_summary(runtime).await?.held)
     }
 
-    /// Reads actual improvement settings from the execution service.
+    /// Reads current cloud RSI settings.
     pub async fn loop_settings(&self, runtime: &Runtime) -> Result<LoopSettings> {
-        self.call(runtime, |client| Box::pin(client.loop_settings()))
-            .await
-            .map_err(Error::from)
+        self.rsi_summary(runtime)
+            .await?
+            .settings
+            .ok_or(Error::NotFound)
     }
 
-    /// Permits or rejects evaluation of a held improvement candidate.
-    pub async fn decide_loop_change(
+    /// Updates cloud RSI settings via `PUT /engine/v1/rsi/settings`.
+    pub async fn set_loop_settings(
         &self,
         runtime: &Runtime,
-        id: &str,
-        approve: bool,
-    ) -> Result<()> {
-        let id = id.to_owned();
-        self.call(runtime, move |client| {
-            Box::pin(async move { client.decide_loop_change(&id, approve).await })
-        })
-        .await
-        .map_err(Error::from)?;
-        self.store.verify_generation(runtime).await
+        patch: &LoopSettingsPatch,
+    ) -> Result<LoopSettings> {
+        let updated: LoopSettings = self
+            .send_json(runtime, Method::PUT, "/engine/v1/rsi/settings", Some(patch))
+            .await?;
+        self.store.verify_generation(runtime).await?;
+        Ok(updated)
     }
 
-    /// Archives a previously adopted improvement change.
+    /// Archives an adopted RSI change via `POST /engine/v1/rsi/changes/{id}/undo`.
     pub async fn undo_loop_change(&self, runtime: &Runtime, id: &str) -> Result<()> {
-        let id = id.to_owned();
-        self.call(runtime, move |client| {
-            Box::pin(async move { client.undo_loop_change(&id).await })
-        })
-        .await
-        .map_err(Error::from)?;
+        let path = format!("/engine/v1/rsi/changes/{}/undo", encode_path_segment(id));
+        self.send_no_content::<Value>(runtime, Method::POST, &path, None)
+            .await?;
         self.store.verify_generation(runtime).await
     }
 
-    /// Sets the owner's learning policy for one recurring correction kind.
+    /// Answers a recurring correction prompt via `POST /engine/v1/rsi/corrections/{key}/answer`.
     pub async fn answer_loop_correction(
         &self,
         runtime: &Runtime,
         key: &str,
         learn: bool,
     ) -> Result<()> {
-        let key = key.to_owned();
-        self.call(runtime, move |client| {
-            Box::pin(async move { client.answer_loop_correction(&key, learn).await })
-        })
-        .await
-        .map_err(Error::from)?;
+        let path = format!(
+            "/engine/v1/rsi/corrections/{}/answer",
+            encode_path_segment(key)
+        );
+        self.send_no_content(
+            runtime,
+            Method::POST,
+            &path,
+            Some(&json!({ "learn": learn })),
+        )
+        .await?;
         self.store.verify_generation(runtime).await
     }
 
-    /// Applies explicit improvement settings edits on the execution service.
-    pub async fn set_loop_settings(
+    /// Decides a held RSI candidate via `POST /engine/v1/rsi/held/{id}/decide`.
+    pub async fn decide_loop_change(
         &self,
         runtime: &Runtime,
-        patch: &LoopSettingsPatch,
-    ) -> Result<LoopSettings> {
-        let patch = patch.clone();
-        let settings = self
-            .call(runtime, move |client| {
-                Box::pin(async move { client.set_loop_settings(&patch).await })
-            })
-            .await
-            .map_err(Error::from)?;
-        self.store.verify_generation(runtime).await?;
-        Ok(settings)
+        id: &str,
+        approve: bool,
+    ) -> Result<()> {
+        let path = format!("/engine/v1/rsi/held/{}/decide", encode_path_segment(id));
+        self.send_no_content(
+            runtime,
+            Method::POST,
+            &path,
+            Some(&json!({ "approve": approve })),
+        )
+        .await?;
+        self.store.verify_generation(runtime).await
     }
 
-    /// Removes one exact writer's cached connection without affecting its replacement.
+    /// Requests one cloud RSI evolution round via `POST /engine/v1/rsi/evolve` (`202 Accepted`).
+    pub async fn trigger_rsi_evolve(&self, runtime: &Runtime) -> Result<RsiEvolveResult> {
+        let result: RsiEvolveResult = self
+            .send_json::<Value, RsiEvolveResult>(
+                runtime,
+                Method::POST,
+                "/engine/v1/rsi/evolve",
+                None,
+            )
+            .await?;
+        self.store.verify_generation(runtime).await?;
+        Ok(result)
+    }
+
+    /// Removes one exact writer's cached endpoint, cancels its preparation task, and stops SSE streams.
     pub async fn retire(&self, runtime: &Runtime) -> Result<()> {
         let task = {
             let mut preparations = self.preparations.lock().map_err(|_| pool_unavailable())?;
@@ -662,32 +653,18 @@ impl EngineAdapter {
             task.abort();
             let _cancelled = task.await;
         }
-        let connection = {
-            let mut connections = self.connections.lock().map_err(|_| pool_unavailable())?;
-            if connections
-                .get(&runtime.agent_id)
-                .is_some_and(|cached| cached.connection.runtime == *runtime)
-            {
-                connections
-                    .remove(&runtime.agent_id)
-                    .map(|cached| cached.connection)
-            } else {
-                None
-            }
-        };
-        if let Some(connection) = connection {
-            connection.active.send_replace(false);
-            let close = async {
-                connection.client.lock().await.take();
-            };
-            tokio::time::timeout(self.policy.operation_timeout, close)
-                .await
-                .map_err(|_| Error::Uncertain("engine connection is still draining".into()))?;
+        let mut endpoints = self.endpoints.lock().map_err(|_| pool_unavailable())?;
+        if endpoints
+            .get(&runtime.agent_id)
+            .is_some_and(|cached| cached.runtime == *runtime)
+            && let Some(removed) = endpoints.remove(&runtime.agent_id)
+        {
+            removed.active.send_replace(false);
         }
         Ok(())
     }
 
-    /// Stops new calls, drains admitted operations, and drops all remaining sockets.
+    /// Stops new calls, cancels preparations, waits for in-flight HTTP calls, and closes SSE streams.
     pub async fn shutdown(&self) -> Result<()> {
         self.accepting.store(false, Ordering::Release);
         let preparations = {
@@ -702,247 +679,202 @@ impl EngineAdapter {
             let _cancelled = task.await;
         }
         let _drained = self.calls.write().await;
-        let mut connections = self.connections.lock().map_err(|_| pool_unavailable())?;
-        for connection in connections.values() {
-            connection.connection.active.send_replace(false);
+        let mut endpoints = self.endpoints.lock().map_err(|_| pool_unavailable())?;
+        for cached in endpoints.values() {
+            cached.active.send_replace(false);
         }
-        connections.clear();
+        endpoints.clear();
         Ok(())
     }
 
-    fn connection(&self, runtime: &Runtime) -> Result<Arc<Connection>> {
+    async fn endpoint_and_watch(
+        &self,
+        runtime: &Runtime,
+    ) -> Result<(EngineEndpoint, watch::Receiver<bool>)> {
         self.reap_idle()?;
-        let mut connections = self.connections.lock().map_err(|_| pool_unavailable())?;
-        let cached = connections
-            .entry(runtime.agent_id)
-            .or_insert_with(|| CachedConnection {
-                last_used: Instant::now(),
-                connection: Arc::new(Connection {
-                    runtime: runtime.clone(),
-                    client: AsyncMutex::new(None),
-                    active: watch::channel(true).0,
-                }),
-            });
-        if cached.connection.runtime != *runtime {
-            cached.connection.active.send_replace(false);
-            cached.connection = Arc::new(Connection {
-                runtime: runtime.clone(),
-                client: AsyncMutex::new(None),
-                active: watch::channel(true).0,
-            });
+        if let Some(existing) = {
+            let mut endpoints = self.endpoints.lock().map_err(|_| pool_unavailable())?;
+            if let Some(cached) = endpoints.get_mut(&runtime.agent_id)
+                && cached.runtime == *runtime
+                && *cached.active.borrow()
+            {
+                cached.last_used = Instant::now();
+                Some((cached.endpoint.clone(), cached.active.subscribe()))
+            } else {
+                None
+            }
+        } {
+            return Ok(existing);
         }
-        cached.last_used = Instant::now();
-        Ok(cached.connection.clone())
+        let endpoint = self.connector.connect(runtime).await?;
+        if endpoint.launch_token.trim().is_empty() {
+            return Err(Error::Forbidden);
+        }
+        let mut endpoints = self.endpoints.lock().map_err(|_| pool_unavailable())?;
+        if let Some(previous) = endpoints.remove(&runtime.agent_id) {
+            previous.active.send_replace(false);
+        }
+        let (tx, rx) = watch::channel(true);
+        endpoints.insert(
+            runtime.agent_id,
+            CachedEndpoint {
+                runtime: runtime.clone(),
+                endpoint: endpoint.clone(),
+                active: tx,
+                last_used: Instant::now(),
+            },
+        );
+        Ok((endpoint, rx))
     }
 
-    /// Opens the execution-owned goal state with producer deltas merged by the shared protocol client.
-    pub async fn observe_goal(
+    async fn raw_request<B: Serialize>(
         &self,
         runtime: &Runtime,
-        goal_id: &str,
-    ) -> Result<EngineObservation> {
-        self.observe(runtime, |client| async move {
-            client.observe_goal(goal_id).await
-        })
-        .await
-    }
-
-    /// Opens the bounded live conversation state; older entries use the paged history method.
-    pub async fn observe_conversation(
-        &self,
-        runtime: &Runtime,
-        conversation_id: u64,
-    ) -> Result<EngineObservation> {
-        self.observe(runtime, |client| {
-            client.observe_conversation(conversation_id)
-        })
-        .await
-    }
-
-    async fn observe<F>(
-        &self,
-        runtime: &Runtime,
-        operation: impl FnOnce(ChordClient) -> F,
-    ) -> Result<EngineObservation>
-    where
-        F: Future<Output = chopin_protocol::Result<StateObserver>>,
-    {
-        let open = async {
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<Response> {
+        let operation = async {
             let _admitted = self.calls.read().await;
             if !self.accepting.load(Ordering::Acquire) {
                 return Err(Error::Uncertain("engine adapter is draining".into()));
             }
-            self.store.verify_execution(runtime).await?;
-            let connection = self.connection(runtime)?;
-            let client = self.connector.connect(runtime).await?;
-            self.store.verify_execution(runtime).await?;
-            let observer = operation(client)
+            self.store.verify_generation(runtime).await?;
+            let (endpoint, _) = self.endpoint_and_watch(runtime).await?;
+            self.store.verify_generation(runtime).await?;
+            let url = build_url(&endpoint.base_url, path, query)?;
+            let mut request = self
+                .http
+                .request(method, url)
+                .bearer_auth(endpoint.launch_token.as_str());
+            if let Some(payload) = body {
+                request = request.json(payload);
+            }
+            request
+                .send()
                 .await
-                .map_err(|_| Error::Uncertain("engine observation could not be opened".into()))?;
-            let observation = EngineObservation::new(
-                self.store.clone(),
-                connection,
-                observer,
-                self.policy.operation_timeout,
-            );
-            observation.verify().await?;
-            Ok(observation)
+                .map_err(|_| Error::Uncertain("engine HTTP request failed".into()))
         };
-        tokio::time::timeout(self.policy.operation_timeout, open)
+        tokio::time::timeout(self.policy.operation_timeout, operation)
             .await
-            .map_err(|_| Error::Uncertain("engine observation open deadline exceeded".into()))?
+            .map_err(|_| Error::Uncertain("engine operation deadline exceeded".into()))?
     }
 
-    async fn goal_call<T: Send>(
+    async fn get_json<T: DeserializeOwned>(
         &self,
         runtime: &Runtime,
-        goal_id: &str,
-        operation: impl for<'a> FnOnce(&'a mut ChordClient, String) -> RpcFuture<'a, T> + Send,
+        path: &str,
+        query: &[(&str, &str)],
     ) -> Result<T> {
-        let read = async {
-            let result = self
-                .call(runtime, |client| operation(client, goal_id.to_owned()))
-                .await;
-            if let Err(CallError::Protocol(ProtocolError::Method { member, error })) = &result
-                && member == "hold"
-                && error["code"] == "unavailable"
-            {
-                // The producer uses the original submission's request ID as the goal ID.
-                // An activation error alone cannot distinguish an absent goal from a failure.
-                let id = goal_id.to_owned();
-                let receipt = self
-                    .call(runtime, |client| {
-                        Box::pin(async move { client.request(&id).await })
-                    })
-                    .await
-                    .map_err(Error::from)?;
-                self.store.verify_generation(runtime).await?;
-                if receipt.is_none_or(|receipt| receipt.goal_id != goal_id) {
-                    return Err(Error::NotFound);
-                }
-            }
-            let value = result.map_err(goal_error)?;
-            self.store.verify_generation(runtime).await?;
-            Ok(value)
-        };
-        tokio::time::timeout(self.policy.operation_timeout, read)
+        let response = self
+            .raw_request::<Value>(runtime, Method::GET, path, query, None)
+            .await?;
+        let response = check_http_status(response).await?;
+        response
+            .json::<T>()
             .await
-            .map_err(|_| Error::Uncertain("goal read deadline exceeded".into()))?
+            .map_err(|_| Error::Uncertain("engine returned an unreadable JSON response".into()))
     }
 
-    async fn call<T: Send>(
+    async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
         runtime: &Runtime,
-        operation: impl for<'a> FnOnce(&'a mut ChordClient) -> RpcFuture<'a, T> + Send,
-    ) -> std::result::Result<T, CallError> {
-        let call = async {
-            let _admitted = self.calls.read().await;
-            if !self.accepting.load(Ordering::Acquire) {
-                return Err(CallError::Kernel(Error::Uncertain(
-                    "engine adapter is draining".into(),
-                )));
-            }
-            self.store.verify_generation(runtime).await?;
-            let connection = self.connection(runtime)?;
-            let mut cached = connection.client.lock().await;
-            self.store.verify_generation(runtime).await?;
-            // Moving the client out makes cancellation discard any partially consumed wire state.
-            let mut client = match cached.take() {
-                Some(client) => client,
-                None => self.connector.connect(runtime).await?,
-            };
-            self.store.verify_generation(runtime).await?;
-            let response = operation(&mut client).await?;
-            *cached = Some(client);
-            Ok(response)
-        };
-        tokio::time::timeout(self.policy.operation_timeout, call)
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.send_json(runtime, Method::POST, path, Some(body))
             .await
-            .map_err(|_| {
-                CallError::Kernel(Error::Uncertain(
-                    "engine operation deadline exceeded".into(),
-                ))
-            })?
+    }
+
+    async fn send_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        runtime: &Runtime,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
+        let response = self.raw_request(runtime, method, path, &[], body).await?;
+        let response = check_http_status(response).await?;
+        response
+            .json::<T>()
+            .await
+            .map_err(|_| Error::Uncertain("engine returned an unreadable JSON response".into()))
+    }
+
+    async fn send_no_content<B: Serialize>(
+        &self,
+        runtime: &Runtime,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<()> {
+        let response = self.raw_request(runtime, method, path, &[], body).await?;
+        let _ = check_http_status(response).await?;
+        Ok(())
     }
 }
 
-type RpcFuture<'a, T> =
-    Pin<Box<dyn Future<Output = std::result::Result<T, ProtocolError>> + Send + 'a>>;
-
-enum CallError {
-    Kernel(Error),
-    Protocol(ProtocolError),
-}
-
-impl From<Error> for CallError {
-    fn from(error: Error) -> Self {
-        Self::Kernel(error)
-    }
-}
-
-impl From<ProtocolError> for CallError {
-    fn from(error: ProtocolError) -> Self {
-        Self::Protocol(error)
-    }
-}
-
-impl From<CallError> for Error {
-    fn from(error: CallError) -> Self {
-        match error {
-            CallError::Kernel(error) => error,
-            CallError::Protocol(_) => {
-                Self::Uncertain("engine response could not be established".into())
-            }
+fn build_url(base: &str, path: &str, query: &[(&str, &str)]) -> Result<Url> {
+    let mut url = Url::parse(base)
+        .map_err(|_| Error::InvalidCommand("invalid engine endpoint URL".into()))?;
+    url.set_path(path);
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in query {
+            pairs.append_pair(key, value);
         }
     }
+    Ok(url)
 }
 
-fn model_settings_error(error: CallError) -> Error {
-    match plugin_code(&error) {
-        Some("forbidden") => Error::Forbidden,
-        Some("credential_refused") => {
-            Error::InvalidCommand("model credential operation was refused".into())
+async fn check_http_status(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let problem = response.json::<ApiProblem>().await.ok();
+    Err(map_http_error(status, problem, retry_after.as_deref()))
+}
+
+fn map_http_error(
+    status: StatusCode,
+    problem: Option<ApiProblem>,
+    retry_after: Option<&str>,
+) -> Error {
+    match status {
+        StatusCode::BAD_REQUEST => {
+            let msg = problem.map_or_else(|| "invalid engine request".to_owned(), |p| p.message);
+            Error::InvalidCommand(msg)
         }
-        _ => error.into(),
-    }
-}
-
-fn goal_error(error: CallError) -> Error {
-    match plugin_code(&error) {
-        Some("unknown_goal") => Error::NotFound,
-        Some("forbidden") => Error::Forbidden,
-        _ => error.into(),
-    }
-}
-
-fn subscription_error(error: CallError) -> Error {
-    match plugin_code(&error) {
-        Some("subscription_account_mismatch") => Error::RequestConflict,
-        _ => model_settings_error(error),
-    }
-}
-
-fn plugin_code(error: &CallError) -> Option<&str> {
-    match error {
-        CallError::Protocol(ProtocolError::Method { error: problem, .. })
-            if problem["kind"] == "plugin" =>
-        {
-            problem["code"].as_str()
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Forbidden,
+        StatusCode::NOT_FOUND => Error::NotFound,
+        StatusCode::CONFLICT => Error::RequestConflict,
+        StatusCode::SERVICE_UNAVAILABLE => {
+            let suffix = retry_after
+                .map(|v| format!(" (retry-after: {v}s)"))
+                .unwrap_or_default();
+            Error::Uncertain(format!("engine unavailable{suffix}"))
         }
-        _ => None,
+        _ => Error::Uncertain(format!("engine returned HTTP {}", status.as_u16())),
     }
 }
 
 fn pool_unavailable() -> Error {
-    Error::Uncertain("engine connection coordination is unavailable".into())
+    Error::Uncertain("engine endpoint coordination is unavailable".into())
 }
 
-fn command(value: &Value) -> Result<GoalCommand> {
+fn parse_command(value: &Value) -> Result<GoalCommand> {
     let command: GoalCommand = serde_json::from_value(value.clone())
         .map_err(|_| Error::InvalidCommand("execution command could not be decoded".into()))?;
     command
         .validate()
-        .map_err(|_| Error::InvalidCommand("execution command violates its contract".into()))?;
+        .map_err(|msg| Error::InvalidCommand(msg.into()))?;
     Ok(command)
 }
 
@@ -991,7 +923,7 @@ impl EngineBridge for EngineAdapter {
                 if preparing
                     .task
                     .as_ref()
-                    .is_some_and(|task| task.is_finished())
+                    .is_some_and(tokio::task::JoinHandle::is_finished)
                 {
                     preparations
                         .remove(&runtime.agent_id)
@@ -1000,18 +932,20 @@ impl EngineBridge for EngineAdapter {
                     None
                 }
             } else {
-                let connection = self.connection(runtime)?;
-                let task = tokio::spawn(prepare_connection(
-                    self.store.clone(),
-                    self.connector.clone(),
-                    connection,
-                    self.policy.operation_timeout,
-                    self.accepting.clone(),
-                    self.calls.clone(),
+                let store = self.store.clone();
+                let connector = self.connector.clone();
+                let http = self.http.clone();
+                let endpoints = self.endpoints.clone();
+                let timeout = self.policy.operation_timeout;
+                let accepting = self.accepting.clone();
+                let calls = self.calls.clone();
+                let rt = runtime.clone();
+                let task = tokio::spawn(prepare_endpoint(
+                    store, connector, http, endpoints, rt, timeout, accepting, calls,
                 ));
                 preparations.insert(
                     runtime.agent_id,
-                    PreparingConnection {
+                    PreparingEndpoint {
                         runtime: runtime.clone(),
                         task: Some(task),
                     },
@@ -1030,7 +964,7 @@ impl EngineBridge for EngineAdapter {
     }
 
     fn requirements(&self, value: &Value) -> Result<CommandRequirements> {
-        let authority = match command(value)? {
+        let authority = match parse_command(value)? {
             GoalCommand::Submit { .. } | GoalCommand::Input { grant: Some(_), .. } => {
                 RequiredAuthority::TaskGrant
             }
@@ -1049,19 +983,18 @@ impl EngineBridge for EngineAdapter {
         value: &Value,
         authorization: &CommandAuthorization,
     ) -> Result<CommandRequirements> {
-        authorize_command(&command(value)?, authorization)?;
+        authorize_command(&parse_command(value)?, authorization)?;
         self.requirements(value)
     }
 
     async fn request(&self, runtime: &Runtime, request_id: Uuid) -> Result<Option<Value>> {
         let expected_id = request_id.to_string();
-        let request_id = expected_id.clone();
-        let receipt = self
-            .call(runtime, |client| {
-                Box::pin(async move { client.request(&request_id).await })
-            })
-            .await
-            .map_err(Error::from)?;
+        let path = format!("/engine/v1/requests/{}", encode_path_segment(&expected_id));
+        let receipt = match self.get_json::<EngineReceipt>(runtime, &path, &[]).await {
+            Ok(receipt) => Some(receipt),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        };
         if receipt
             .as_ref()
             .is_some_and(|receipt| receipt.request_id != expected_id)
@@ -1077,49 +1010,61 @@ impl EngineBridge for EngineAdapter {
     }
 
     async fn execute(&self, dispatch: &Dispatch) -> Result<ExecutionResponse> {
-        let command = command(&dispatch.command)?;
+        let command = parse_command(&dispatch.command)?;
         authorize_command(&command, &dispatch.authorization)?;
         let envelope = EngineCommand::new(dispatch.request_id.to_string(), command);
         let response = self
-            .call(&dispatch.runtime, |client| {
-                Box::pin(async move { client.execute(&envelope).await })
-            })
-            .await;
-        let receipt = match response {
-            Ok(receipt) => receipt,
-            Err(CallError::Protocol(error)) => {
-                if let Some(rejection) = error.command_rejection() {
-                    return Ok(ExecutionResponse::Rejected(ApiProblem {
-                        code: rejection.as_str().into(),
-                        message: "Execution service rejected this command".into(),
-                    }));
-                }
-                return Err(Error::from(CallError::Protocol(error)));
+            .raw_request(
+                &dispatch.runtime,
+                Method::POST,
+                "/engine/v1/commands",
+                &[],
+                Some(&envelope),
+            )
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            let receipt: EngineReceipt = response
+                .json()
+                .await
+                .map_err(|_| Error::Uncertain("engine returned an invalid receipt".into()))?;
+            if receipt.request_id != dispatch.request_id.to_string() {
+                return Err(Error::Uncertain(
+                    "engine receipt names a different request".into(),
+                ));
             }
-            Err(error) => return Err(Error::from(error)),
-        };
-        if receipt.request_id != dispatch.request_id.to_string() {
-            return Err(Error::Uncertain(
-                "engine receipt names a different request".into(),
-            ));
+            return Ok(ExecutionResponse::Accepted(serde_json::to_value(receipt)?));
         }
-        Ok(ExecutionResponse::Accepted(serde_json::to_value(receipt)?))
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let problem = response.json::<ApiProblem>().await.ok();
+        match status {
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::CONFLICT => {
+                Ok(ExecutionResponse::Rejected(problem.unwrap_or_else(|| {
+                    ApiProblem {
+                        code: match status {
+                            StatusCode::BAD_REQUEST => "invalid_command",
+                            StatusCode::FORBIDDEN => "forbidden",
+                            _ => "conflict",
+                        }
+                        .into(),
+                        message: "Execution service rejected this command".into(),
+                    }
+                })))
+            }
+            _ => Err(map_http_error(status, problem, retry_after.as_deref())),
+        }
     }
 
     async fn wake(&self, runtime: &Runtime) -> Result<Wake> {
-        let wake = self
-            .call(runtime, |client| Box::pin(client.wake()))
-            .await
-            .map_err(Error::from)?;
+        let wake: EngineWake = self.get_json(runtime, "/engine/v1/wake", &[]).await?;
         let at = wake
             .at
-            .map(|at| {
-                if !at.is_finite() || at.fract() != 0.0 || at.abs() > ((1u64 << 53) - 1) as f64 {
-                    return Err(Error::Uncertain(
-                        "engine wake timestamp is not an exact integer".into(),
-                    ));
-                }
-                Timestamp::from_millisecond(at as i64)
+            .map(|ms| {
+                Timestamp::from_millisecond(ms)
                     .map_err(|_| Error::Uncertain("engine wake timestamp is out of range".into()))
             })
             .transpose()?;
@@ -1130,10 +1075,8 @@ impl EngineBridge for EngineAdapter {
     }
 
     async fn resume(&self, runtime: &Runtime) -> Result<()> {
-        self.call(runtime, |client| Box::pin(client.resume()))
+        self.send_no_content::<Value>(runtime, Method::POST, "/engine/v1/resume", None)
             .await
-            .map_err(Error::from)?;
-        Ok(())
     }
 
     async fn snapshot(&self, runtime: &Runtime, goal_id: &str) -> Result<Value> {
@@ -1142,10 +1085,13 @@ impl EngineBridge for EngineAdapter {
     }
 }
 
-async fn prepare_connection(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_endpoint(
     store: Store,
     connector: Arc<dyn EngineConnector>,
-    connection: Arc<Connection>,
+    http: HttpClient,
+    endpoints: Arc<Mutex<HashMap<Uuid, CachedEndpoint>>>,
+    runtime: Runtime,
     timeout: Duration,
     accepting: Arc<AtomicBool>,
     calls: Arc<RwLock<()>>,
@@ -1155,14 +1101,42 @@ async fn prepare_connection(
         if !accepting.load(Ordering::Acquire) {
             return Err(Error::Uncertain("engine adapter is draining".into()));
         }
-        store.verify_writer(&connection.runtime).await?;
-        let mut cached = connection.client.lock().await;
-        let client = match cached.take() {
-            Some(client) => client,
-            None => connector.connect(&connection.runtime).await?,
-        };
-        store.verify_writer(&connection.runtime).await?;
-        *cached = Some(client);
+        store.verify_writer(&runtime).await?;
+        let endpoint = connector.connect(&runtime).await?;
+        if endpoint.launch_token.trim().is_empty() {
+            return Err(Error::Forbidden);
+        }
+        store.verify_writer(&runtime).await?;
+        let url = build_url(&endpoint.base_url, "/engine/v1/health", &[])?;
+        let response = http
+            .request(Method::GET, url)
+            .bearer_auth(endpoint.launch_token.as_str())
+            .send()
+            .await
+            .map_err(|_| Error::Uncertain("engine HTTP health check failed".into()))?;
+        let response = check_http_status(response).await?;
+        let health: EngineHealth = response
+            .json()
+            .await
+            .map_err(|_| Error::Uncertain("engine returned an unreadable health reply".into()))?;
+        if !health.ok || health.owner != runtime.engine_owner {
+            return Err(Error::Forbidden);
+        }
+        store.verify_writer(&runtime).await?;
+        let mut map = endpoints.lock().map_err(|_| pool_unavailable())?;
+        if let Some(previous) = map.remove(&runtime.agent_id) {
+            previous.active.send_replace(false);
+        }
+        let (tx, _) = watch::channel(true);
+        map.insert(
+            runtime.agent_id,
+            CachedEndpoint {
+                runtime,
+                endpoint,
+                active: tx,
+                last_used: Instant::now(),
+            },
+        );
         Ok(())
     })
     .await

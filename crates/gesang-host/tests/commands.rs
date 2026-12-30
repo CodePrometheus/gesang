@@ -1,7 +1,7 @@
 //! Command gateway admission with real credential and coordination transactions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{collections::BTreeSet, num::NonZeroUsize, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -10,7 +10,6 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use chopin_protocol::ChordClient;
 use gesang_api::{CapabilityScope, CommandReceipt, DeliveryState, GrantSelection, PermissionMode};
 use gesang_core::{
     CoordinationTransaction, Error, InstanceObservation, InstanceProvider, Kernel, PayloadKey,
@@ -18,13 +17,12 @@ use gesang_core::{
 };
 use gesang_host::{
     CommandGateway, CommandGatewayPolicy, EngineAdapter, EngineConnectionPolicy, EngineConnector,
-    observe_command_scope, submit_command_scope,
+    EngineEndpoint, observe_command_scope, submit_command_scope,
 };
 use gesang_plugins::PrincipalId;
 use gesang_services::{Caller, Credential, CredentialGrant, ServiceAccess};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -35,7 +33,7 @@ struct Offline;
 
 #[async_trait]
 impl EngineConnector for Offline {
-    async fn connect(&self, _: &Runtime) -> gesang_core::Result<ChordClient> {
+    async fn connect(&self, _: &Runtime) -> gesang_core::Result<EngineEndpoint> {
         Err(Error::RuntimeNotReady)
     }
 }
@@ -77,7 +75,20 @@ impl CommandGatewayPolicy for RevokingPolicy {
         caller: &Caller,
         scope: &CapabilityScope,
     ) -> gesang_core::Result<()> {
-        self.0.revoke(caller.authorization().id).await.unwrap();
+        // Simulate a revocation that committed after outer bearer authentication and before
+        // admission recheck, without opening a second SQLite writer inside this transaction.
+        let CoordinationTransaction::Sqlite(inner) = tx else {
+            return Err(Error::StorageBackend);
+        };
+        sqlx::query(
+            "UPDATE gesang_service_credentials \
+             SET revoked_at = (CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) \
+             WHERE id = $1",
+        )
+        .bind(caller.authorization().id)
+        .execute(&mut ***inner)
+        .await
+        .unwrap();
         CommandGatewayPolicy::authorize(&self.0, tx, caller, scope).await
     }
 }
@@ -140,27 +151,14 @@ async fn read_receipt(response: Response) -> CommandReceipt {
 }
 
 #[tokio::test]
-#[ignore = "requires a dedicated PostgreSQL database with schema creation permission"]
+#[ignore = "requires a real isolated transactional database"]
 async fn command_route_preserves_the_original_receipt() {
-    use sqlx::Executor as _;
-
-    let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("dedicated database required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    let dir = std::env::temp_dir().join(format!("gesang-commands-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("platform.sqlite");
+    let store = Store::open_sqlite(&db_path, PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    bootstrap.close().await;
-    let db_options = PgConnectOptions::from_str(&url)
-        .unwrap()
-        .options([("search_path", schema.as_str())]);
-    let pool = PgPoolOptions::new()
-        .connect_with(db_options.clone())
-        .await
-        .unwrap();
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
     let fixture = gateway_fixture::configure(&store).await;
     let credentials = fixture.credentials.clone();
     let binding = fixture.binding;
@@ -319,11 +317,10 @@ async fn command_route_preserves_the_original_receipt() {
         StatusCode::NOT_FOUND
     );
 
-    let reopened = PgPoolOptions::new().connect_with(db_options).await.unwrap();
-    let reopened = router(
-        Store::new(reopened, PayloadKey::new([42; 32])),
-        Arc::new(credentials),
-    );
+    let reopened = Store::open_sqlite(&db_path, PayloadKey::new([42; 32]))
+        .await
+        .unwrap();
+    let reopened = router(reopened, Arc::new(credentials));
     let found = call(&reopened, &request_path, Some(&bearer), None).await;
     assert_eq!(found.status(), StatusCode::OK);
     assert_eq!(read_receipt(found).await, original);

@@ -6,33 +6,15 @@ use gesang_core::{PayloadKey, Store, VerifiedIdentity};
 use gesang_plugins::{Authority, BindingScope, PrincipalId, ResourceScope};
 use gesang_services::{Caller, Credential, CredentialGrant, Error, ServiceAccess};
 use jiff::{SignedDuration, Timestamp};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use std::{collections::BTreeSet, str::FromStr};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 async fn store() -> Store {
-    let url =
-        std::env::var("GESANG_TEST_DATABASE_URL").expect("dedicated integration database required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    let dir = std::env::temp_dir().join(format!("gesang-access-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    bootstrap.close().await;
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
     ServiceAccess::new(store.clone()).migrate().await.unwrap();
     store
 }
@@ -73,7 +55,8 @@ async fn bearer_authentication() {
     assert_eq!(caller.authority().capabilities(), &grant.scopes);
     assert_eq!(format!("{secret:?}"), "Credential([redacted])");
     let stored = sqlx::query_scalar::<_, String>(
-        "SELECT row_to_json(c)::text FROM gesang_service_credentials c WHERE id=$1",
+        "SELECT json_object('id', hex(id), 'token_hash', hex(token_hash), 'binding', binding, 'principal', principal, 'scopes', scopes) \
+         FROM gesang_service_credentials WHERE id=$1",
     )
     .bind(reference.id)
     .fetch_one(store.pool())
@@ -258,22 +241,35 @@ async fn revocation_order() {
     let (reference, secret) = access.issue(&grant()).await.unwrap();
     let caller = access.authenticate(&secret).await.unwrap();
     let mut tx = store.begin().await.unwrap();
-    let holder = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
     access
         .authorize_in(&mut tx, &caller, &scope("create"))
         .await
         .unwrap();
+    let contender_opts = store
+        .pool()
+        .connect_options()
+        .as_ref()
+        .clone()
+        .busy_timeout(std::time::Duration::ZERO);
+    let contender_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(contender_opts)
+        .await
+        .unwrap();
+    let blocked = contender_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().unwrap().code().as_deref(),
+        Some("5")
+    );
+    contender_pool.close().await;
     let revoker = access.clone();
     let mut revoke = tokio::spawn(async move { revoker.revoke(reference.id).await });
-    loop {
-        tokio::select! {
-            result=&mut revoke=>panic!("revocation escaped the admission lock: {result:?}"),
-            blocked=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
-                .bind(holder).fetch_one(store.pool())=>if blocked.unwrap() {break;},
-        }
+    tokio::select! {
+        result = &mut revoke => panic!("revocation escaped the admission lock: {result:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
     }
     tx.commit().await.unwrap();
     revoke.await.unwrap().unwrap();
@@ -299,7 +295,8 @@ async fn credential_expiry() {
     grant.expires_at = Timestamp::now() + SignedDuration::from_secs(1);
     let (reference, secret) = access.issue(&grant).await.unwrap();
     while !sqlx::query_scalar::<_, bool>(
-        "SELECT expires_at<=clock_timestamp() FROM gesang_service_credentials WHERE id=$1",
+        "SELECT expires_at <= (CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) \
+         FROM gesang_service_credentials WHERE id=$1",
     )
     .bind(reference.id)
     .fetch_one(store.pool())

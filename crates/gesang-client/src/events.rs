@@ -1,9 +1,10 @@
-//! Server-Sent Events (SSE) client stream with `Last-Event-ID` cursor tracking.
+//! Server-Sent Events (SSE) client stream supporting `<bootId>:<seq>` cursors and `reset`.
 
 use std::collections::VecDeque;
 
-use gesang_api::AgentEvent;
+use gesang_api::{AgentEvent, AgentEventKind};
 use reqwest::{Method, Response, header};
+use serde_json::Value;
 
 use crate::{
     Client, ClientError,
@@ -14,13 +15,14 @@ use crate::{
 pub struct EventStream {
     response: Response,
     parser: SseLineParser,
-    last_event_id: Option<u64>,
+    last_event_id: Option<String>,
 }
 
 struct SseLineParser {
     buffer: Vec<u8>,
     pending: VecDeque<AgentEvent>,
     current_id: Option<String>,
+    current_event: Option<String>,
     current_data: Vec<String>,
 }
 
@@ -33,17 +35,23 @@ impl std::fmt::Debug for EventStream {
 }
 
 impl EventStream {
-    /// Returns the most recent SSE event sequence ID received on this stream.
+    /// Returns the most recent opaque SSE event cursor (`<bootId>:<seq>` or numeric string).
     #[must_use]
-    pub fn last_event_id(&self) -> Option<u64> {
-        self.last_event_id
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
     }
 
     /// Reads the next [`AgentEvent`] from the SSE stream, or `None` when the stream closes.
     pub async fn next(&mut self) -> Result<Option<AgentEvent>, ClientError> {
         loop {
             if let Some(event) = self.parser.pop_event() {
-                self.last_event_id = Some(event.id);
+                if event.kind == AgentEventKind::Reset {
+                    self.last_event_id = None;
+                } else if let Some(cursor) = event.event_id.clone() {
+                    self.last_event_id = Some(cursor);
+                } else if event.id > 0 {
+                    self.last_event_id = Some(event.id.to_string());
+                }
                 return Ok(Some(event));
             }
             let Some(chunk) = self
@@ -54,7 +62,13 @@ impl EventStream {
             else {
                 self.parser.finish()?;
                 if let Some(event) = self.parser.pop_event() {
-                    self.last_event_id = Some(event.id);
+                    if event.kind == AgentEventKind::Reset {
+                        self.last_event_id = None;
+                    } else if let Some(cursor) = event.event_id.clone() {
+                        self.last_event_id = Some(cursor);
+                    } else if event.id > 0 {
+                        self.last_event_id = Some(event.id.to_string());
+                    }
                     return Ok(Some(event));
                 }
                 return Ok(None);
@@ -70,6 +84,7 @@ impl SseLineParser {
             buffer: Vec::new(),
             pending: VecDeque::new(),
             current_id: None,
+            current_event: None,
             current_data: Vec::new(),
         }
     }
@@ -130,6 +145,9 @@ impl SseLineParser {
             "id" if !value.contains('\0') => {
                 self.current_id = Some(value.to_owned());
             }
+            "event" => {
+                self.current_event = Some(value.to_owned());
+            }
             "data" => {
                 self.current_data.push(value.to_owned());
             }
@@ -140,18 +158,110 @@ impl SseLineParser {
 
     fn dispatch_event(&mut self) -> Result<(), ClientError> {
         let id_hint = self.current_id.take();
+        let event_hint = self.current_event.take();
         if self.current_data.is_empty() {
             return Ok(());
         }
         let payload = self.current_data.join("\n");
         self.current_data.clear();
-        let mut event: AgentEvent =
-            serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
-        if let Some(id_str) = id_hint
-            && let Ok(parsed) = id_str.trim().parse::<u64>()
-        {
-            event.id = parsed;
-        }
+
+        let event = match event_hint.as_deref() {
+            Some("goal.updated") => {
+                let data: Value =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                AgentEvent {
+                    id: 0,
+                    event_id: id_hint,
+                    kind: AgentEventKind::GoalUpdated,
+                    goal_id: data
+                        .get("goalId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    conversation_id: data.get("conversationId").and_then(Value::as_u64),
+                    revision: None,
+                    state: None,
+                    changed_paths: None,
+                    retired_members: Vec::new(),
+                    data: Some(data),
+                }
+            }
+            Some("conversation.live") => {
+                let data: Value =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                AgentEvent {
+                    id: 0,
+                    event_id: id_hint,
+                    kind: AgentEventKind::ConversationLive,
+                    goal_id: None,
+                    conversation_id: data.get("conversationId").and_then(Value::as_u64),
+                    revision: None,
+                    state: None,
+                    changed_paths: None,
+                    retired_members: Vec::new(),
+                    data: Some(data),
+                }
+            }
+            Some("conversation.entry") => {
+                let data: Value =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                AgentEvent {
+                    id: 0,
+                    event_id: id_hint,
+                    kind: AgentEventKind::ConversationEntry,
+                    goal_id: None,
+                    conversation_id: data.get("conversationId").and_then(Value::as_u64),
+                    revision: None,
+                    state: None,
+                    changed_paths: None,
+                    retired_members: Vec::new(),
+                    data: Some(data),
+                }
+            }
+            Some("rsi.updated") => {
+                let data: Value =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                AgentEvent {
+                    id: 0,
+                    event_id: id_hint,
+                    kind: AgentEventKind::RsiUpdated,
+                    goal_id: None,
+                    conversation_id: None,
+                    revision: None,
+                    state: None,
+                    changed_paths: None,
+                    retired_members: Vec::new(),
+                    data: Some(data),
+                }
+            }
+            Some("reset") => {
+                let data: Value =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                AgentEvent {
+                    id: 0,
+                    event_id: None,
+                    kind: AgentEventKind::Reset,
+                    goal_id: None,
+                    conversation_id: None,
+                    revision: None,
+                    state: None,
+                    changed_paths: None,
+                    retired_members: Vec::new(),
+                    data: Some(data),
+                }
+            }
+            _ => {
+                let mut event: AgentEvent =
+                    serde_json::from_str(&payload).map_err(|_| ClientError::InvalidResponse)?;
+                if let Some(id_str) = id_hint {
+                    if let Ok(parsed) = id_str.trim().parse::<u64>() {
+                        event.id = parsed;
+                    } else {
+                        event.event_id = Some(id_str);
+                    }
+                }
+                event
+            }
+        };
         self.pending.push_back(event);
         Ok(())
     }
@@ -162,7 +272,7 @@ impl Client {
     pub async fn events(
         &self,
         agent_id: &str,
-        last_event_id: Option<u64>,
+        last_event_id: Option<&str>,
         goal_id: Option<&str>,
         conversation_id: Option<u64>,
     ) -> Result<EventStream, ClientError> {
@@ -181,7 +291,7 @@ impl Client {
             .request(Method::GET, url)
             .header(header::ACCEPT, "text/event-stream");
         if let Some(cursor) = last_event_id {
-            request = request.header("Last-Event-ID", cursor.to_string());
+            request = request.header("Last-Event-ID", cursor);
         }
         let response = request
             .send()
@@ -191,7 +301,7 @@ impl Client {
         Ok(EventStream {
             response,
             parser: SseLineParser::new(),
-            last_event_id,
+            last_event_id: last_event_id.map(ToOwned::to_owned),
         })
     }
 }
@@ -205,7 +315,6 @@ mod tests {
     fn parser_handles_split_multibyte_utf8_and_crlf_chunks() {
         let mut parser = SseLineParser::new();
         let frame = b"id: 7\r\nevent: update\r\ndata: {\"id\":7,\"kind\":\"update\",\"changedPaths\":{\"note\":\"\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80\"}}\r\n\r\n";
-        // Split right inside a 3-byte UTF-8 sequence.
         let split_at = frame
             .windows(2)
             .position(|pair| pair == [0xE4, 0xB8])
@@ -220,5 +329,26 @@ mod tests {
             event.changed_paths.unwrap()["note"],
             serde_json::json!("\u{4e2d}\u{6587}\u{1f680}")
         );
+    }
+
+    #[test]
+    fn parser_handles_engine_thin_bridge_events_and_reset() {
+        let mut parser = SseLineParser::new();
+        parser
+            .push_chunk(
+                b": keepalive\n\n\
+id: boot-a:3\n\
+event: rsi.updated\n\
+data: {\"version\":2}\n\n\
+event: reset\n\
+data: {\"reason\":\"cursor_expired\",\"bootId\":\"boot-b\"}\n\n",
+            )
+            .unwrap();
+        let first = parser.pop_event().unwrap();
+        assert_eq!(first.kind, AgentEventKind::RsiUpdated);
+        assert_eq!(first.event_id.as_deref(), Some("boot-a:3"));
+        let second = parser.pop_event().unwrap();
+        assert_eq!(second.kind, AgentEventKind::Reset);
+        assert_eq!(second.event_id, None);
     }
 }

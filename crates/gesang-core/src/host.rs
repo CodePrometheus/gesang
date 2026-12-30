@@ -194,6 +194,8 @@ pub struct Dispatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum IsolationLevel {
+    /// Unsandboxed host OS process separation (per-user directories and credentials, no OS namespace sandbox).
+    HostProcess,
     /// Operating-system process and namespace isolation (for example `bwrap` or standard containers).
     ProcessNamespace,
     /// User-space kernel sandbox boundary (for example gVisor).
@@ -205,6 +207,7 @@ pub enum IsolationLevel {
 impl IsolationLevel {
     fn as_str(self) -> &'static str {
         match self {
+            Self::HostProcess => "hostProcess",
             Self::ProcessNamespace => "processNamespace",
             Self::UserSpaceKernel => "userSpaceKernel",
             Self::HardwareMicroVm => "hardwareMicroVm",

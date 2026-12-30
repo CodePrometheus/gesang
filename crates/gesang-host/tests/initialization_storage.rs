@@ -1,7 +1,7 @@
 //! Actual native initialization and reconciliation through shared HTTP custody and transactional storage.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{num::NonZeroUsize, str::FromStr, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -14,10 +14,6 @@ use gesang_core::{
 use gesang_host::{ControlKey, ControlPlane, ControlPolicy, ExecutionAction};
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tokio::{net::TcpListener, process::Command, sync::oneshot, time::timeout};
 use uuid::Uuid;
 
@@ -78,8 +74,6 @@ async fn closed_store_interruption() {
 }
 
 async fn verify_initialization(scenario: &str) {
-    let url =
-        std::env::var("GESANG_TEST_DATABASE_URL").expect("isolated integration database required");
     let probe = std::env::var("GESANG_TEST_INITIALIZATION_PROBE")
         .expect("built initializer probe required");
     let native = std::env::var("CHOPIN_STORAGE_NATIVE").expect("compiled native module required");
@@ -88,24 +82,11 @@ async fn verify_initialization(scenario: &str) {
         .parse()
         .unwrap();
     assert!(milliseconds > 0);
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    let dir = std::env::temp_dir().join(format!("gesang-init-storage-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    bootstrap.close().await;
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
     let owner = store
         .bind_owner(&VerifiedIdentity {
             issuer: "native-initialization".into(),

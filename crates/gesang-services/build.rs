@@ -1,6 +1,5 @@
-//! Tracks schema changes and explicit database-validation runs.
+//! Tracks schema changes for reproducible builds.
 
 fn main() {
-    println!("cargo::rerun-if-changed=migrations");
-    println!("cargo::rerun-if-env-changed=GESANG_SQL_CHECK");
+    println!("cargo::rerun-if-changed=migrations-sqlite");
 }

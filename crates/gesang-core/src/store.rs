@@ -1,6 +1,21 @@
+mod auth;
 pub(crate) mod database;
+mod lineage;
+mod memory;
+mod multi_host;
 mod triggers;
 
+pub use auth::{
+    AuthorizePkceRequest, DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_AUTH_CODE_TTL, DEFAULT_INVITE_TTL,
+    DEFAULT_REFRESH_TOKEN_TTL, DeviceSession, ExchangeAuthCodeRequest, IssuedDeviceTokens,
+    IssuedInvite, RegisteredPushTarget, compute_pkce_s256,
+};
+pub use memory::SettledDecisionForRsi;
+pub use multi_host::{
+    AuthenticatedNode, CreateNodeCommandResult, DEFAULT_NODE_ENROLLMENT_TTL, EnrolledNode,
+    IssuedNodeEnrollment, MAX_NODE_ENROLLMENT_TTL, NodeCommandRecord, OpenDecisionOutcome,
+    SessionSyncResult, SessionSyncTransition, SettleDecisionRequest,
+};
 pub use triggers::ScheduleFire;
 
 use std::{path::Path, sync::Arc};
@@ -12,10 +27,10 @@ use gesang_api::{
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use database::{Database, Row, Statement, query, query_scalar, statement};
+use database::{Database, Row, query, query_scalar, statement};
 
 pub use database::CoordinationTransaction;
 
@@ -73,17 +88,17 @@ pub struct WakeClaim {
 }
 
 impl Store {
-    /// Starts a short host transaction with synchronous commit enforced locally.
+    /// Starts a short immediate write transaction on the coordination database.
     /// Service adapters may join their own records to kernel authorization checks;
     /// they must not query private kernel tables or hold the transaction across network calls.
-    pub async fn begin(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
-        database::begin_postgres(self.postgres_pool().ok_or(Error::StorageBackend)?).await
+    pub async fn begin(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        self.database.begin_immediate().await
     }
 
-    /// Uses a host-configured connection pool and protected payload encryption key.
-    pub fn new(pool: PgPool, key: PayloadKey) -> Self {
+    /// Uses a host-configured SQLite connection pool and protected payload encryption key.
+    pub fn new(pool: SqlitePool, key: PayloadKey) -> Self {
         Self {
-            database: Database::Postgres(pool),
+            database: Database::new(pool),
             key: Arc::new(key),
         }
     }
@@ -101,34 +116,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Exposes the pool for PostgreSQL-only host adapters.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the store was constructed for another backend. Adapters accepting
-    /// both backends should use the explicit pool accessors.
-    pub fn pool(&self) -> &PgPool {
-        #[expect(
-            clippy::expect_used,
-            reason = "legacy accessor for PostgreSQL-only host adapters"
-        )]
-        self.postgres_pool().expect("PostgreSQL store required")
-    }
-
-    /// Returns the host-configured PostgreSQL pool when this store uses it.
-    pub fn postgres_pool(&self) -> Option<&PgPool> {
-        match &self.database {
-            Database::Postgres(pool) => Some(pool),
-            Database::Sqlite(_) => None,
-        }
-    }
-
-    /// Returns the coordination file's pool for host-owned metadata in the same database.
-    pub fn sqlite_pool(&self) -> Option<&SqlitePool> {
-        match &self.database {
-            Database::Postgres(_) => None,
-            Database::Sqlite(pool) => Some(pool),
-        }
+    /// Exposes the coordination file's pool for host-owned metadata in the same database.
+    pub fn pool(&self) -> &SqlitePool {
+        self.database.pool()
     }
 
     /// Checks required durability settings and applies immutable embedded migrations.
@@ -282,16 +272,10 @@ impl Store {
         }
         let bound = query_scalar::<Uuid>(
             connection.executor(),
-            Statement::new(
-                "INSERT INTO gesang_workspace_resources(resource_key,agent_id) \
-             SELECT key,$1 FROM jsonb_array_elements_text($2) AS keys(key) ORDER BY key \
-             ON CONFLICT(resource_key) DO UPDATE SET agent_id=EXCLUDED.agent_id \
-             WHERE gesang_workspace_resources.agent_id=EXCLUDED.agent_id RETURNING agent_id",
-                "INSERT INTO gesang_workspace_resources(resource_key,agent_id) \
+            "INSERT INTO gesang_workspace_resources(resource_key,agent_id) \
              SELECT value,$1 FROM json_each($2) WHERE true ORDER BY value \
              ON CONFLICT(resource_key) DO UPDATE SET agent_id=EXCLUDED.agent_id \
              WHERE gesang_workspace_resources.agent_id=EXCLUDED.agent_id RETURNING agent_id",
-            ),
         )
         .bind(agent_id)
         .bind(serde_json::to_value(&keys)?)
@@ -355,18 +339,31 @@ impl Store {
         .await?
         .ok_or(Error::NotFound)?;
         let agent = read_agent(&row)?;
-        let grant =
-            query(self.database.executor(), "SELECT * FROM gesang_grants WHERE agent_id=$1 AND purpose='task' AND revoked_at IS NULL")
-    .bind(agent.id)
-    .fetch_optional()
-                .await?
-                .as_ref()
-                .map(read_grant)
-                .transpose()?;
+        let grant = query(
+            self.database.executor(),
+            "SELECT * FROM gesang_grants WHERE agent_id=$1 AND purpose='task' AND revoked_at IS NULL",
+        )
+        .bind(agent.id)
+        .fetch_optional()
+        .await?
+        .as_ref()
+        .map(read_grant)
+        .transpose()?;
+        let improvement_grant = query(
+            self.database.executor(),
+            "SELECT * FROM gesang_grants WHERE agent_id=$1 AND purpose='improvement' AND revoked_at IS NULL",
+        )
+        .bind(agent.id)
+        .fetch_optional()
+        .await?
+        .as_ref()
+        .map(read_grant)
+        .transpose()?;
         Ok(SessionSnapshot {
             owner_id: owner.id,
             agent,
             grant,
+            improvement_grant,
         })
     }
 
@@ -452,6 +449,71 @@ impl Store {
         Ok(())
     }
 
+    /// Idempotently revokes a delegation only when it matches the specified purpose.
+    pub async fn revoke_grant_for(
+        &self,
+        owner: &Owner,
+        agent_id: Uuid,
+        grant_id: Uuid,
+        purpose: GrantPurpose,
+    ) -> Result<()> {
+        let mut tx = self.database.begin().await?;
+        query_scalar::<Uuid>(
+            tx.executor(),
+            statement!(
+                "SELECT id FROM gesang_agents WHERE id=$1 AND owner_id=$2",
+                [" FOR UPDATE", ""]
+            ),
+        )
+        .bind(agent_id)
+        .bind(owner.id)
+        .fetch_optional()
+        .await?
+        .ok_or(Error::NotFound)?;
+        let count = query(
+            tx.executor(),
+            statement!(
+                "UPDATE gesang_grants SET revoked_at=COALESCE(revoked_at,",
+                clock,
+                "),version=CASE WHEN revoked_at IS NULL THEN version+1 ELSE version END WHERE id=$1 AND agent_id=$2 AND purpose=$3"
+            ),
+        )
+        .bind(grant_id)
+        .bind(agent_id)
+        .bind(purpose_str(purpose))
+        .execute()
+        .await?;
+        if count == 0 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Authorizes the agent's currently active unrevoked grant for `purpose` without fallback.
+    pub async fn authorize_runtime_active_for(
+        &self,
+        runtime: &Runtime,
+        purpose: GrantPurpose,
+        scopes: &[CapabilityScope],
+    ) -> Result<Grant> {
+        let mut tx = self.database.begin_read().await?;
+        crate::anchor::verify_writer(&mut tx.coordination(), runtime).await?;
+        let row = query(
+            tx.executor(),
+            "SELECT * FROM gesang_grants WHERE agent_id=$1 AND purpose=$2 AND revoked_at IS NULL",
+        )
+        .bind(runtime.agent_id)
+        .bind(purpose_str(purpose))
+        .fetch_optional()
+        .await?
+        .ok_or(Error::Forbidden)?;
+        let grant = read_grant(&row)?;
+        check_scopes(&grant, scopes)?;
+        tx.commit().await?;
+        Ok(grant)
+    }
+
     /// Checks a current delegation and exact scopes; host resource policy remains mandatory.
     pub async fn authorize(
         &self,
@@ -510,12 +572,11 @@ impl Store {
 
     /// Joins host-owned acceptance to current writer and delegation checks in one transaction.
     ///
-    /// Use this store's authoritative database and a read-committed transaction.
-    /// Locks remain held until the caller commits or rolls back. Commit acceptance
+    /// Use this store's authoritative database transaction. Commit acceptance
     /// before issuing an external effect; authorization does not prove execution.
     pub async fn authorize_runtime_in(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         runtime: &Runtime,
         required: &GrantRequirement<'_>,
     ) -> Result<Grant> {
@@ -974,6 +1035,30 @@ impl Store {
         };
         tx.commit().await?;
         Ok(claim)
+    }
+
+    /// Lists currently ready execution runtimes alongside their owning principals.
+    pub async fn ready_execution_runtimes(&self) -> Result<Vec<(Owner, Runtime)>> {
+        let rows = query(
+            self.database.executor(),
+            statement!(
+                "SELECT a.*,i.phase,i.plan->>'purpose' AS purpose FROM gesang_agents a JOIN gesang_instance_intents i ON i.id=a.runtime_id AND i.agent_id=a.id AND i.generation=a.generation AND i.locator=a.runtime_locator WHERE a.lease_until>",
+                clock,
+                " AND a.runtime_generation=a.generation AND i.phase='ready' AND i.plan->>'purpose'='execution'"
+            ),
+        )
+        .fetch_all()
+        .await?;
+        let mut runtimes = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(runtime) = read_runtime(&row)? {
+                let owner = Owner {
+                    id: row.try_get("owner_id")?,
+                };
+                runtimes.push((owner, runtime));
+            }
+        }
+        Ok(runtimes)
     }
 
     /// Reads an admitted runtime only while its generation and controller lease remain current.

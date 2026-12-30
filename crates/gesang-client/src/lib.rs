@@ -4,7 +4,10 @@ mod authorization;
 mod cache;
 mod events;
 mod goals;
+mod hub;
 mod learning;
+mod memory;
+mod models;
 mod observation;
 mod records;
 mod transcript;
@@ -22,9 +25,22 @@ pub use cache::{
 };
 pub use events::EventStream;
 pub use goals::{EvidenceKind, EvidenceView, GoalPageView, GoalPhase, GoalView, PendingCommand};
+pub use hub::{
+    DecisionCardView, DecisionKindView, DecisionOptionStyleView, DecisionOptionView,
+    DecisionResolveOutcome, DecisionSettlementView, DecisionStatusView, HubEventKindView,
+    HubEventView, HubObservation, NodeCommandAcceptedView, NodeOsView, NodeStatusView, NodeView,
+    RemoteSessionMessageView, RemoteSessionStatusView, RemoteSessionView, SessionAdapterView,
+};
 pub use learning::{
     LearningAction, LearningChange, LearningCorrection, LearningHeld, LearningSettingsChange,
     LearningSettingsView, LearningView, NumberChange, TextChange,
+};
+pub use memory::{
+    DistillMemoriesView, LineageDocKindView, LineageDocStatusView, LineageDocView,
+    MemoryCategoryView, MemoryRecordView, MemorySearchHitView, MemoryStatusView,
+};
+pub use models::{
+    ModelCatalogView, ModelChoiceView, ModelCredentialView, ModelSelectionView, ModelSettingsView,
 };
 pub use observation::{ConversationObservation, GoalObservation};
 pub use records::*;
@@ -33,6 +49,8 @@ pub use transcript::{
     TranscriptEntryView, TranscriptPageView, TranscriptUpdate,
 };
 pub use transport::Client;
+
+uniffi::setup_scaffolding!();
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
