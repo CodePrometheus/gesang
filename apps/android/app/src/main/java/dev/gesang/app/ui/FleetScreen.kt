@@ -260,7 +260,7 @@ internal fun FleetScreen(
 private fun QuietFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = LocalGesangColors.current
     Surface(
-        modifier = Modifier.heightIn(min = 40.dp).clickable { onClick() },
+        modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).clickable { onClick() },
         shape = RoundedCornerShape(10.dp),
         color = if (selected) colors.accentSoft else colors.surface,
         border = BorderStroke(1.dp, if (selected) colors.accent else colors.hairline),
@@ -550,7 +550,7 @@ private fun SpawnSessionSheet(
                     ),
                 modifier =
                     Modifier.fillMaxWidth()
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = 48.dp)
                         .tactilePress(interaction, enabled = !busy, reducedMotion = reducedMotion),
             ) {
                 Text(

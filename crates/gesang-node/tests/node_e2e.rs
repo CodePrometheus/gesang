@@ -499,7 +499,7 @@ async fn claude_local_permission_bridge_race_timeout_and_guardrails() {
             orca_bin: "orca".into(),
             claude_bin: "claude".into(),
             hook_port: 0,
-            permission_timeout: Some(Duration::from_millis(400)),
+            permission_timeout: Some(Duration::from_millis(2_000)),
             orca_poll_interval: None,
         },
         node_shutdown_rx,
@@ -935,17 +935,26 @@ async fn real_orca_envelopes_both_mode_routing_nonblocking_ws_and_ask_user_quest
         .send()
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let merged_sessions: Vec<RemoteSessionView> = http
-        .get(format!("{base}/v1/nodes/sessions"))
-        .bearer_auth(&owner_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mut merged_sessions: Vec<RemoteSessionView> = Vec::new();
+    for _ in 0..60 {
+        merged_sessions = http
+            .get(format!("{base}/v1/nodes/sessions"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if merged_sessions.iter().any(|s| s.session_id == "orca-env-1")
+            && merged_sessions
+                .iter()
+                .any(|s| s.session_id == "claude-sess-1")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(merged_sessions.iter().any(|s| s.session_id == "orca-env-1"));
     assert!(
         merged_sessions

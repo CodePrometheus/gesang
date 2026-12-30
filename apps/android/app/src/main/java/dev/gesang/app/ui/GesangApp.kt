@@ -1156,7 +1156,7 @@ private fun ModelsSheet(state: AppState, model: AppViewModel, onDismiss: () -> U
                 Column(Modifier.selectableGroup()) {
                     Row(
                         Modifier.fillMaxWidth()
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                             .selectable(
                                 selected = state.selectedModel == null,
                                 role = Role.RadioButton,
@@ -1176,7 +1176,7 @@ private fun ModelsSheet(state: AppState, model: AppViewModel, onDismiss: () -> U
                         val selected = state.selectedModel == selection
                         Row(
                             Modifier.fillMaxWidth()
-                                .heightIn(min = 44.dp)
+                                .heightIn(min = 48.dp)
                                 .selectable(
                                     selected = selected,
                                     role = Role.RadioButton,

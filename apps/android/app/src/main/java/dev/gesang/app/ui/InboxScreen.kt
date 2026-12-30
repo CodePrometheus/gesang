@@ -362,7 +362,7 @@ private fun DecisionCard(
                                 ),
                             modifier =
                                 Modifier.weight(1f)
-                                    .heightIn(min = 44.dp)
+                                    .heightIn(min = 48.dp)
                                     .tactilePress(approveInteraction, reducedMotion = reducedMotion),
                         ) {
                             Text(
@@ -375,7 +375,7 @@ private fun DecisionCard(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onResolve(null, null, false)
                             },
-                            modifier = Modifier.heightIn(min = 44.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(
                                 text = stringResource(R.string.decision_deny),
@@ -410,7 +410,7 @@ private fun DecisionCard(
                                     ),
                                 modifier =
                                     Modifier.fillMaxWidth()
-                                        .heightIn(min = 44.dp)
+                                        .heightIn(min = 48.dp)
                                         .tactilePress(interaction, reducedMotion = reducedMotion),
                             ) {
                                 Text(
@@ -441,7 +441,7 @@ private fun DecisionCard(
                                     border = BorderStroke(1.dp, colors.hairline),
                                     modifier =
                                         Modifier.fillMaxWidth()
-                                            .heightIn(min = 44.dp)
+                                            .heightIn(min = 48.dp)
                                             .tactilePress(
                                                 interaction,
                                                 reducedMotion = reducedMotion,
@@ -468,7 +468,7 @@ private fun DecisionCard(
                                             approvedFor(option.id, isDestructive = true),
                                         )
                                     },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 ) {
                                     Text(
                                         text = option.label,
@@ -504,7 +504,7 @@ private fun DecisionCard(
                                         border = BorderStroke(1.dp, colors.hairline),
                                         modifier =
                                             Modifier.weight(1f)
-                                                .heightIn(min = 44.dp)
+                                                .heightIn(min = 48.dp)
                                                 .tactilePress(
                                                     interaction,
                                                     reducedMotion = reducedMotion,
@@ -531,7 +531,7 @@ private fun DecisionCard(
                                                 approvedFor(option.id, isDestructive = true),
                                             )
                                         },
-                                        modifier = Modifier.heightIn(min = 44.dp),
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
                                         Text(
                                             text = option.label,

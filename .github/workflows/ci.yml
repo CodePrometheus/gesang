@@ -140,9 +140,9 @@ jobs:
           target: default
           arch: x86_64
           script: |
-            apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest
-            mkdir -p screenshots && for f in fixture-inbox-light fixture-inbox-dark fixture-fleet-light fixture-fleet-dark fixture-memory-rules-light fixture-memory-rules-dark fixture-memory-lineage-light fixture-memory-lineage-dark fixture-settings-light fixture-settings-dark fixture-permission-light fixture-permission-dark; do adb exec-out run-as dev.gesang.app cat "files/${f}.png" > "screenshots/${f}.png" || true; done
+            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; for f in fixture-inbox-light fixture-inbox-dark fixture-fleet-light fixture-fleet-dark fixture-memory-rules-light fixture-memory-rules-dark fixture-memory-lineage-light fixture-memory-lineage-dark fixture-settings-light fixture-settings-dark fixture-permission-light fixture-permission-dark; do adb exec-out run-as dev.gesang.app test -f "files/${f}.png" && adb exec-out run-as dev.gesang.app cat "files/${f}.png" > "screenshots/${f}.png" || true; done; exit $rc
       - name: Upload visual screenshots
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: android-visual-screenshots

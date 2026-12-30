@@ -188,7 +188,7 @@ internal fun RemoteSessionDetailScreen(
                     val canSend = state.remoteDraft.isNotBlank() && !state.sendingRemoteMessage
                     Surface(
                         modifier =
-                            Modifier.size(44.dp)
+                            Modifier.size(48.dp)
                                 .tactilePress(sendInteraction, enabled = canSend, reducedMotion = reducedMotion)
                                 .clickable(
                                     interactionSource = sendInteraction,

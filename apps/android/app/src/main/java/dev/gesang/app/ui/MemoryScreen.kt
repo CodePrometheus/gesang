@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -163,7 +164,7 @@ internal fun MemoryScreen(
                 Box(
                     modifier =
                         Modifier.weight(1f)
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 48.dp)
                             .tactilePress(interaction, enabled = true, reducedMotion = reducedMotion)
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (active) colors.surface else colors.surfaceSubtle)
@@ -235,7 +236,7 @@ private fun MemoryRulesSegment(
             modifier =
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 20.dp)
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 48.dp)
                     .background(colors.surface, RoundedCornerShape(10.dp))
                     .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -259,14 +260,20 @@ private fun MemoryRulesSegment(
                 )
             }
             if (state.memorySearchQuery.isNotEmpty()) {
-                Text(
-                    text = stringResource(R.string.cancel_action),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.inkSecondary,
+                Box(
                     modifier =
-                        Modifier.clickable { model.updateMemorySearchQuery("") }
-                            .padding(start = 8.dp),
-                )
+                        Modifier.heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp)
+                            .clickable { model.updateMemorySearchQuery("") }
+                            .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(R.string.cancel_action),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
+                }
             }
         }
 
@@ -293,7 +300,8 @@ private fun MemoryRulesSegment(
                 val interaction = remember { MutableInteractionSource() }
                 Box(
                     modifier =
-                        Modifier.heightIn(min = 40.dp)
+                        Modifier.heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp)
                             .tactilePress(interaction, enabled = true, reducedMotion = reducedMotion)
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (active) colors.accentSoft else colors.surface)
@@ -330,7 +338,7 @@ private fun MemoryRulesSegment(
                 },
                 enabled = !state.distillingMemories,
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                modifier = Modifier.heightIn(min = 40.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 if (state.distillingMemories) {
                     CircularProgressIndicator(
@@ -493,7 +501,7 @@ private fun MemoryRuleCard(
                     if (confirmRevoke) {
                         TextButton(
                             onClick = { confirmRevoke = false },
-                            modifier = Modifier.heightIn(min = 40.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(
                                 text = stringResource(R.string.cancel_action),
@@ -508,7 +516,7 @@ private fun MemoryRuleCard(
                                 onRevoke()
                             },
                             enabled = !revoking,
-                            modifier = Modifier.heightIn(min = 40.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(
                                 text = stringResource(R.string.memory_confirm_revoke),
@@ -520,7 +528,7 @@ private fun MemoryRuleCard(
                         TextButton(
                             onClick = { confirmRevoke = true },
                             enabled = !revoking,
-                            modifier = Modifier.heightIn(min = 40.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(
                                 text = stringResource(R.string.memory_revoke_action),

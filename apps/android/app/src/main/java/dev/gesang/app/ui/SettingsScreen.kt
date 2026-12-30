@@ -80,7 +80,10 @@ internal fun SettingsScreen(
                             val selected = state.themeMode == mode
                             Surface(
                                 modifier =
-                                    Modifier.weight(1f).clickable { model.setThemeMode(mode) },
+                                    Modifier.weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .widthIn(min = 48.dp)
+                                        .clickable { model.setThemeMode(mode) },
                                 shape = RoundedCornerShape(8.dp),
                                 color = if (selected) colors.surface else colors.surfaceSubtle,
                                 border =
@@ -222,6 +225,7 @@ internal fun SettingsScreen(
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clickable { onSignOut() }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -338,6 +342,7 @@ private fun SettingsRow(
     Row(
         modifier =
             Modifier.fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clickable { onClick() }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
