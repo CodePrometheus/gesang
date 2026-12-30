@@ -622,7 +622,13 @@ export function App() {
             setTab("inbox");
           }}
         >
-          <span className="nav-label">Inbox</span>
+          <span className="nav-item-lead">
+            <svg className="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+              <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+            </svg>
+            <span className="nav-label">Inbox</span>
+          </span>
           {pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}
         </button>
 
@@ -634,7 +640,15 @@ export function App() {
             setTab("fleet");
           }}
         >
-          <span className="nav-label">Fleet</span>
+          <span className="nav-item-lead">
+            <svg className="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="8" rx="2" />
+              <rect x="2" y="13" width="20" height="8" rx="2" />
+              <line x1="6" y1="7" x2="6.01" y2="7" />
+              <line x1="6" y1="17" x2="6.01" y2="17" />
+            </svg>
+            <span className="nav-label">Fleet</span>
+          </span>
           <span className="nav-count">
             {onlineCount}/{nodes.length}
           </span>
@@ -648,7 +662,13 @@ export function App() {
             setTab("memory");
           }}
         >
-          <span className="nav-label">Memory</span>
+          <span className="nav-item-lead">
+            <svg className="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+            </svg>
+            <span className="nav-label">Memory</span>
+          </span>
           {driftedCount > 0 && <span className="status-dot warn" aria-label="Drifted lineage" />}
         </button>
 
@@ -660,7 +680,12 @@ export function App() {
             setTab("cloud");
           }}
         >
-          <span className="nav-label">Cloud</span>
+          <span className="nav-item-lead">
+            <svg className="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
+            </svg>
+            <span className="nav-label">Cloud</span>
+          </span>
         </button>
 
         <button
@@ -671,7 +696,13 @@ export function App() {
             setTab("settings");
           }}
         >
-          <span className="nav-label">Settings</span>
+          <span className="nav-item-lead">
+            <svg className="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span className="nav-label">Settings</span>
+          </span>
         </button>
       </nav>
 
@@ -688,13 +719,15 @@ export function App() {
           />
           <span>
             {sseState === "live"
-              ? "Live"
+              ? "Connected · Live"
               : sseState === "reconnecting"
                 ? "Reconnecting..."
                 : "Offline"}
           </span>
         </div>
-        <div className="muted text-xs truncate mono">{baseUrl}</div>
+        <div className="sidebar-host truncate mono">
+          {baseUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}
+        </div>
       </div>
     </>
   );

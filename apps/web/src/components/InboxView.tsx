@@ -122,12 +122,14 @@ function extractStructuredDetail(
   const command = asNonEmptyString(record.command) ?? asNonEmptyString(record.commandPreview);
   const rawContext =
     asNonEmptyString(record.context) ?? asNonEmptyString(record.questionText);
+  const summaryLower = summaryTrimmed.toLowerCase();
+  const titleLower = titleTrimmed.toLowerCase();
   const context =
     rawContext &&
     rawContext !== summaryTrimmed &&
     rawContext !== titleTrimmed &&
-    !titleTrimmed.includes(rawContext) &&
-    !summaryTrimmed.includes(rawContext)
+    !titleLower.includes(rawContext.toLowerCase()) &&
+    !summaryLower.includes(rawContext.toLowerCase())
       ? rawContext
       : null;
 
@@ -136,7 +138,7 @@ function extractStructuredDetail(
     rawBody &&
     rawBody !== summaryTrimmed &&
     rawBody !== rawContext &&
-    !titleTrimmed.includes(rawBody)
+    !titleLower.includes(rawBody.toLowerCase())
       ? rawBody
       : null;
 
@@ -316,7 +318,7 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
   }
 
   return (
-    <div className="view-container">
+    <div className="view-container view-narrow">
       <div className="page-header">
         <div>
           <h1>Inbox</h1>
@@ -330,7 +332,7 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
               className={filter === "pending" ? "active" : ""}
               onClick={() => setFilter("pending")}
             >
-              Pending (<span className="tabular">{pending.length}</span>)
+              Pending <span className="seg-count tabular">{pending.length}</span>
             </button>
             <button
               type="button"
@@ -339,7 +341,7 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
               className={filter === "settled" ? "active" : ""}
               onClick={() => setFilter("settled")}
             >
-              Settled (<span className="tabular">{settled.length}</span>)
+              Settled <span className="seg-count tabular">{settled.length}</span>
             </button>
           </div>
           <button type="button" className="btn" onClick={() => void onRefresh()} disabled={loading}>
@@ -348,38 +350,42 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
         </div>
       </div>
 
-      <form className="inline-form mb-3" onSubmit={(e) => void handleQuickIdeaSubmit(e)}>
+      <form className="command-bar mb-3" onSubmit={(e) => void handleQuickIdeaSubmit(e)}>
+        <svg className="command-bar-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="12" y1="5" x2="12" y2="19" />
+          <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
         <input
           type="text"
-          className="input"
+          className="command-bar-input"
           aria-label="Quick idea"
-          placeholder="Jot an idea or bug..."
+          placeholder="Capture an idea, bug, or follow-up…"
           value={quickIdea}
           onChange={(e) => setQuickIdea(e.target.value)}
         />
         <button type="submit" className="btn btn-sm" disabled={savingIdea || !quickIdea.trim()}>
-          {savingIdea ? "Saving..." : "Capture idea"}
+          {savingIdea ? "Adding..." : "Add"}
         </button>
       </form>
 
       {ideas.length > 0 && (
-        <section className="card mb-3" aria-label="Quick ideas queue">
-          <div className="row-between mb-2">
-            <h2 className="card-title text-sm">
-              Quick ideas (<span className="tabular">{ideas.length}</span>)
+        <section className="list-frame mb-3" aria-label="Quick ideas queue">
+          <div className="list-frame-header">
+            <h2 className="list-frame-title">
+              Quick ideas <span className="seg-count tabular">{ideas.length}</span>
             </h2>
             {ideas.some((i) => i.status === "queued_small" || i.status === "inbox") && (
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="btn btn-sm"
                 disabled={dispatchingBatch}
                 onClick={() => void handleDispatchSmallBatch()}
               >
-                {dispatchingBatch ? "Dispatching..." : "Dispatch small batch"}
+                {dispatchingBatch ? "Dispatching..." : "Dispatch batch"}
               </button>
             )}
           </div>
-          <div className="col-stack-sm">
+          <div className="list-frame-rows">
             {ideas.slice(0, 6).map((idea) => {
               const sizeLabel = idea.sizeBucket === "large" ? "Large" : idea.sizeBucket === "small" ? "Small" : "Inbox";
               const catLabel = idea.category
@@ -387,8 +393,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                 : null;
               const badge = catLabel ? `${sizeLabel} · ${catLabel}` : sizeLabel;
               return (
-                <div key={idea.ideaId} className="artifact-row">
-                  <div>
+                <div key={idea.ideaId} className="list-frame-row">
+                  <div className="list-frame-row-main">
                     <div className="text-sm font-medium">{idea.rawText}</div>
                     <div className="text-xs muted">
                       {badge}

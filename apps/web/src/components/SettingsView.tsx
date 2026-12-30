@@ -276,7 +276,7 @@ export function SettingsView({
   }
 
   return (
-    <div className="view-container">
+    <div className="view-container view-narrow">
       <div className="page-header">
         <h1>Settings</h1>
       </div>

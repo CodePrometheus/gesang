@@ -671,22 +671,17 @@ export function MemoryView({
                     </section>
                   )}
                   {toc && toc.sections.length > 0 && (
-                    <nav className="card mb-3" aria-label="Section outline">
-                      <div className="row-between mb-2">
-                        <span className="text-xs font-semibold">
-                          Section outline ({toc.sections.length})
-                        </span>
-                        <span className="muted text-xs tabular">
-                          ~{toc.totalEstimatedTokens} tok total
-                        </span>
-                      </div>
-                      <div className="row-gap flex-wrap">
+                    <nav className="toc-strip" aria-label="Section outline">
+                      <span className="toc-strip-label">
+                        Outline · ~{toc.totalEstimatedTokens} tok
+                      </span>
+                      <div className="toc-strip-pills">
                         <button
                           type="button"
-                          className={activeSectionSlug === null ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                          className={activeSectionSlug === null ? "toc-pill active" : "toc-pill"}
                           onClick={() => void handleSelectSection(null)}
                         >
-                          Full document
+                          Full doc
                         </button>
                         {toc.sections.map((sec) => (
                           <button
@@ -694,12 +689,12 @@ export function MemoryView({
                             type="button"
                             className={
                               activeSectionSlug === sec.sectionSlug
-                                ? "btn btn-sm btn-primary"
-                                : "btn btn-sm"
+                                ? "toc-pill active"
+                                : "toc-pill"
                             }
                             onClick={() => void handleSelectSection(sec.sectionSlug)}
                           >
-                            {sec.title} · ~{sec.estimatedTokens} tok
+                            {sec.title} · ~{sec.estimatedTokens}t
                           </button>
                         ))}
                       </div>
