@@ -2154,15 +2154,31 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                         password = password,
                         deviceName = android.os.Build.MODEL ?: "android",
                     )
-                val tokenSet =
-                    TokenSet(
+                val newClient = Client(endpoint, session.accessToken, BuildConfig.DEBUG)
+                val config = withContext(Dispatchers.IO) { newClient.configuration() }
+                val tokens =
+                    dev.gesang.nativeclient.TokenSet(
                         accessToken = session.accessToken,
                         refreshToken = null,
                         expiresAtMs = null,
                     )
-                storage.saveToken(endpoint, session.ownerId, tokenSet)
-                account = Account(endpoint = endpoint, ownerId = session.ownerId)
-                stateFlow.update { it.copy(busy = false, error = null) }
+                val saved =
+                    Account(
+                        endpoint = endpoint,
+                        tokens = tokens,
+                        configuration = config,
+                        ownerId = session.ownerId,
+                    )
+                accountJob.cancelAndJoin()
+                withContext(Dispatchers.IO) { store.saveAccount(saved) }
+                account = saved
+                accountJob = SupervisorJob(viewModelScope.coroutineContext[Job])
+                accountScope = CoroutineScope(viewModelScope.coroutineContext + accountJob)
+                client = newClient
+                clearActiveCommand()
+                stateFlow.update {
+                    it.copy(busy = false, error = null, connection = Connection.CONNECTING)
+                }
                 refresh()
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
@@ -2209,8 +2225,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                                         challenge.challengeB64,
                                         android.util.Base64.DEFAULT,
                                     )
-                                val payload =
-                                    challengeBytes + "|login|".encodeToByteArray(Charsets.UTF_8)
+                                val payload = challengeBytes + "|login|".encodeToByteArray()
                                 val sigB64 =
                                     dev.gesang.app.platform.BiometricKeyManager.signMessage(
                                         sigObj,
@@ -2228,17 +2243,31 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                                             )
                                         val accessToken = outcome.accessToken ?: throw IllegalStateException()
                                         val ownerId = outcome.ownerId ?: "owner"
-                                        storage.saveToken(
-                                            endpoint,
-                                            ownerId,
-                                            TokenSet(
+                                        val newClient = Client(endpoint, accessToken, BuildConfig.DEBUG)
+                                        val config = withContext(Dispatchers.IO) { newClient.configuration() }
+                                        val tokens =
+                                            dev.gesang.nativeclient.TokenSet(
                                                 accessToken = accessToken,
                                                 refreshToken = null,
                                                 expiresAtMs = null,
-                                            ),
-                                        )
-                                        account = Account(endpoint = endpoint, ownerId = ownerId)
-                                        stateFlow.update { it.copy(busy = false, error = null) }
+                                            )
+                                        val saved =
+                                            Account(
+                                                endpoint = endpoint,
+                                                tokens = tokens,
+                                                configuration = config,
+                                                ownerId = ownerId,
+                                            )
+                                        accountJob.cancelAndJoin()
+                                        withContext(Dispatchers.IO) { store.saveAccount(saved) }
+                                        account = saved
+                                        accountJob = SupervisorJob(viewModelScope.coroutineContext[Job])
+                                        accountScope = CoroutineScope(viewModelScope.coroutineContext + accountJob)
+                                        client = newClient
+                                        clearActiveCommand()
+                                        stateFlow.update {
+                                            it.copy(busy = false, error = null, connection = Connection.CONNECTING)
+                                        }
                                         refresh()
                                     } catch (failure: Exception) {
                                         if (failure is CancellationException) throw failure
@@ -2334,7 +2363,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                                         android.util.Base64.DEFAULT,
                                     )
                                 val payload =
-                                    challengeBytes + "|reauth|$actionScope".encodeToByteArray(Charsets.UTF_8)
+                                    challengeBytes + "|reauth|$actionScope".encodeToByteArray()
                                 val sigB64 =
                                     dev.gesang.app.platform.BiometricKeyManager.signMessage(
                                         sigObj,

@@ -291,7 +291,7 @@ export function SettingsView({
         <section className="card">
           <h2 className="card-title mb-2">Appearance</h2>
           <p className="muted text-xs mb-3">
-            Choose Warm Paper &amp; Ink (light), Graphite &amp; Warm Chalk (dark), or follow your
+            Choose Zinc &amp; Ink (light), Obsidian &amp; Zinc (dark), or follow your
             operating system.
           </p>
           <div className="segmented" role="radiogroup" aria-label="Color theme">

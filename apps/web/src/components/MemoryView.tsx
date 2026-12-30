@@ -279,7 +279,7 @@ export function MemoryView({
                   className="active"
                   onClick={() => setSegment("rules")}
                 >
-                  Rules (<span className="tabular">{memories.length}</span>)
+                  Rules <span className="seg-count tabular">{memories.length}</span>
                 </button>
                 <button
                   type="button"
@@ -287,7 +287,7 @@ export function MemoryView({
                   aria-selected={false}
                   onClick={() => setSegment("lineage")}
                 >
-                  Lineage (<span className="tabular">{lineageDocs.length}</span>)
+                  Lineage <span className="seg-count tabular">{lineageDocs.length}</span>
                   {driftedCount > 0 && <span className="status-dot warn" aria-hidden="true" />}
                 </button>
               </div>
@@ -469,7 +469,7 @@ export function MemoryView({
                   aria-selected={false}
                   onClick={() => setSegment("rules")}
                 >
-                  Rules (<span className="tabular">{memories.length}</span>)
+                  Rules <span className="seg-count tabular">{memories.length}</span>
                 </button>
                 <button
                   type="button"
@@ -478,7 +478,7 @@ export function MemoryView({
                   className="active"
                   onClick={() => setSegment("lineage")}
                 >
-                  Lineage (<span className="tabular">{lineageDocs.length}</span>)
+                  Lineage <span className="seg-count tabular">{lineageDocs.length}</span>
                 </button>
               </div>
             </div>
