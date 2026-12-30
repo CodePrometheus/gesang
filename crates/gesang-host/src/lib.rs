@@ -1,6 +1,7 @@
 //! Shared transport adapters for standalone and embedded application hosts.
 
 mod auth;
+mod biometric_auth;
 mod commands;
 mod control;
 mod credentials;
@@ -25,6 +26,7 @@ pub use auth::{
     AuthError, AuthenticatedCaller, CallerAuthenticator, CallerScopes, PluginAuthenticator,
     ServiceAccessAuthenticator,
 };
+pub use biometric_auth::{STEP_UP_HEADER, seed_initial_password_if_empty};
 pub use commands::{
     CommandGateway, CommandGatewayPolicy, observe_command_scope, submit_command_scope,
 };

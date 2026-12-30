@@ -141,7 +141,7 @@ pub async fn serve_embedded_web(request: Request<Body>) -> Response {
             .iter()
             .find(|(asset_path, _, _)| *asset_path == "/index.html")
     {
-        return build_web_response(request.method(), bytes.to_vec(), content_type, "no-cache");
+        return build_web_response(request.method(), bytes.to_vec(), content_type, "no-store");
     }
 
     StatusCode::NOT_FOUND.into_response()
@@ -170,7 +170,7 @@ fn cache_control_for_url(url_path: &str, is_fallback: bool) -> &'static str {
             "/" | "/index.html" | "/theme-init.js" | "/manifest.webmanifest" | "/sw.js"
         )
     {
-        "no-cache"
+        "no-store"
     } else if url_path.starts_with("/assets/") {
         "public, max-age=31536000, immutable"
     } else {

@@ -516,6 +516,7 @@ impl MultiHostState {
         let memory_router = crate::memory::router(self.clone());
         let lineage_router = crate::lineage::router(self.clone());
         let releases_router = crate::releases::router(self.clone());
+        let biometric_router = crate::biometric_auth::router(self.clone());
         Router::new()
             .route("/v1/nodes/enrollments", post(create_enrollment))
             .route("/v1/nodes/enroll", post(enroll_node))
@@ -538,14 +539,22 @@ impl MultiHostState {
             .merge(memory_router)
             .merge(lineage_router)
             .merge(releases_router)
+            .merge(biometric_router)
     }
 
     pub(crate) async fn authenticate_owner(
         &self,
         headers: &HeaderMap,
     ) -> Result<Owner, ApiFailure> {
-        let caller = authenticate_headers(&*self.authenticator, headers).await?;
-        Ok(caller.owner)
+        if let Ok(caller) = authenticate_headers(&*self.authenticator, headers).await {
+            return Ok(caller.owner);
+        }
+        if let Some(cookie_token) = crate::biometric_auth::extract_cookie_token(headers)
+            && let Ok(Some(session)) = self.store.authenticate_device_token(&cookie_token).await
+        {
+            return Ok(session.owner);
+        }
+        Err(ApiFailure::unauthorized())
     }
 
     pub(crate) async fn authenticate_owner_caller(
@@ -673,9 +682,20 @@ async fn revoke_node(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
     Path(node_id): Path<Uuid>,
-) -> Result<StatusCode, ApiFailure> {
-    let owner = state.authenticate_owner_write(&headers).await?;
-    state.store.revoke_node(&owner, node_id).await?;
+) -> Response {
+    let owner = match state.authenticate_owner_write(&headers).await {
+        Ok(o) => o,
+        Err(e) => return e.into_response(),
+    };
+    let scope = format!("node_revoke:{node_id}");
+    if let Some(resp) =
+        crate::biometric_auth::enforce_step_up(&state.store, owner.id, &headers, &scope).await
+    {
+        return resp;
+    }
+    if let Err(e) = state.store.revoke_node(&owner, node_id).await {
+        return ApiFailure::from(e).into_response();
+    }
     state.registry.disconnect(owner.id, node_id);
     state.hub_sse.publish(
         owner.id,
@@ -687,7 +707,7 @@ async fn revoke_node(
             "revoked": true,
         }),
     );
-    Ok(StatusCode::NO_CONTENT)
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_sessions(
@@ -930,6 +950,15 @@ async fn resolve_decision(
 
     if card.status != DecisionStatus::Pending {
         return Ok((StatusCode::OK, Json(card)).into_response());
+    }
+
+    if card.kind == DecisionKind::ApprovalFreeze {
+        let scope = format!("lineage_freeze:{decision_id}");
+        if let Some(resp) =
+            crate::biometric_auth::enforce_step_up(&state.store, owner.id, &headers, &scope).await
+        {
+            return Ok(resp);
+        }
     }
 
     if let Some(option_id) = req.option_id.as_deref()

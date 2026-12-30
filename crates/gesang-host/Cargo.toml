@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+argon2.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -17,8 +18,10 @@ gesang-api = { path = "../gesang-api", features = ["schema"] }
 gesang-core = { path = "../gesang-core" }
 gesang-plugins = { path = "../gesang-plugins" }
 gesang-services = { path = "../gesang-services" }
+getrandom.workspace = true
 hmac.workspace = true
 jiff.workspace = true
+p256.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 schemars.workspace = true
@@ -29,6 +32,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 tokio.workspace = true
+webauthn-rs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -104,6 +104,8 @@ pub enum Command {
         #[arg(long)]
         sha256: String,
     },
+    /// Configure standalone owner authentication (Argon2id master password).
+    Auth(AuthArgs),
     /// Authenticate against a `gesang` server and save a client profile.
     Login {
         /// Base URL of the `gesang` server.
@@ -622,6 +624,12 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             server::run_doctor(DoctorOptions { config, json }).await
         }
         Command::Upgrade { bundle, sha256 } => run_cli_upgrade(&bundle, &sha256).await,
+        Command::Auth(args) => match args.action {
+            AuthAction::SetPassword {
+                config,
+                password_stdin,
+            } => run_auth_set_password(&config, password_stdin).await,
+        },
         Command::Login {
             endpoint,
             token_env,
@@ -927,5 +935,81 @@ async fn run_cli_upgrade(bundle: &str, sha256: &str) -> Result<(), CliError> {
         "Upgraded {} (sha256={actual_hex}). Restart the server to activate.",
         current_exe.display()
     );
+    Ok(())
+}
+
+/// Arguments for `gesang auth` subcommands.
+#[derive(Debug, Args)]
+pub struct AuthArgs {
+    /// Auth action to execute.
+    #[command(subcommand)]
+    pub action: AuthAction,
+}
+
+/// Supported `gesang auth` actions.
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Set or rotate the standalone Argon2id master password.
+    SetPassword {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Read the plaintext master password from standard input.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+}
+
+async fn run_auth_set_password(
+    config_path: &std::path::Path,
+    password_stdin: bool,
+) -> Result<(), CliError> {
+    use std::io::Read as _;
+
+    if !password_stdin {
+        return Err(CliError::Io {
+            path: config_path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pass --password-stdin to supply the master password safely",
+            ),
+        });
+    }
+    let mut password = String::new();
+    std::io::stdin()
+        .read_to_string(&mut password)
+        .map_err(|source| CliError::Io {
+            path: PathBuf::from("stdin"),
+            source,
+        })?;
+    let trimmed = password.trim();
+    let cfg = config::load_server_config(config_path)?;
+    let key_bytes =
+        std::fs::read(&cfg.storage.payload_key_file).map_err(|source| CliError::Io {
+            path: cfg.storage.payload_key_file.clone(),
+            source,
+        })?;
+    let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| CliError::Io {
+        path: cfg.storage.payload_key_file.clone(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "payload key must be 32 bytes",
+        ),
+    })?;
+    let store = gesang_core::Store::open_sqlite(
+        &cfg.storage.sqlite_path,
+        gesang_core::PayloadKey::new(key_arr),
+    )
+    .await?;
+    let owner = store.primary_owner().await?.ok_or_else(|| CliError::Io {
+        path: cfg.storage.sqlite_path.clone(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no owner found; run `gesang init` first",
+        ),
+    })?;
+    let hash = gesang_core::hash_master_password(trimmed)?;
+    store.set_master_password(owner.id, &hash).await?;
+    println!("Updated Argon2id master password for owner {}", owner.id);
     Ok(())
 }

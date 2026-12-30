@@ -230,17 +230,23 @@ async fn revoke_memory(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
     Path(memory_id): Path<Uuid>,
-) -> Result<Json<MemoryRecord>, ApiFailure> {
-    let owner = state.authenticate_owner_write(&headers).await?;
-    let record =
-        state
-            .store
-            .revoke_memory(&owner, memory_id)
-            .await
-            .map_err(|error| match error {
-                CoreError::NotFound => ApiFailure::not_found(),
-                other => map_multi_host_error(other),
-            })?;
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let owner = match state.authenticate_owner_write(&headers).await {
+        Ok(o) => o,
+        Err(e) => return e.into_response(),
+    };
+    let scope = format!("memory_approve:{memory_id}");
+    if let Some(resp) =
+        crate::biometric_auth::enforce_step_up(&state.store, owner.id, &headers, &scope).await
+    {
+        return resp;
+    }
+    let record = match state.store.revoke_memory(&owner, memory_id).await {
+        Ok(r) => r,
+        Err(CoreError::NotFound) => return ApiFailure::not_found().into_response(),
+        Err(other) => return map_multi_host_error(other).into_response(),
+    };
     if let Ok(snapshot) = state
         .store
         .memory_snapshot_compact(&owner, DEFAULT_COMPACT_CHARS)
@@ -254,5 +260,5 @@ async fn revoke_memory(
             },
         );
     }
-    Ok(Json(record))
+    Json(record).into_response()
 }

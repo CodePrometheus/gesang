@@ -249,6 +249,7 @@ pub async fn run_init(options: InitOptions) -> Result<(), CliError> {
         subject: "owner".into(),
     };
     let owner = store.bind_owner(&identity).await?;
+    let _ = gesang_host::seed_initial_password_if_empty(&store, owner.id).await;
     let agent = store.ensure_agent(&owner, "chopin", "owner").await?;
 
     let k8s_token_path = keys_dir.join("k8s.token");

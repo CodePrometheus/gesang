@@ -7,7 +7,7 @@ use axum::{
     body::Body,
     extract::{Path as AxumPath, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::Response,
+    response::{IntoResponse as _, Response},
     routing::{get, post},
 };
 use gesang_api::{
@@ -226,13 +226,25 @@ async fn upgrade_single_node(
     headers: HeaderMap,
     AxumPath(node_id): AxumPath<Uuid>,
     body: Option<Json<NodeUpgradeRequest>>,
-) -> Result<(StatusCode, Json<NodeUpgradeDispatchResponse>), ApiFailure> {
-    let owner = state.authenticate_owner(&headers).await?;
-    let node = state.store.get_node(&owner, node_id).await?;
+) -> Response {
+    let owner = match state.authenticate_owner(&headers).await {
+        Ok(o) => o,
+        Err(e) => return e.into_response(),
+    };
+    let scope = format!("node_upgrade:{node_id}");
+    if let Some(resp) =
+        crate::biometric_auth::enforce_step_up(&state.store, owner.id, &headers, &scope).await
+    {
+        return resp;
+    }
+    let node = match state.store.get_node(&owner, node_id).await {
+        Ok(n) => n,
+        Err(e) => return ApiFailure::from(e).into_response(),
+    };
     let manifest = load_manifest(state.releases_dir.as_deref());
     let Some(artifact) = match_artifact_for_node(&manifest, node.target_triple.as_deref(), node.os)
     else {
-        return Err(ApiFailure::from(CoreError::NotFound));
+        return ApiFailure::from(CoreError::NotFound).into_response();
     };
     let target_version = body
         .and_then(|b| b.0.target_version)
@@ -240,7 +252,7 @@ async fn upgrade_single_node(
         .unwrap_or_else(|| artifact.version.clone());
 
     let Some(conn) = state.registry.get_for_owner(owner.id, node.node_id) else {
-        return Err(ApiFailure::conflict());
+        return ApiFailure::conflict().into_response();
     };
     let frame = NodeTunnelServerFrame::UpgradeNode {
         target_version: target_version.clone(),
@@ -248,7 +260,7 @@ async fn upgrade_single_node(
         sha256: artifact.sha256.clone(),
     };
     if conn.tx.try_send(frame).is_err() {
-        return Err(ApiFailure::conflict());
+        return ApiFailure::conflict().into_response();
     }
     let _ = state
         .store
@@ -265,22 +277,35 @@ async fn upgrade_single_node(
         }),
     );
 
-    Ok((
+    (
         StatusCode::ACCEPTED,
         Json(NodeUpgradeDispatchResponse {
             dispatched_node_ids: vec![node.node_id],
             target_version,
         }),
-    ))
+    )
+        .into_response()
 }
 
 async fn upgrade_all_nodes(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
     body: Option<Json<NodeUpgradeRequest>>,
-) -> Result<(StatusCode, Json<NodeUpgradeDispatchResponse>), ApiFailure> {
-    let owner = state.authenticate_owner(&headers).await?;
-    let nodes = state.store.list_nodes(&owner).await?;
+) -> Response {
+    let owner = match state.authenticate_owner(&headers).await {
+        Ok(o) => o,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(resp) =
+        crate::biometric_auth::enforce_step_up(&state.store, owner.id, &headers, "node_upgrade:all")
+            .await
+    {
+        return resp;
+    }
+    let nodes = match state.store.list_nodes(&owner).await {
+        Ok(n) => n,
+        Err(e) => return ApiFailure::from(e).into_response(),
+    };
     let manifest = load_manifest(state.releases_dir.as_deref());
     let requested_version = body
         .and_then(|b| b.0.target_version)
@@ -330,11 +355,12 @@ async fn upgrade_all_nodes(
         }
     }
 
-    Ok((
+    (
         StatusCode::ACCEPTED,
         Json(NodeUpgradeDispatchResponse {
             dispatched_node_ids,
             target_version: resolved_version,
         }),
-    ))
+    )
+        .into_response()
 }
