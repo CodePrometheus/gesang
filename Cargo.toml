@@ -10,6 +10,7 @@ license = "Apache-2.0"
 repository = "https://github.com/CodePrometheus/gesang"
 
 [workspace.dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "original-uri", "ws"] }
 base64 = "0.23.1"
@@ -23,6 +24,7 @@ hmac = "0.13.0"
 hkdf = "0.13.0"
 jiff = { version = "0.2.38", default-features = false, features = ["std", "serde"] }
 jsonschema = { version = "0.61.2", default-features = false, features = ["idna"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
 serde = { version = "1.0.229", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json", "form", "query"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -37,6 +39,7 @@ toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
 uniffi = { version = "0.32.2", features = ["tokio"] }
 uuid = { version = "1.29.2", features = ["v4", "v5", "serde"] }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 webpki-roots = "1.0.12"
 zeroize = { version = "1.9.1", features = ["derive"] }
 

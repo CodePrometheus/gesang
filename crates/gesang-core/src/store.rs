@@ -1,4 +1,5 @@
 mod auth;
+mod biometric;
 pub(crate) mod database;
 mod lineage;
 mod memory;
@@ -9,6 +10,11 @@ pub use auth::{
     AuthorizePkceRequest, DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_AUTH_CODE_TTL, DEFAULT_INVITE_TTL,
     DEFAULT_REFRESH_TOKEN_TTL, DeviceSession, ExchangeAuthCodeRequest, IssuedDeviceTokens,
     IssuedInvite, RegisteredPushTarget, compute_pkce_s256,
+};
+pub use biometric::{
+    DEFAULT_CHALLENGE_TTL, DEFAULT_STEP_UP_TTL, RATE_LIMIT_THRESHOLD, StoredAndroidKey,
+    StoredAuthChallenge, StoredWebauthnCredential, hash_master_password,
+    verify_master_password_phc,
 };
 pub use memory::SettledDecisionForRsi;
 pub use multi_host::{

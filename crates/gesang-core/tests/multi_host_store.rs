@@ -338,19 +338,18 @@ async fn open_sqlite_creates_pre_migration_backup_before_applying_pending_migrat
     let store = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32]))
         .await
         .unwrap();
-    // Simulate an older database that only applied migrations up to v7.
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 8")
+    // Simulate an older database that only applied migrations up to v8.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
         .execute(store.pool())
         .await
         .unwrap();
     drop(store);
 
-    // Re-open triggers pre-migration backup before re-running v8.
+    // Re-open triggers pre-migration backup before re-running v9.
     let err = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32])).await;
-    // Note: SQLite ALTER TABLE fails because the columns already exist on the simulated DB,
-    // which still proves the backup ran strictly BEFORE migrator.run().
+    // Note: SQLite CREATE TABLE IF NOT EXISTS succeeds cleanly and leaves the backup intact.
     let _ = err;
-    let backup_path = format!("{}.pre-mig-v8.bak", db_path.display());
+    let backup_path = format!("{}.pre-mig-v9.bak", db_path.display());
     assert!(
         std::path::Path::new(&backup_path).is_file(),
         "expected pre-migration backup at {backup_path}"
