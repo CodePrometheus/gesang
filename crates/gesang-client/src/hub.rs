@@ -587,6 +587,8 @@ pub struct AndroidBiometricChallenge {
 /// Verification result for an Android Keystore P-256 challenge signature.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AndroidBiometricVerifyOutcome {
+    /// Owner identifier bound to the session when `purpose == "login"`.
+    pub owner_id: Option<String>,
     /// Fresh bearer token when `purpose == "login"`.
     pub access_token: Option<String>,
     /// Single-use high-risk step-up receipt when `purpose == "reauth"`.
@@ -700,6 +702,10 @@ pub async fn verify_android_biometric_challenge(
         .await
         .map_err(|_| ClientError::InvalidResponse)?;
     Ok(AndroidBiometricVerifyOutcome {
+        owner_id: val
+            .get("ownerId")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
         access_token: val
             .get("accessToken")
             .and_then(|v| v.as_str())
