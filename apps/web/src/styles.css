@@ -700,20 +700,27 @@ body {
   min-width: 0;
 }
 
-.raw-detail {
-  margin-top: 10px;
-}
-
-.raw-detail > summary {
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  user-select: none;
-}
-
-.raw-detail > summary:hover {
+.detail-context {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  line-height: 1.5;
   color: var(--text-secondary);
+}
+
+.detail-prose {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.detail-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
 }
 
 .transcript-disclosure {

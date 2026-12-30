@@ -32,6 +32,15 @@ struct CachedOrcaItem {
     bot_name: Option<String>,
     item_number: i64,
     version: i64,
+    option_labels: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExtractedBotQuestion {
+    summary: Option<String>,
+    context: Option<String>,
+    options: Vec<DecisionOption>,
+    recommended_option_id: Option<String>,
 }
 
 /// Adapter driving the local `orca` CLI for chat, terminal, and bot decision synchronization.
@@ -399,15 +408,14 @@ impl OrcaAdapter {
                     Some(name) => format!("[{name}] {raw_title}"),
                     None => raw_title.to_owned(),
                 };
-                let (question_prompt, options) = extract_bot_item_question(&item);
-                let summary = question_prompt
-                    .or_else(|| {
-                        item.get("summary")
-                            .or_else(|| item.get("body"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_else(|| title.clone());
+                let extracted = extract_bot_item_question(&item);
+                let summary = extracted.summary.unwrap_or_else(|| title.clone());
+                let detail = build_compact_bot_item_detail(
+                    &item,
+                    bot_name.as_deref(),
+                    num,
+                    extracted.context.as_deref(),
+                );
                 let session_id = item
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -417,17 +425,23 @@ impl OrcaAdapter {
                         None => format!("orca-item:{num}"),
                     });
 
-                let kind = if options.is_empty() {
+                let kind = if extracted.options.is_empty() {
                     DecisionKind::Freeform
                 } else {
                     DecisionKind::Choice
                 };
+                let option_labels = extracted
+                    .options
+                    .iter()
+                    .map(|opt| (opt.id.clone(), opt.label.clone()))
+                    .collect();
                 cache.insert(
                     external_ref.clone(),
                     CachedOrcaItem {
                         bot_name: bot_name.clone(),
                         item_number: num,
                         version,
+                        option_labels,
                     },
                 );
                 new_decisions.push(DecisionOpenPayload {
@@ -436,9 +450,9 @@ impl OrcaAdapter {
                     kind,
                     title,
                     summary,
-                    detail: item,
-                    options,
-                    recommended_option_id: None,
+                    detail,
+                    options: extracted.options,
+                    recommended_option_id: extracted.recommended_option_id,
                     allow_free_text: true,
                     expires_at: None,
                 });
@@ -474,7 +488,15 @@ impl OrcaAdapter {
         let base_comment = resolution
             .free_text
             .clone()
-            .or_else(|| resolution.option_id.clone())
+            .or_else(|| {
+                resolution.option_id.as_ref().map(|opt_id| {
+                    cached
+                        .option_labels
+                        .get(opt_id)
+                        .cloned()
+                        .unwrap_or_else(|| opt_id.clone())
+                })
+            })
             .or_else(|| resolution.reason.clone())
             .unwrap_or_else(|| "Resolved via mobile client".to_owned());
         let comment = if resolution.approved == Some(false) {
@@ -751,62 +773,133 @@ impl OrcaAdapter {
     }
 }
 
-fn extract_bot_item_question(item: &Value) -> (Option<String>, Vec<DecisionOption>) {
-    if let Some(q_obj) = item.get("question") {
-        let prompt = q_obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                q_obj
-                    .get("questions")
-                    .and_then(Value::as_array)
-                    .and_then(|qs| qs.first())
-                    .and_then(|q0| q0.get("prompt"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
-        let raw_opts = q_obj.get("options").and_then(Value::as_array).or_else(|| {
-            q_obj
-                .get("questions")
-                .and_then(Value::as_array)
-                .and_then(|qs| qs.first())
-                .and_then(|q0| q0.get("options"))
-                .and_then(Value::as_array)
-        });
-        let opts = parse_option_array(raw_opts);
-        return (prompt, opts);
-    }
-    let opts = parse_option_array(item.get("options").and_then(Value::as_array));
-    (None, opts)
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
-fn parse_option_array(raw: Option<&Vec<Value>>) -> Vec<DecisionOption> {
+fn build_compact_bot_item_detail(
+    item: &Value,
+    bot_name: Option<&str>,
+    item_number: i64,
+    context: Option<&str>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("source".to_owned(), Value::String("orca_item".to_owned()));
+    if let Some(name) = bot_name.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("botName".to_owned(), Value::String(name.to_owned()));
+    }
+    map.insert("itemNumber".to_owned(), json!(item_number));
+    if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("context".to_owned(), Value::String(ctx.to_owned()));
+    }
+    if let Some(done_means) = non_empty_str(item.get("doneMeans")) {
+        map.insert("doneMeans".to_owned(), Value::String(done_means));
+    }
+    Value::Object(map)
+}
+
+fn extract_bot_item_question(item: &Value) -> ExtractedBotQuestion {
+    if let Some(q_obj) = item.get("question") {
+        let first_decision = q_obj
+            .get("decisions")
+            .and_then(Value::as_array)
+            .and_then(|ds| ds.first());
+        let first_legacy_q = q_obj
+            .get("questions")
+            .and_then(Value::as_array)
+            .and_then(|qs| qs.first());
+
+        let summary = first_decision
+            .and_then(|d0| non_empty_str(d0.get("question")))
+            .or_else(|| non_empty_str(q_obj.get("prompt")))
+            .or_else(|| first_legacy_q.and_then(|q0| non_empty_str(q0.get("prompt"))))
+            .or_else(|| non_empty_str(q_obj.get("gist")))
+            .or_else(|| non_empty_str(q_obj.get("text")))
+            .or_else(|| non_empty_str(item.get("summary")))
+            .or_else(|| non_empty_str(item.get("body")));
+
+        let context = non_empty_str(q_obj.get("gist"))
+            .filter(|gist| summary.as_deref() != Some(gist.as_str()));
+
+        let raw_opts = first_decision
+            .and_then(|d0| d0.get("replies").and_then(Value::as_array))
+            .or_else(|| q_obj.get("options").and_then(Value::as_array))
+            .or_else(|| first_legacy_q.and_then(|q0| q0.get("options").and_then(Value::as_array)))
+            .or_else(|| item.get("options").and_then(Value::as_array));
+
+        let (options, recommended_option_id) = parse_option_array(raw_opts);
+        return ExtractedBotQuestion {
+            summary,
+            context,
+            options,
+            recommended_option_id,
+        };
+    }
+
+    let summary = non_empty_str(item.get("summary")).or_else(|| non_empty_str(item.get("body")));
+    let (options, recommended_option_id) =
+        parse_option_array(item.get("options").and_then(Value::as_array));
+    ExtractedBotQuestion {
+        summary,
+        context: None,
+        options,
+        recommended_option_id,
+    }
+}
+
+fn parse_option_array(raw: Option<&Vec<Value>>) -> (Vec<DecisionOption>, Option<String>) {
     let Some(arr) = raw else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    arr.iter()
+    let mut parsed = Vec::new();
+    let mut recommended_idx: Option<usize> = None;
+
+    for (i, o) in arr.iter().enumerate() {
+        let Some(label) = o
+            .as_str()
+            .or_else(|| o.get("label").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = o
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("opt_{i}"));
+        let is_recommended = o
+            .get("recommended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_recommended && recommended_idx.is_none() {
+            recommended_idx = Some(parsed.len());
+        }
+        parsed.push((id, label.to_owned()));
+    }
+
+    let primary_idx = recommended_idx.unwrap_or(0);
+    let recommended_option_id =
+        recommended_idx.and_then(|idx| parsed.get(idx).map(|(id, _)| id.clone()));
+    let options = parsed
+        .into_iter()
         .enumerate()
-        .filter_map(|(i, o)| {
-            let label = o
-                .as_str()
-                .or_else(|| o.get("label").and_then(Value::as_str))?;
-            let id = o
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("opt_{i}"));
-            Some(DecisionOption {
-                id,
-                label: label.to_owned(),
-                style: if i == 0 {
-                    DecisionOptionStyle::Primary
-                } else {
-                    DecisionOptionStyle::Secondary
-                },
-            })
+        .map(|(idx, (id, label))| DecisionOption {
+            id,
+            label,
+            style: if idx == primary_idx {
+                DecisionOptionStyle::Primary
+            } else {
+                DecisionOptionStyle::Secondary
+            },
         })
-        .collect()
+        .collect();
+    (options, recommended_option_id)
 }
 
 fn map_orca_status(raw: &str) -> RemoteSessionStatus {
@@ -818,5 +911,145 @@ fn map_orca_status(raw: &str) -> RemoteSessionStatus {
         "done" | "completed" | "finished" => RemoteSessionStatus::Done,
         "failed" | "error" => RemoteSessionStatus::Failed,
         _ => RemoteSessionStatus::Idle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_bot_item_question_handles_real_orca_decisions_and_compact_detail() {
+        let item = json!({
+            "number": 42,
+            "version": 3,
+            "status": "needs-you",
+            "title": "Approve release channel",
+            "doneMeans": "Release channel selected and CI triggered",
+            "links": [{ "url": "https://example.invalid/pr/1" }],
+            "dispatches": [{ "id": "ctx_ignored" }],
+            "assignee": "bot-release",
+            "uid": "uid_secret_shape",
+            "question": {
+                "gist": "All smoke tests passed on staging with zero regressions.",
+                "text": "Fallback question text",
+                "decisions": [
+                    {
+                        "question": "Which channel should we publish to?",
+                        "replies": [
+                            { "label": "Hold for tomorrow" },
+                            { "label": "Ship to beta now", "recommended": true },
+                            { "label": "Skip release" }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let extracted = extract_bot_item_question(&item);
+        assert_eq!(
+            extracted.summary.as_deref(),
+            Some("Which channel should we publish to?")
+        );
+        assert_eq!(
+            extracted.context.as_deref(),
+            Some("All smoke tests passed on staging with zero regressions.")
+        );
+        assert_eq!(extracted.options.len(), 3);
+        assert_eq!(extracted.recommended_option_id.as_deref(), Some("opt_1"));
+        assert_eq!(extracted.options[0].style, DecisionOptionStyle::Secondary);
+        assert_eq!(extracted.options[1].style, DecisionOptionStyle::Primary);
+        assert_eq!(extracted.options[1].label, "Ship to beta now");
+
+        let detail = build_compact_bot_item_detail(
+            &item,
+            Some("release-bot"),
+            42,
+            extracted.context.as_deref(),
+        );
+        assert_eq!(detail["source"], "orca_item");
+        assert_eq!(detail["botName"], "release-bot");
+        assert_eq!(detail["itemNumber"], 42);
+        assert_eq!(
+            detail["context"],
+            "All smoke tests passed on staging with zero regressions."
+        );
+        assert_eq!(
+            detail["doneMeans"],
+            "Release channel selected and CI triggered"
+        );
+        assert!(detail.get("links").is_none());
+        assert!(detail.get("dispatches").is_none());
+        assert!(detail.get("assignee").is_none());
+        assert!(detail.get("uid").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_decision_forwards_human_option_label_to_orca()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gesang-orca-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let args_log = dir.join("args.log");
+        let fake_orca = dir.join("fake-orca");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            args_log.display()
+        );
+        std::fs::write(&fake_orca, script)?;
+        let mut perms = std::fs::metadata(&fake_orca)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_orca, perms)?;
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let adapter = OrcaAdapter::new(
+            fake_orca.to_string_lossy().into_owned(),
+            WorkspaceAllowlist::from_roots(&[])?,
+            tx,
+        );
+        let mut option_labels = HashMap::new();
+        option_labels.insert("opt_1".to_owned(), "Ship to beta now".to_owned());
+        adapter
+            .bot_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "orca-item:release-bot:42:3".to_owned(),
+                CachedOrcaItem {
+                    bot_name: Some("release-bot".to_owned()),
+                    item_number: 42,
+                    version: 3,
+                    option_labels,
+                },
+            );
+
+        let res = adapter
+            .resolve_decision(
+                None,
+                "orca-item:release-bot:42:3",
+                &PendingResolution {
+                    option_id: Some("opt_1".to_owned()),
+                    free_text: None,
+                    approved: Some(true),
+                    reason: None,
+                },
+            )
+            .await
+            .ok_or("cached item did not match")?;
+        assert!(res.is_ok(), "expected resolve_decision Ok, got {res:?}");
+
+        let logged = std::fs::read_to_string(&args_log)?;
+        assert!(
+            logged.contains("--comment=Ship to beta now"),
+            "expected human label in orca args, got: {logged}"
+        );
+        assert!(
+            !logged.contains("--comment=opt_1"),
+            "option_id must not leak as comment: {logged}"
+        );
+        assert!(rx.try_recv().is_ok());
+        Ok(())
     }
 }

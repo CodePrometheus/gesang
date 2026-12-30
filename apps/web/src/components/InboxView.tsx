@@ -38,24 +38,76 @@ function statusTagClass(status: DecisionCardView["status"]): string {
   }
 }
 
-function extractCommandSnippet(detail: unknown): string | null {
-  if (!detail || typeof detail !== "object") return null;
-  const record = detail as Record<string, unknown>;
-  if (typeof record.command === "string" && record.command.trim().length > 0) {
-    return record.command;
-  }
-  if (typeof record.commandPreview === "string" && record.commandPreview.trim().length > 0) {
-    return record.commandPreview;
-  }
-  return null;
+interface StructuredDetail {
+  command: string | null;
+  context: string | null;
+  proseBody: string | null;
+  doneMeans: string | null;
+  cwd: string | null;
+  toolName: string | null;
+  pills: string[];
 }
 
-function extractRawMetadata(detail: unknown): string | null {
-  if (!detail || typeof detail !== "object") return null;
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function extractStructuredDetail(detail: unknown, summary: string): StructuredDetail {
+  const empty: StructuredDetail = {
+    command: null,
+    context: null,
+    proseBody: null,
+    doneMeans: null,
+    cwd: null,
+    toolName: null,
+    pills: [],
+  };
+  if (!detail || typeof detail !== "object") return empty;
   const record = detail as Record<string, unknown>;
-  if (Object.keys(record).length === 0) return null;
-  if (extractCommandSnippet(detail) !== null) return null;
-  return JSON.stringify(detail, null, 2);
+  const summaryTrimmed = summary.trim();
+
+  const command = asNonEmptyString(record.command) ?? asNonEmptyString(record.commandPreview);
+  const rawContext =
+    asNonEmptyString(record.context) ?? asNonEmptyString(record.questionText);
+  const context = rawContext && rawContext !== summaryTrimmed ? rawContext : null;
+
+  const rawBody = asNonEmptyString(record.body);
+  const proseBody =
+    rawBody && rawBody !== summaryTrimmed && rawBody !== rawContext ? rawBody : null;
+
+  const doneMeans = asNonEmptyString(record.doneMeans);
+  const cwd = asNonEmptyString(record.cwd);
+  const toolName = asNonEmptyString(record.toolName);
+
+  const pills: string[] = [];
+  if (toolName) pills.push(`Tool: ${toolName}`);
+  if (cwd) pills.push(`CWD: ${cwd}`);
+
+  const botName = asNonEmptyString(record.botName);
+  const itemNumber = typeof record.itemNumber === "number" ? record.itemNumber : null;
+  if (botName && itemNumber !== null) {
+    pills.push(`Bot: ${botName} #${itemNumber}`);
+  } else if (itemNumber !== null) {
+    pills.push(`Item #${itemNumber}`);
+  }
+
+  const category = asNonEmptyString(record.category);
+  const scope = asNonEmptyString(record.scope);
+  if (category) pills.push(`Category: ${category}`);
+  if (scope) pills.push(`Scope: ${scope}`);
+
+  const lineageKind = asNonEmptyString(record.kind);
+  const slug = asNonEmptyString(record.slug);
+  const revision = typeof record.revision === "number" ? record.revision : null;
+  const contentSha = asNonEmptyString(record.contentSha256);
+  if (lineageKind) pills.push(`Stage: ${lineageKind}`);
+  if (slug) pills.push(`Slug: ${slug}`);
+  if (revision !== null) pills.push(`Revision: r${revision}`);
+  if (contentSha) pills.push(`SHA-256: ${contentSha.slice(0, 10)}`);
+
+  return { command, context, proseBody, doneMeans, cwd, toolName, pills };
 }
 
 export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }: InboxViewProps) {
@@ -198,8 +250,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
       ) : (
         <div className="card-stack">
           {visible.map((card) => {
-            const snippet = extractCommandSnippet(card.detail);
-            const rawMetadata = extractRawMetadata(card.detail);
+            const detail = extractStructuredDetail(card.detail, card.summary);
+            const snippet = detail.command;
             const isLong =
               snippet !== null && (snippet.length > 180 || snippet.split("\n").length > 6);
             const isExpanded = Boolean(expandedIds[card.decisionId]);
@@ -227,7 +279,28 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                 </div>
 
                 <h2 className="card-title">{card.title}</h2>
+                {detail.context && (
+                  <p className="detail-context">{detail.context}</p>
+                )}
                 <p className="secondary text-sm">{card.summary}</p>
+                {detail.proseBody && (
+                  <p className="detail-prose">{detail.proseBody}</p>
+                )}
+                {detail.doneMeans && (
+                  <p className="muted text-xs mt-2">
+                    <span className="font-medium">Done when:</span> {detail.doneMeans}
+                  </p>
+                )}
+
+                {detail.pills.length > 0 && (
+                  <div className="detail-pills">
+                    {detail.pills.map((pill) => (
+                      <span key={pill} className="tag mono">
+                        {pill}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {shownSnippet !== null && (
                   <div>
@@ -247,13 +320,6 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                       </button>
                     )}
                   </div>
-                )}
-
-                {rawMetadata !== null && (
-                  <details className="raw-detail">
-                    <summary>Inspect details</summary>
-                    <pre className="code-block">{rawMetadata}</pre>
-                  </details>
                 )}
 
                 {timeoutText && (
