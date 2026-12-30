@@ -25,6 +25,7 @@ export interface StreamHubEventsOptions {
   reconnect?: boolean | undefined;
   reconnectDelayMs?: number | undefined;
   maxReconnectAttempts?: number | undefined;
+  onOpen?: (() => void) | undefined;
   onReset?: ((event: HubSseEvent) => void | Promise<void>) | undefined;
   onError?: ((error: unknown) => void) | undefined;
 }

@@ -663,6 +663,7 @@ export class GesangClient {
       }
 
       attempts = 0;
+      options.onOpen?.();
       try {
         for await (const frame of parseSseFrames(response.body, options.signal)) {
           if (options.signal?.aborted) {

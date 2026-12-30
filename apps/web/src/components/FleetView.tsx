@@ -68,6 +68,7 @@ export function FleetView({
 
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [enrollOpen, setEnrollOpen] = useState(false);
+  const transcriptScrollRef = useRef<HTMLDivElement>(null);
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
@@ -122,6 +123,12 @@ export function FleetView({
     void loadMessages(selectedKey.nodeId, selectedKey.sessionId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey?.nodeId, selectedKey?.sessionId]);
+
+  useEffect(() => {
+    if (loadingMessages || !transcriptScrollRef.current) return;
+    const el = transcriptScrollRef.current;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, loadingMessages, selectedKey?.nodeId, selectedKey?.sessionId]);
 
   async function handleSend() {
     if (!selectedKey || !draft.trim() || sending) return;
@@ -257,7 +264,7 @@ export function FleetView({
                               }}
                             >
                               <span className="session-row-top">
-                                <span className="row-gap truncate">
+                                <span className="inline-title">
                                   <span className={sessionDotClass(sess.status)} />
                                   <span className="font-medium truncate">{sess.title}</span>
                                 </span>
@@ -328,7 +335,7 @@ export function FleetView({
                 </div>
               </header>
 
-              <div className="split-detail-scroll">
+              <div className="split-detail-scroll" ref={transcriptScrollRef}>
                 {selectedNode?.status === "offline" && (
                   <div className="callout callout-warn">
                     This host is currently offline. Messages cannot be fetched or delivered until
@@ -358,6 +365,21 @@ export function FleetView({
                         : msg.role === "tool" || msg.role === "system"
                           ? msg.role
                           : "assistant";
+                    if (role === "tool" || role === "system") {
+                      const firstLine = (msg.text.split("\n")[0] ?? "").trim();
+                      const preview =
+                        firstLine.length > 100 ? `${firstLine.slice(0, 100)}...` : firstLine;
+                      return (
+                        <details key={msg.id} className="transcript-disclosure">
+                          <summary>
+                            <span className="font-medium">{msg.role}</span>
+                            {msg.createdAt ? ` · ${formatRelativeTime(msg.createdAt)}` : ""}
+                            {preview ? ` — ${preview}` : ""}
+                          </summary>
+                          <pre>{msg.text}</pre>
+                        </details>
+                      );
+                    }
                     return (
                       <article key={msg.id} className={`msg-card ${role}`}>
                         <div className="muted text-xs">
@@ -649,7 +671,7 @@ function EnrollNodeDialog({
   }
 
   const enrollCommand = result
-    ? `gesang-node enroll --hub ${baseUrl || window.location.origin} --token ${result.enrollmentToken} --name ${result.name}`
+    ? `gesang-node enroll --hub ${baseUrl || window.location.origin} --token ${result.enrollmentToken} --name ${result.name} --os linux`
     : "";
 
   return (
@@ -704,6 +726,7 @@ function EnrollNodeDialog({
             run the command below on your target machine before it expires.
           </div>
           <pre className="code-block">{enrollCommand}</pre>
+          <p className="muted text-xs">Replace --os linux with --os macos on macOS hosts.</p>
           <div className="dialog-actions">
             <button
               type="button"

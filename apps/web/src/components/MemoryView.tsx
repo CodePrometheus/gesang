@@ -178,7 +178,7 @@ export function MemoryView({
                   onClick={() => setSegment("lineage")}
                 >
                   Lineage (<span className="tabular">{lineageDocs.length}</span>)
-                  {driftedCount > 0 ? " *" : ""}
+                  {driftedCount > 0 && <span className="status-dot warn" aria-hidden="true" />}
                 </button>
               </div>
               <button type="button" className="btn" onClick={() => setProposeOpen(true)}>
@@ -222,7 +222,7 @@ export function MemoryView({
           )}
 
           <div className="row-between mb-3">
-            <form className="row-gap" onSubmit={(e) => void handleSearch(e)}>
+            <form className="search-form" onSubmit={(e) => void handleSearch(e)}>
               <label htmlFor="memory-search" className="visually-hidden">
                 Search global memories
               </label>
@@ -374,7 +374,7 @@ export function MemoryView({
                       onClick={() => setSelectedDocId(doc.docId)}
                     >
                       <span className="row-between">
-                        <span className="row-gap truncate">
+                        <span className="inline-title">
                           <span
                             className={
                               doc.status === "frozen" ? "status-dot ok" : "status-dot"

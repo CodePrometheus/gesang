@@ -107,7 +107,7 @@ export function SettingsView({
                 <th scope="col">Status</th>
                 <th scope="col">OS</th>
                 <th scope="col">Tags</th>
-                <th scope="col">Sessions</th>
+                <th scope="col" className="num">Sessions</th>
                 <th scope="col">Last seen</th>
                 <th scope="col">Action</th>
               </tr>
@@ -135,7 +135,7 @@ export function SettingsView({
                     </td>
                     <td>{node.os === "macos" ? "macOS" : "Linux"}</td>
                     <td>{node.tags.length > 0 ? node.tags.join(", ") : "—"}</td>
-                    <td className="tabular">{node.activeSessionCount}</td>
+                    <td className="num tabular">{node.activeSessionCount}</td>
                     <td className="tabular muted">{formatRelativeTime(node.lastSeenAt)}</td>
                     <td>
                       <button

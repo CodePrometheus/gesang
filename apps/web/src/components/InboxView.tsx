@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { DecisionCardView, DecisionKind, GesangClient } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
 
@@ -38,7 +38,7 @@ function statusTagClass(status: DecisionCardView["status"]): string {
   }
 }
 
-function extractSnippet(detail: unknown): string | null {
+function extractCommandSnippet(detail: unknown): string | null {
   if (!detail || typeof detail !== "object") return null;
   const record = detail as Record<string, unknown>;
   if (typeof record.command === "string" && record.command.trim().length > 0) {
@@ -47,17 +47,34 @@ function extractSnippet(detail: unknown): string | null {
   if (typeof record.commandPreview === "string" && record.commandPreview.trim().length > 0) {
     return record.commandPreview;
   }
-  const keys = Object.keys(record);
-  if (keys.length === 0) return null;
+  return null;
+}
+
+function extractRawMetadata(detail: unknown): string | null {
+  if (!detail || typeof detail !== "object") return null;
+  const record = detail as Record<string, unknown>;
+  if (Object.keys(record).length === 0) return null;
+  if (extractCommandSnippet(detail) !== null) return null;
   return JSON.stringify(detail, null, 2);
 }
 
 export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }: InboxViewProps) {
   const [filter, setFilter] = useState<InboxFilter>("pending");
   const [resolvingIds, setResolvingIds] = useState<Record<string, string>>({});
+  const [timeoutWarnings, setTimeoutWarnings] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const dispatchTimers = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      for (const timerId of Object.values(dispatchTimers.current)) {
+        window.clearTimeout(timerId);
+      }
+      dispatchTimers.current = {};
+    };
+  }, []);
 
   const pending = useMemo(
     () => decisions.filter((d) => d.status === "pending"),
@@ -78,6 +95,15 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
       delete next[card.decisionId];
       return next;
     });
+    setTimeoutWarnings((prev) => {
+      const next = { ...prev };
+      delete next[card.decisionId];
+      return next;
+    });
+    if (dispatchTimers.current[card.decisionId] !== undefined) {
+      window.clearTimeout(dispatchTimers.current[card.decisionId]);
+      delete dispatchTimers.current[card.decisionId];
+    }
     setResolvingIds((prev) => ({ ...prev, [card.decisionId]: "Confirming..." }));
     try {
       const outcome = await client.resolveDecision(card.decisionId, input);
@@ -86,6 +112,19 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
           ...prev,
           [card.decisionId]: "Sent to host — awaiting confirmation...",
         }));
+        dispatchTimers.current[card.decisionId] = window.setTimeout(() => {
+          delete dispatchTimers.current[card.decisionId];
+          setResolvingIds((prev) => {
+            const next = { ...prev };
+            delete next[card.decisionId];
+            return next;
+          });
+          setTimeoutWarnings((prev) => ({
+            ...prev,
+            [card.decisionId]:
+              "Still awaiting host confirmation — you can refresh or retry.",
+          }));
+        }, 8000);
         onAnnounce(`Sent decision for ${card.title} to ${card.nodeName}.`);
       } else {
         setResolvingIds((prev) => {
@@ -159,7 +198,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
       ) : (
         <div className="card-stack">
           {visible.map((card) => {
-            const snippet = extractSnippet(card.detail);
+            const snippet = extractCommandSnippet(card.detail);
+            const rawMetadata = extractRawMetadata(card.detail);
             const isLong =
               snippet !== null && (snippet.length > 180 || snippet.split("\n").length > 6);
             const isExpanded = Boolean(expandedIds[card.decisionId]);
@@ -168,6 +208,7 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                 ? `${snippet.split("\n").slice(0, 6).join("\n").slice(0, 180)}...`
                 : snippet;
             const statusText = resolvingIds[card.decisionId];
+            const timeoutText = timeoutWarnings[card.decisionId];
             const errorText = errors[card.decisionId];
             const replyText = replyDrafts[card.decisionId] ?? "";
 
@@ -205,6 +246,19 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
                         {isExpanded ? "Show less" : "Show more"}
                       </button>
                     )}
+                  </div>
+                )}
+
+                {rawMetadata !== null && (
+                  <details className="raw-detail">
+                    <summary>Inspect details</summary>
+                    <pre className="code-block">{rawMetadata}</pre>
+                  </details>
+                )}
+
+                {timeoutText && (
+                  <div className="callout callout-warn mt-3" role="status">
+                    {timeoutText}
                   </div>
                 )}
 

@@ -212,6 +212,9 @@ export function App() {
         for await (const ev of client.streamHubEvents({
           signal: ac.signal,
           reconnect: true,
+          onOpen: () => {
+            if (!ac.signal.aborted) setSseState("live");
+          },
           onReset: () => {
             void refreshHub();
           },

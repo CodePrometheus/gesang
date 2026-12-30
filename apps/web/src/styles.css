@@ -341,6 +341,7 @@ body {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   overflow: hidden;
   background: var(--bg-canvas);
 }
@@ -362,7 +363,16 @@ body {
   padding: 24px 28px;
 }
 
+.view-container:not(.flush) {
+  max-width: 960px;
+  width: 100%;
+}
+
 .view-container.flush {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  max-width: none;
   padding: 0;
   overflow: hidden;
   display: flex;
@@ -397,6 +407,7 @@ body {
   display: grid;
   grid-template-columns: 360px minmax(0, 1fr);
   flex: 1;
+  height: 100%;
   min-height: 0;
   overflow: hidden;
 }
@@ -593,6 +604,9 @@ body {
 }
 
 .segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-height: 28px;
   padding: 4px 10px;
   border: 1px solid transparent;
@@ -653,7 +667,82 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-width: 920px;
+  max-width: none;
+  width: 100%;
+}
+
+.inline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: nowrap;
+}
+
+.inline-title > .status-dot {
+  flex: none;
+}
+
+.search-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex: 1;
+  min-width: 220px;
+  max-width: 440px;
+}
+
+.search-form .input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.raw-detail {
+  margin-top: 10px;
+}
+
+.raw-detail > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.raw-detail > summary:hover {
+  color: var(--text-secondary);
+}
+
+.transcript-disclosure {
+  max-width: 780px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.transcript-disclosure > summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  list-style-position: inside;
+}
+
+.transcript-disclosure > pre {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .card-meta {
@@ -929,7 +1018,12 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
-  background: var(--bg-subtle);
+  background: var(--bg-surface);
+}
+
+.data-table th.num,
+.data-table td.num {
+  text-align: right;
 }
 
 /* Empty State */
