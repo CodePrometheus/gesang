@@ -1,9 +1,19 @@
+FROM node:22-bookworm-slim AS web-builder
+
+WORKDIR /web
+RUN corepack enable && corepack prepare pnpm@10 --activate
+COPY packages/sdk ./packages/sdk
+COPY apps/web ./apps/web
+RUN pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build \
+    && pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web run build
+
 FROM rust:1.100.0-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY xtask ./xtask
+COPY --from=web-builder /web/apps/web/dist ./apps/web/dist
 
 RUN cargo build --release --locked -p gesang-cli -p gesang-node -p gesang-mcp
 

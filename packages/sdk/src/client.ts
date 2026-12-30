@@ -29,6 +29,7 @@ import type {
   GrantSelection,
   HeldChange,
   HubSseEvent,
+  HubVersionResponse,
   LineageDocRecord,
   LineageDriftReport,
   LoopChange,
@@ -46,10 +47,12 @@ import type {
   NodeCommandAccepted,
   NodeEnrollmentResponse,
   NodeRecord,
+  NodeUpgradeDispatchResponse,
   ProposeLineageFreezeResponse,
   ProposeMemoryRequest,
   ProposeMemoryResponse,
   PublishedArtifact,
+  ReleaseManifest,
   RemoteSessionMessageView,
   RemoteSessionStatus,
   RemoteSessionView,
@@ -824,6 +827,38 @@ export class GesangClient {
       `/v1/lineage/${encodeURIComponent(docId)}/propose-freeze`,
       { signal },
     );
+  }
+
+  async getHubVersion(signal?: AbortSignal): Promise<HubVersionResponse> {
+    return this.requestJson<HubVersionResponse>("GET", "/v1/version", { signal });
+  }
+
+  async getReleaseManifest(signal?: AbortSignal): Promise<ReleaseManifest> {
+    return this.requestJson<ReleaseManifest>("GET", "/v1/releases/manifest", { signal });
+  }
+
+  async upgradeNode(
+    nodeId: string,
+    targetVersion?: string,
+    signal?: AbortSignal,
+  ): Promise<NodeUpgradeDispatchResponse> {
+    const body = targetVersion ? { targetVersion } : {};
+    return this.requestJson<NodeUpgradeDispatchResponse>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/upgrade`,
+      { body, signal },
+    );
+  }
+
+  async upgradeAllNodes(
+    targetVersion?: string,
+    signal?: AbortSignal,
+  ): Promise<NodeUpgradeDispatchResponse> {
+    const body = targetVersion ? { targetVersion } : {};
+    return this.requestJson<NodeUpgradeDispatchResponse>("POST", "/v1/nodes/upgrade-all", {
+      body,
+      signal,
+    });
   }
 
   private async requestJson<T>(

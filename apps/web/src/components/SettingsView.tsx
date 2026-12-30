@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { GesangClient, NodeRecord } from "@gesang/sdk";
+import type { GesangClient, HubVersionResponse, NodeRecord } from "@gesang/sdk";
 import { formatRelativeTime, type ThemePreference } from "../state/storage.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
 
@@ -8,6 +8,7 @@ interface SettingsViewProps {
   baseUrl: string;
   sseState: "live" | "reconnecting" | "offline";
   nodes: NodeRecord[];
+  hubVersion?: HubVersionResponse | null;
   themePref: ThemePreference;
   systemScheme: "light" | "dark";
   onChangeTheme: (pref: ThemePreference) => void;
@@ -22,6 +23,7 @@ export function SettingsView({
   baseUrl,
   sseState,
   nodes,
+  hubVersion,
   themePref,
   systemScheme,
   onChangeTheme,
@@ -32,7 +34,42 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [revokeTarget, setRevokeTarget] = useState<NodeRecord | null>(null);
   const [signOutOpen, setSignOutOpen] = useState(false);
+  const [upgradingIds, setUpgradingIds] = useState<Record<string, boolean>>({});
+  const [upgradingAll, setUpgradingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const targetNodeVersion = hubVersion?.latestNodeVersion ?? hubVersion?.serverVersion ?? null;
+  const hasOutdatedNodes =
+    targetNodeVersion !== null &&
+    nodes.some((n) => n.status === "online" && n.version !== targetNodeVersion);
+
+  async function handleUpgradeNode(node: NodeRecord) {
+    setError(null);
+    setUpgradingIds((prev) => ({ ...prev, [node.nodeId]: true }));
+    try {
+      await client.upgradeNode(node.nodeId, targetNodeVersion ?? undefined);
+      onAnnounce(`Upgrade dispatched to ${node.name}.`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to dispatch upgrade.");
+    } finally {
+      setUpgradingIds((prev) => ({ ...prev, [node.nodeId]: false }));
+    }
+  }
+
+  async function handleUpgradeAll() {
+    setError(null);
+    setUpgradingAll(true);
+    try {
+      const res = await client.upgradeAllNodes(targetNodeVersion ?? undefined);
+      onAnnounce(`Upgrade dispatched to ${res.dispatchedNodeIds.length} host(s).`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to dispatch upgrade.");
+    } finally {
+      setUpgradingAll(false);
+    }
+  }
 
   async function handleRevokeNode() {
     if (!revokeTarget) return;
@@ -99,12 +136,28 @@ export function SettingsView({
         </section>
 
         <section className="data-table-wrap">
+          {hasOutdatedNodes && (
+            <div className="row-between p-3">
+              <span className="text-xs muted">
+                Target host version: <span className="mono">{targetNodeVersion}</span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={upgradingAll}
+                onClick={() => void handleUpgradeAll()}
+              >
+                {upgradingAll ? "Upgrading..." : "Upgrade all outdated hosts"}
+              </button>
+            </div>
+          )}
           <table className="data-table">
             <caption>Connected hosts ({nodes.length})</caption>
             <thead>
               <tr>
                 <th scope="col">Host</th>
                 <th scope="col">Status</th>
+                <th scope="col">Version</th>
                 <th scope="col">OS</th>
                 <th scope="col">Tags</th>
                 <th scope="col" className="num">Sessions</th>
@@ -115,40 +168,74 @@ export function SettingsView({
             <tbody>
               {nodes.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="muted">
+                  <td colSpan={8} className="muted">
                     No hosts enrolled yet.
                   </td>
                 </tr>
               ) : (
-                nodes.map((node) => (
-                  <tr key={node.nodeId}>
-                    <td className="font-medium">{node.name}</td>
-                    <td>
-                      <span className="row-gap">
-                        <span
-                          className={
-                            node.status === "online" ? "status-dot ok" : "status-dot"
-                          }
-                        />
-                        <span>{node.status === "online" ? "Online" : "Offline"}</span>
-                      </span>
-                    </td>
-                    <td>{node.os === "macos" ? "macOS" : "Linux"}</td>
-                    <td>{node.tags.length > 0 ? node.tags.join(", ") : "—"}</td>
-                    <td className="num tabular">{node.activeSessionCount}</td>
-                    <td className="tabular muted">{formatRelativeTime(node.lastSeenAt)}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        aria-label={`Revoke ${node.name}`}
-                        onClick={() => setRevokeTarget(node)}
-                      >
-                        Revoke
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                nodes.map((node) => {
+                  const isOutdated =
+                    targetNodeVersion !== null && node.version !== targetNodeVersion;
+                  const nodeUpgrading =
+                    Boolean(upgradingIds[node.nodeId]) ||
+                    node.upgradeStatus === "dispatched" ||
+                    node.upgradeStatus === "downloading" ||
+                    node.upgradeStatus === "restarting";
+                  return (
+                    <tr key={node.nodeId}>
+                      <td className="font-medium">{node.name}</td>
+                      <td>
+                        <span className="row-gap">
+                          <span
+                            className={
+                              node.status === "online" ? "status-dot ok" : "status-dot"
+                            }
+                          />
+                          <span>{node.status === "online" ? "Online" : "Offline"}</span>
+                        </span>
+                      </td>
+                      <td>
+                        <span className="row-gap">
+                          <span className="mono text-xs">v{node.version}</span>
+                          {!isOutdated && targetNodeVersion !== null && (
+                            <span className="tag tag-ok">Up to date</span>
+                          )}
+                          {isOutdated && nodeUpgrading && (
+                            <span className="tag tag-warn">Upgrading...</span>
+                          )}
+                        </span>
+                      </td>
+                      <td>{node.os === "macos" ? "macOS" : "Linux"}</td>
+                      <td>{node.tags.length > 0 ? node.tags.join(", ") : "—"}</td>
+                      <td className="num tabular">{node.activeSessionCount}</td>
+                      <td className="tabular muted">{formatRelativeTime(node.lastSeenAt)}</td>
+                      <td>
+                        <div className="row-gap">
+                          {isOutdated && node.status === "online" && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={nodeUpgrading}
+                              onClick={() => void handleUpgradeNode(node)}
+                            >
+                              {nodeUpgrading
+                                ? "Upgrading..."
+                                : `Update to v${targetNodeVersion}`}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            aria-label={`Revoke ${node.name}`}
+                            onClick={() => setRevokeTarget(node)}
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

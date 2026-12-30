@@ -442,6 +442,8 @@ export interface NodeRecord {
   lastSeenAt?: string | null;
   createdAt: string;
   activeSessionCount: number;
+  targetTriple?: string | null;
+  upgradeStatus?: string | null;
 }
 
 export interface CreateNodeEnrollmentRequest {
@@ -706,4 +708,36 @@ export interface LineageDriftReport {
 export interface ProposeLineageFreezeResponse {
   doc: LineageDocRecord;
   decision: DecisionCardView;
+}
+
+export interface HubVersionResponse {
+  serverVersion: string;
+  protocolVersion: number;
+  uiBuildId: string;
+  latestNodeVersion?: string | null;
+  androidLatestVersionCode?: number | null;
+  androidLatestVersionName?: string | null;
+  androidApkSha256?: string | null;
+  androidApkDownloadPath?: string | null;
+  releaseNotes?: string | null;
+}
+
+export interface ReleaseArtifactEntry {
+  name: string;
+  target?: string | null;
+  version: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface ReleaseManifest {
+  version: string;
+  releaseNotes?: string | null;
+  androidVersionCode?: number | null;
+  artifacts: ReleaseArtifactEntry[];
+}
+
+export interface NodeUpgradeDispatchResponse {
+  dispatchedNodeIds: string[];
+  targetVersion: string;
 }

@@ -6,6 +6,7 @@ import {
   type DecisionCardView,
   type GoalSnapshot,
   type HeldChange,
+  type HubVersionResponse,
   type LineageDocRecord,
   type LoopChange,
   type LoopSettings,
@@ -25,7 +26,6 @@ import {
 import { FleetView } from "./components/FleetView.js";
 import { InboxView } from "./components/InboxView.js";
 import { MemoryView } from "./components/MemoryView.js";
-import { MobileDrawer } from "./components/MobileDrawer.js";
 import { RsiView } from "./components/RsiView.js";
 import { SchedulesWebhooksView } from "./components/SchedulesWebhooksView.js";
 import { SettingsView } from "./components/SettingsView.js";
@@ -62,7 +62,6 @@ export function App() {
 
   const [tab, setTab] = useState<PrimaryTab>("inbox");
   const [cloudTab, setCloudTab] = useState<CloudSubTab>("goals");
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [themePref, setThemePref] = useState<ThemePreference>(() => getThemePreference());
   const [systemScheme, setSystemScheme] = useState<"light" | "dark">(() =>
@@ -110,6 +109,9 @@ export function App() {
 
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookTrigger[]>([]);
+  const [hubVersion, setHubVersion] = useState<HubVersionResponse | null>(null);
+  const initialUiBuildId = useRef<string | null>(null);
+  const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
 
   const hubRefreshTimer = useRef<number | null>(null);
 
@@ -197,6 +199,23 @@ export function App() {
     }, 150);
   }, [refreshHub]);
 
+  const checkVersion = useCallback(async () => {
+    try {
+      const ver = await client.getHubVersion();
+      setHubVersion(ver);
+      if (initialUiBuildId.current === null) {
+        initialUiBuildId.current = ver.uiBuildId;
+      } else if (
+        ver.uiBuildId !== initialUiBuildId.current &&
+        ver.uiBuildId !== "dev-unembedded"
+      ) {
+        setUiUpdateAvailable(true);
+      }
+    } catch {
+      // Older hub without /v1/version degrades gracefully.
+    }
+  }, [client]);
+
   // Global Hub SSE observer
   useEffect(() => {
     if (!connected) {
@@ -204,6 +223,7 @@ export function App() {
       return;
     }
     void refreshHub();
+    void checkVersion();
     const ac = new AbortController();
     setSseState("reconnecting");
 
@@ -213,7 +233,10 @@ export function App() {
           signal: ac.signal,
           reconnect: true,
           onOpen: () => {
-            if (!ac.signal.aborted) setSseState("live");
+            if (!ac.signal.aborted) {
+              setSseState("live");
+              void checkVersion();
+            }
           },
           onReset: () => {
             void refreshHub();
@@ -541,7 +564,6 @@ export function App() {
           aria-current={tab === "inbox" ? "page" : undefined}
           onClick={() => {
             setTab("inbox");
-            setDrawerOpen(false);
           }}
         >
           <span className="nav-label">Inbox</span>
@@ -554,7 +576,6 @@ export function App() {
           aria-current={tab === "fleet" ? "page" : undefined}
           onClick={() => {
             setTab("fleet");
-            setDrawerOpen(false);
           }}
         >
           <span className="nav-label">Fleet</span>
@@ -569,7 +590,6 @@ export function App() {
           aria-current={tab === "memory" ? "page" : undefined}
           onClick={() => {
             setTab("memory");
-            setDrawerOpen(false);
           }}
         >
           <span className="nav-label">Memory</span>
@@ -582,7 +602,6 @@ export function App() {
           aria-current={tab === "cloud" ? "page" : undefined}
           onClick={() => {
             setTab("cloud");
-            setDrawerOpen(false);
           }}
         >
           <span className="nav-label">Cloud</span>
@@ -594,7 +613,6 @@ export function App() {
           aria-current={tab === "settings" ? "page" : undefined}
           onClick={() => {
             setTab("settings");
-            setDrawerOpen(false);
           }}
         >
           <span className="nav-label">Settings</span>
@@ -635,21 +653,12 @@ export function App() {
 
       <aside className="sidebar">{navContent}</aside>
 
-      <MobileDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)}>
-        {navContent}
-      </MobileDrawer>
-
       <div className="main-area">
         <header className="mobile-topbar">
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-label="Open navigation"
-            onClick={() => setDrawerOpen(true)}
-          >
-            Menu
-          </button>
-          <span className="font-semibold">gesang</span>
+          <div className="row-gap">
+            <img src={logoSrc} alt="" className="brand-mark" />
+            <span className="font-semibold">Gesang</span>
+          </div>
           <span className="sse-status">
             <span
               className={
@@ -660,10 +669,30 @@ export function App() {
                     : "status-dot err"
               }
             />
+            <span className="text-xs muted">
+              {sseState === "live"
+                ? "Live"
+                : sseState === "reconnecting"
+                  ? "Reconnecting"
+                  : "Offline"}
+            </span>
           </span>
         </header>
 
-        <main id="main-content" className="main-area">
+        {uiUpdateAvailable && (
+          <div className="update-banner" role="status">
+            <span>A newer web console build is live on this hub.</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => window.location.reload()}
+            >
+              Reload now
+            </button>
+          </div>
+        )}
+
+        <main id="main-content" className="main-area app-main">
           {tab === "inbox" && (
             <InboxView
               client={client}
@@ -844,6 +873,7 @@ export function App() {
               baseUrl={baseUrl}
               sseState={sseState}
               nodes={nodes}
+              hubVersion={hubVersion}
               themePref={themePref}
               systemScheme={systemScheme}
               onChangeTheme={handleChangeTheme}
@@ -863,6 +893,68 @@ export function App() {
       <div className="visually-hidden" aria-live="polite">
         {announcement}
       </div>
+
+      <nav className="mobile-bottom-nav" aria-label="Primary navigation">
+        <button
+          type="button"
+          className={tab === "inbox" ? "bottom-nav-item active" : "bottom-nav-item"}
+          aria-current={tab === "inbox" ? "page" : undefined}
+          onClick={() => setTab("inbox")}
+        >
+          <svg viewBox="0 0 24 24" className="bottom-nav-icon" aria-hidden="true">
+            <path d="M4 5h16v11h-4l-2 3h-4l-2-3H4z" />
+          </svg>
+          <span>Inbox</span>
+          {pendingCount > 0 && <span className="bottom-nav-badge">{pendingCount}</span>}
+        </button>
+        <button
+          type="button"
+          className={tab === "fleet" ? "bottom-nav-item active" : "bottom-nav-item"}
+          aria-current={tab === "fleet" ? "page" : undefined}
+          onClick={() => setTab("fleet")}
+        >
+          <svg viewBox="0 0 24 24" className="bottom-nav-icon" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="6" rx="1.5" />
+            <rect x="4" y="14" width="16" height="6" rx="1.5" />
+          </svg>
+          <span>Fleet</span>
+        </button>
+        <button
+          type="button"
+          className={tab === "memory" ? "bottom-nav-item active" : "bottom-nav-item"}
+          aria-current={tab === "memory" ? "page" : undefined}
+          onClick={() => setTab("memory")}
+        >
+          <svg viewBox="0 0 24 24" className="bottom-nav-icon" aria-hidden="true">
+            <path d="M6 4h11a1 1 0 0 1 1 1v15H7a2 2 0 0 1-2-2V5a1 1 0 0 1 1-1z" />
+            <path d="M9 9h6M9 13h4" />
+          </svg>
+          <span>Memory</span>
+        </button>
+        <button
+          type="button"
+          className={tab === "cloud" ? "bottom-nav-item active" : "bottom-nav-item"}
+          aria-current={tab === "cloud" ? "page" : undefined}
+          onClick={() => setTab("cloud")}
+        >
+          <svg viewBox="0 0 24 24" className="bottom-nav-icon" aria-hidden="true">
+            <path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 3.8 3.8 0 0 0 7 18z" />
+          </svg>
+          <span>Cloud</span>
+        </button>
+        <button
+          type="button"
+          className={tab === "settings" ? "bottom-nav-item active" : "bottom-nav-item"}
+          aria-current={tab === "settings" ? "page" : undefined}
+          onClick={() => setTab("settings")}
+        >
+          <svg viewBox="0 0 24 24" className="bottom-nav-icon" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
+          </svg>
+          <span>Settings</span>
+        </button>
+      </nav>
     </div>
   );
 }
