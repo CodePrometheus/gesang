@@ -23,6 +23,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -152,12 +154,13 @@ internal fun RemoteSessionDetailScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val composerHint = stringResource(R.string.remote_composer_hint)
                     Box(
                         modifier =
                             Modifier.weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(colors.surfaceSubtle)
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .padding(horizontal = 12.dp)
                     ) {
                         BasicTextField(
                             value = state.remoteDraft,
@@ -168,12 +171,18 @@ internal fun RemoteSessionDetailScreen(
                             maxLines = 5,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(onSend = { model.sendRemoteMessage() }),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = composerHint },
                             decorationBox = { inner ->
-                                Box {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
                                     if (state.remoteDraft.isEmpty()) {
                                         Text(
-                                            text = stringResource(R.string.remote_composer_hint),
+                                            text = composerHint,
                                             style = MaterialTheme.typography.bodyLarge,
                                             color = colors.inkTertiary,
                                         )
@@ -256,6 +265,7 @@ private fun RemoteMessageEntry(message: RemoteSessionMessageView) {
             Column(
                 modifier =
                     Modifier.fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.surfaceSubtle)
                         .animateContentSize(

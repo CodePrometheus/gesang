@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -232,6 +233,7 @@ private fun MemoryRulesSegment(
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Hairline-bordered cloud search box
+        val searchHint = stringResource(R.string.memory_search_hint)
         Row(
             modifier =
                 Modifier.fillMaxWidth()
@@ -239,26 +241,35 @@ private fun MemoryRulesSegment(
                     .heightIn(min = 48.dp)
                     .background(colors.surface, RoundedCornerShape(10.dp))
                     .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                if (state.memorySearchQuery.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.memory_search_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.inkTertiary,
-                    )
-                }
-                BasicTextField(
-                    value = state.memorySearchQuery,
-                    onValueChange = model::updateMemorySearchQuery,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.inkPrimary),
-                    cursorBrush = SolidColor(colors.accent),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            BasicTextField(
+                value = state.memorySearchQuery,
+                onValueChange = model::updateMemorySearchQuery,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.inkPrimary),
+                cursorBrush = SolidColor(colors.accent),
+                modifier =
+                    Modifier.weight(1f)
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = searchHint },
+                decorationBox = { inner ->
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (state.memorySearchQuery.isEmpty()) {
+                            Text(
+                                text = searchHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkTertiary,
+                            )
+                        }
+                        inner()
+                    }
+                },
+            )
             if (state.memorySearchQuery.isNotEmpty()) {
                 Box(
                     modifier =
@@ -499,12 +510,17 @@ private fun MemoryRuleCard(
                     )
                     Spacer(Modifier.weight(1f))
                     if (confirmRevoke) {
+                        val cancelLabel = stringResource(R.string.cancel_action)
+                        val confirmRevokeLabel = stringResource(R.string.memory_confirm_revoke)
                         TextButton(
                             onClick = { confirmRevoke = false },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier =
+                                Modifier.heightIn(min = 48.dp).semantics {
+                                    contentDescription = "$cancelLabel: ${record.title}"
+                                },
                         ) {
                             Text(
-                                text = stringResource(R.string.cancel_action),
+                                text = cancelLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.inkSecondary,
                             )
@@ -516,22 +532,29 @@ private fun MemoryRuleCard(
                                 onRevoke()
                             },
                             enabled = !revoking,
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier =
+                                Modifier.heightIn(min = 48.dp).semantics {
+                                    contentDescription = "$confirmRevokeLabel: ${record.title}"
+                                },
                         ) {
                             Text(
-                                text = stringResource(R.string.memory_confirm_revoke),
+                                text = confirmRevokeLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.semanticDanger,
                             )
                         }
                     } else {
+                        val revokeLabel = stringResource(R.string.memory_revoke_action)
                         TextButton(
                             onClick = { confirmRevoke = true },
                             enabled = !revoking,
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier =
+                                Modifier.heightIn(min = 48.dp).semantics {
+                                    contentDescription = "$revokeLabel: ${record.title}"
+                                },
                         ) {
                             Text(
-                                text = stringResource(R.string.memory_revoke_action),
+                                text = revokeLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.semanticDanger,
                             )

@@ -26,6 +26,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -260,13 +261,21 @@ private fun DecisionCard(
             )
 
             if (snippet != null) {
+                val canExpand = snippet.length > 180 || snippet.count { it == '\n' } >= 5
                 Spacer(Modifier.height(12.dp))
                 Column(
                     modifier =
                         Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
                             .background(colors.surfaceSubtle)
-                            .clickable { expanded = !expanded }
+                            .then(
+                                if (canExpand) {
+                                    Modifier.heightIn(min = 48.dp)
+                                        .clickable { expanded = !expanded }
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .padding(12.dp)
                 ) {
                     Text(
@@ -276,7 +285,7 @@ private fun DecisionCard(
                         maxLines = if (expanded) Int.MAX_VALUE else 6,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (snippet.length > 180 || snippet.count { it == '\n' } >= 5) {
+                    if (canExpand) {
                         Spacer(Modifier.height(6.dp))
                         Text(
                             text =
@@ -343,6 +352,8 @@ private fun DecisionCard(
                     }
 
                 if (card.options.isEmpty() && card.kind == DecisionKindView.APPROVAL_FREEZE) {
+                    val approveLabel = stringResource(R.string.decision_approve)
+                    val denyLabel = stringResource(R.string.decision_deny)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -363,10 +374,13 @@ private fun DecisionCard(
                             modifier =
                                 Modifier.weight(1f)
                                     .heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription = "$approveLabel: ${card.title}"
+                                    }
                                     .tactilePress(approveInteraction, reducedMotion = reducedMotion),
                         ) {
                             Text(
-                                text = stringResource(R.string.decision_approve),
+                                text = approveLabel,
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -375,10 +389,13 @@ private fun DecisionCard(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onResolve(null, null, false)
                             },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier =
+                                Modifier.heightIn(min = 48.dp).semantics {
+                                    contentDescription = "$denyLabel: ${card.title}"
+                                },
                         ) {
                             Text(
-                                text = stringResource(R.string.decision_deny),
+                                text = denyLabel,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = colors.semanticDanger,
                             )
@@ -411,6 +428,10 @@ private fun DecisionCard(
                                 modifier =
                                     Modifier.fillMaxWidth()
                                         .heightIn(min = 48.dp)
+                                        .semantics {
+                                            contentDescription =
+                                                "${recommended.label}: ${card.title}"
+                                        }
                                         .tactilePress(interaction, reducedMotion = reducedMotion),
                             ) {
                                 Text(
@@ -442,6 +463,10 @@ private fun DecisionCard(
                                     modifier =
                                         Modifier.fillMaxWidth()
                                             .heightIn(min = 48.dp)
+                                            .semantics {
+                                                contentDescription =
+                                                    "${option.label}: ${card.title}"
+                                            }
                                             .tactilePress(
                                                 interaction,
                                                 reducedMotion = reducedMotion,
@@ -468,7 +493,13 @@ private fun DecisionCard(
                                             approvedFor(option.id, isDestructive = true),
                                         )
                                     },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .semantics {
+                                                contentDescription =
+                                                    "${option.label}: ${card.title}"
+                                            },
                                 ) {
                                     Text(
                                         text = option.label,
@@ -505,6 +536,10 @@ private fun DecisionCard(
                                         modifier =
                                             Modifier.weight(1f)
                                                 .heightIn(min = 48.dp)
+                                                .semantics {
+                                                    contentDescription =
+                                                        "${option.label}: ${card.title}"
+                                                }
                                                 .tactilePress(
                                                     interaction,
                                                     reducedMotion = reducedMotion,
@@ -531,7 +566,11 @@ private fun DecisionCard(
                                                 approvedFor(option.id, isDestructive = true),
                                             )
                                         },
-                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        modifier =
+                                            Modifier.heightIn(min = 48.dp).semantics {
+                                                contentDescription =
+                                                    "${option.label}: ${card.title}"
+                                            },
                                     ) {
                                         Text(
                                             text = option.label,
@@ -546,13 +585,15 @@ private fun DecisionCard(
                 }
 
                 if (card.allowFreeText) {
+                    val replyHint = stringResource(R.string.decision_reply_hint)
+                    val sendLabel = stringResource(R.string.send_action)
                     Spacer(Modifier.height(10.dp))
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(colors.surfaceSubtle)
-                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                .padding(start = 12.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BasicTextField(
@@ -575,12 +616,18 @@ private fun DecisionCard(
                                         }
                                     }
                                 ),
-                            modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                            modifier =
+                                Modifier.weight(1f).heightIn(min = 48.dp).semantics {
+                                    contentDescription = "$replyHint: ${card.title}"
+                                },
                             decorationBox = { inner ->
-                                Box {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
                                     if (replyText.isEmpty()) {
                                         Text(
-                                            text = stringResource(R.string.decision_reply_hint),
+                                            text = replyHint,
                                             style = MaterialTheme.typography.bodyLarge,
                                             color = colors.inkTertiary,
                                         )
@@ -603,7 +650,7 @@ private fun DecisionCard(
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_arrow_up),
-                                contentDescription = stringResource(R.string.send_action),
+                                contentDescription = "$sendLabel: ${card.title}",
                                 tint =
                                     if (replyText.isNotBlank()) colors.accent
                                     else colors.inkTertiary,

@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -182,12 +183,17 @@ internal fun SettingsScreen(
                                         )
                                     }
                                 }
+                                val revokeLabel = stringResource(R.string.revoke_node_action)
                                 TextButton(
                                     onClick = { revokeTarget = node },
                                     enabled = state.revokingNodeId == null,
+                                    modifier =
+                                        Modifier.semantics {
+                                            contentDescription = "$revokeLabel ${node.name}"
+                                        },
                                 ) {
                                     Text(
-                                        text = stringResource(R.string.revoke_node_action),
+                                        text = revokeLabel,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = colors.semanticDanger,
                                     )
