@@ -1,19 +1,23 @@
 //! Pure-Rust stdio JSON-RPC 2.0 MCP server for the `gesang` global memory and lineage hub.
 //!
-//! Exposes strictly nine read/propose/drift-check tools and physically omits any approve,
-//! freeze, revoke, or delete capabilities.
+//! Exposes strictly thirteen read/propose/section/drift-check tools and physically omits any
+//! approve, freeze, revoke, or delete capabilities.
 
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Parser;
 use gesang_api::{
-    BatchGetMemoriesRequest, LineageDocKind, LineageDocRecord, LineageDriftReport, MemoryCategory,
-    MemoryRecord, MemorySearchHit, MemorySnapshotResponse, ProposeLineageFreezeResponse,
+    BatchGetMemoriesRequest, LineageDocKind, LineageDocRecord, LineageDriftAlert,
+    LineageDriftReport, LineageRevisionDiff, LineageSectionRead, LineageTocResponse,
+    MemoryCategory, MemoryRecord, MemorySearchHit, MemorySnapshotResponse,
+    PatchLineageSectionRequest, PatchLineageSectionResponse, ProposeLineageFreezeResponse,
     ProposeMemoryRequest, ProposeMemoryResponse, UpsertLineageDocRequest,
 };
 use reqwest::Client;
@@ -28,11 +32,13 @@ const DEFAULT_COMPACT_CHARS: u64 = 4_000;
 const DEFAULT_SNAPSHOT_TOKENS: u64 = 3_000;
 const DEFAULT_SEARCH_LIMIT: u64 = 20;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_KEY_HEADER: &str = "x-gesang-session-key";
+const DRIFT_ALERTS_HEADER: &str = "x-gesang-drift-alerts";
 
 const SERVER_INSTRUCTIONS: &str = "\
 You are connected to the gesang global memory and lineage hub.
 1. Memory: A compact core memory index is pre-injected at session start. Before making architectural or operational decisions, use 2-step recall: call memory_search to find relevant IDs, then memory_get(ids) for full bodies. Use memory_propose to suggest new durable rules, pitfalls, preferences, or decisions (the human owner approves and freezes them on mobile).
-2. Lineage: Use lineage_tree, lineage_get, and lineage_check_drift to stay aligned with upstream frozen idea/spec/plan/pr documents. Use lineage_upsert to create or update drafts and lineage_propose_freeze to request owner approval. Never ignore a drift block; sync upstream revisions first.
+2. Lineage (progressive disclosure): Prefer lineage_tree -> lineage_toc(docId) -> lineage_read_section(docId, sectionSlug) -> lineage_patch_section(docId, sectionSlug, expectedRevision, content) instead of dumping whole documents into context. Call lineage_diff(docId, fromRevision) whenever you see an [UPSTREAM DRIFT ALERT] on line 1 of a tool response; writes remain blocked with 409 until acknowledged. Use lineage_propose_freeze to request owner approval.
 3. Authority: This server intentionally omits approve, freeze, revoke, and delete tools.";
 
 #[derive(Debug, Parser)]
@@ -68,6 +74,46 @@ struct HubClient {
     base_url: String,
     token: Zeroizing<String>,
     http: Client,
+    session_key: String,
+    last_drift_banner: Arc<Mutex<Option<String>>>,
+}
+
+fn resolve_session_key() -> String {
+    env::var("GESANG_SESSION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var("CLAUDE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
+fn format_drift_banner(alerts: &[LineageDriftAlert]) -> Option<String> {
+    if alerts.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(alerts.len());
+    for a in alerts {
+        let sections = if a.changed_section_titles.is_empty() {
+            "updated sections".to_owned()
+        } else {
+            a.changed_section_titles.join(", ")
+        };
+        lines.push(format!(
+            "[UPSTREAM DRIFT ALERT] Referenced {} \"{}\" ({}) changed from r{} to r{} (sections: {}). Call lineage_diff(doc_id=\"{}\", from_revision={}) before continuing.",
+            a.stage.as_str(),
+            a.doc_title,
+            a.doc_id,
+            a.acked_revision,
+            a.current_revision,
+            sections,
+            a.doc_id,
+            a.acked_revision
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 impl HubClient {
@@ -109,7 +155,26 @@ impl HubClient {
             base_url: trimmed,
             token,
             http,
+            session_key: resolve_session_key(),
+            last_drift_banner: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn capture_drift_header(&self, resp: &reqwest::Response) {
+        let banner = resp
+            .headers()
+            .get(DRIFT_ALERTS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| URL_SAFE_NO_PAD.decode(raw).ok())
+            .and_then(|bytes| serde_json::from_slice::<Vec<LineageDriftAlert>>(&bytes).ok())
+            .and_then(|alerts| format_drift_banner(&alerts));
+        if let Ok(mut guard) = self.last_drift_banner.lock() {
+            *guard = banner;
+        }
+    }
+
+    fn current_drift_banner(&self) -> Option<String> {
+        self.last_drift_banner.lock().ok().and_then(|g| g.clone())
     }
 
     async fn snapshot(
@@ -145,10 +210,12 @@ impl HubClient {
             .http
             .get(&url)
             .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
             .query(&[("q", query), ("limit", &limit.to_string())])
             .send()
             .await
             .map_err(|err| format!("search request failed: {err}"))?;
+        self.capture_drift_header(&resp);
         if !resp.status().is_success() {
             return Err(format!("search request returned HTTP {}", resp.status()));
         }
@@ -219,9 +286,11 @@ impl HubClient {
             .http
             .get(&url)
             .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
             .send()
             .await
             .map_err(|err| format!("lineage get request failed: {err}"))?;
+        self.capture_drift_header(&resp);
         if !resp.status().is_success() {
             return Err(format!(
                 "lineage get request returned HTTP {}",
@@ -242,19 +311,138 @@ impl HubClient {
             .http
             .post(&url)
             .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
             .json(req)
             .send()
             .await
             .map_err(|err| format!("lineage upsert request failed: {err}"))?;
+        self.capture_drift_header(&resp);
         if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             return Err(format!(
-                "lineage upsert request returned HTTP {}",
-                resp.status()
+                "lineage upsert request returned HTTP {status}: {body}"
             ));
         }
         resp.json::<LineageDocRecord>()
             .await
             .map_err(|err| format!("invalid lineage upsert response: {err}"))
+    }
+
+    async fn lineage_toc(&self, doc_id: Uuid) -> Result<LineageTocResponse, String> {
+        let url = format!("{}/v1/lineage/{doc_id}/toc", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
+            .send()
+            .await
+            .map_err(|err| format!("lineage toc request failed: {err}"))?;
+        self.capture_drift_header(&resp);
+        if !resp.status().is_success() {
+            return Err(format!(
+                "lineage toc request returned HTTP {}",
+                resp.status()
+            ));
+        }
+        resp.json::<LineageTocResponse>()
+            .await
+            .map_err(|err| format!("invalid lineage toc response: {err}"))
+    }
+
+    async fn lineage_read_section(
+        &self,
+        doc_id: Uuid,
+        section_slug: &str,
+        include_children: bool,
+    ) -> Result<LineageSectionRead, String> {
+        let url = format!(
+            "{}/v1/lineage/{doc_id}/sections/{section_slug}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
+            .query(&[("includeChildren", include_children.to_string())])
+            .send()
+            .await
+            .map_err(|err| format!("lineage read section request failed: {err}"))?;
+        self.capture_drift_header(&resp);
+        if !resp.status().is_success() {
+            return Err(format!(
+                "lineage read section request returned HTTP {}",
+                resp.status()
+            ));
+        }
+        resp.json::<LineageSectionRead>()
+            .await
+            .map_err(|err| format!("invalid lineage read section response: {err}"))
+    }
+
+    async fn lineage_patch_section(
+        &self,
+        doc_id: Uuid,
+        section_slug: &str,
+        req: &PatchLineageSectionRequest,
+    ) -> Result<PatchLineageSectionResponse, String> {
+        let url = format!(
+            "{}/v1/lineage/{doc_id}/sections/{section_slug}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| format!("lineage patch section request failed: {err}"))?;
+        self.capture_drift_header(&resp);
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "lineage patch section returned HTTP {status}: {body}"
+            ));
+        }
+        resp.json::<PatchLineageSectionResponse>()
+            .await
+            .map_err(|err| format!("invalid lineage patch section response: {err}"))
+    }
+
+    async fn lineage_diff(
+        &self,
+        doc_id: Uuid,
+        from_revision: i64,
+        acknowledge: bool,
+    ) -> Result<LineageRevisionDiff, String> {
+        let url = format!("{}/v1/lineage/{doc_id}/diff", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
+            .query(&[
+                ("fromRevision", from_revision.to_string()),
+                ("acknowledge", acknowledge.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|err| format!("lineage diff request failed: {err}"))?;
+        self.capture_drift_header(&resp);
+        if !resp.status().is_success() {
+            return Err(format!(
+                "lineage diff request returned HTTP {}",
+                resp.status()
+            ));
+        }
+        resp.json::<LineageRevisionDiff>()
+            .await
+            .map_err(|err| format!("invalid lineage diff response: {err}"))
     }
 
     async fn lineage_check_drift(&self, doc_id: Uuid) -> Result<LineageDriftReport, String> {
@@ -634,11 +822,81 @@ fn tool_definitions() -> Value {
                 "required": ["docId"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "lineage_toc",
+            "description": "Return a compact section outline (table of contents) with token estimates and line ranges for a lineage document without loading its full body.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "docId": { "type": "string", "description": "Lineage document UUID." }
+                },
+                "required": ["docId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lineage_read_section",
+            "description": "Read a single Markdown section from a lineage document by deterministic sectionSlug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "docId": { "type": "string", "description": "Lineage document UUID." },
+                    "sectionSlug": { "type": "string", "description": "Section slug from lineage_toc." },
+                    "includeChildren": { "type": "boolean", "description": "Include nested child sections (default true)." }
+                },
+                "required": ["docId", "sectionSlug"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lineage_patch_section",
+            "description": "Patch a single section of a draft lineage document with automatic non-overlapping rebase and 409 conflict details.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "docId": { "type": "string", "description": "Lineage document UUID." },
+                    "sectionSlug": { "type": "string", "description": "Section slug from lineage_toc." },
+                    "expectedRevision": { "type": "integer", "description": "Document revision this edit is based on." },
+                    "content": { "type": "string", "description": "Replacement Markdown for the section." },
+                    "summary": { "type": "string", "description": "Optional edit summary." }
+                },
+                "required": ["docId", "sectionSlug", "expectedRevision", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lineage_diff",
+            "description": "Show section-level diff between revisions of a lineage document and acknowledge upstream drift for this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "docId": { "type": "string", "description": "Lineage document UUID." },
+                    "fromRevision": { "type": "integer", "description": "Baseline revision number." },
+                    "acknowledge": { "type": "boolean", "description": "Clear active drift block for this session (default true)." }
+                },
+                "required": ["docId", "fromRevision"],
+                "additionalProperties": false
+            }
         }
     ])
 }
 
 async fn handle_tool_call(hub: &HubClient, params: Value) -> Value {
+    let mut result = handle_tool_call_inner(hub, params).await;
+    if let Some(banner) = hub.current_drift_banner()
+        && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        && let Some(first) = content.first_mut()
+        && let Some(text) = first.get("text").and_then(Value::as_str)
+        && !text.starts_with("[UPSTREAM DRIFT ALERT]")
+    {
+        let merged = format!("{banner}\n{text}");
+        first["text"] = Value::String(merged);
+    }
+    result
+}
+
+async fn handle_tool_call_inner(hub: &HubClient, params: Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("missing tool name");
     };
@@ -923,6 +1181,151 @@ async fn handle_tool_call(hub: &HubClient, params: Value) -> Value {
                     "Proposed freeze for {} (docId={}, r{}). Pending ApprovalFreeze decision: {}",
                     resp.doc.slug, resp.doc.doc_id, resp.doc.revision, resp.decision.decision_id
                 )),
+                Err(err) => tool_error(&err),
+            }
+        }
+        "lineage_toc" => {
+            let doc_id = match parse_doc_id(&args) {
+                Ok(id) => id,
+                Err(msg) => return tool_error(&msg),
+            };
+            match hub.lineage_toc(doc_id).await {
+                Ok(toc) => {
+                    let mut out = format!(
+                        "# TOC: {} ({}, r{}, ~{} tok)\n",
+                        toc.title, toc.slug, toc.revision, toc.total_estimated_tokens
+                    );
+                    for s in toc.sections {
+                        let indent = "  ".repeat(s.heading_level.saturating_sub(1) as usize);
+                        out.push_str(&format!(
+                            "{indent}- `{}`: {} (L{}-L{}, ~{} tok)\n",
+                            s.section_slug, s.title, s.start_line, s.end_line, s.estimated_tokens
+                        ));
+                    }
+                    tool_text(&out)
+                }
+                Err(err) => tool_error(&err),
+            }
+        }
+        "lineage_read_section" => {
+            let doc_id = match parse_doc_id(&args) {
+                Ok(id) => id,
+                Err(msg) => return tool_error(&msg),
+            };
+            let Some(slug) = args.get("sectionSlug").and_then(Value::as_str) else {
+                return tool_error("lineage_read_section requires 'sectionSlug'");
+            };
+            let include_children = args
+                .get("includeChildren")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match hub
+                .lineage_read_section(doc_id, slug, include_children)
+                .await
+            {
+                Ok(read) => tool_text(&format!(
+                    "# {} [{}] (r{}, L{}-L{})\n\n{}",
+                    read.section.title,
+                    read.section.section_slug,
+                    read.doc_revision,
+                    read.section.start_line,
+                    if read.include_children {
+                        read.section.subtree_end_line
+                    } else {
+                        read.section.end_line
+                    },
+                    read.markdown
+                )),
+                Err(err) => tool_error(&err),
+            }
+        }
+        "lineage_patch_section" => {
+            let doc_id = match parse_doc_id(&args) {
+                Ok(id) => id,
+                Err(msg) => return tool_error(&msg),
+            };
+            let Some(slug) = args.get("sectionSlug").and_then(Value::as_str) else {
+                return tool_error("lineage_patch_section requires 'sectionSlug'");
+            };
+            let Some(expected_revision) = args.get("expectedRevision").and_then(Value::as_i64)
+            else {
+                return tool_error("lineage_patch_section requires integer 'expectedRevision'");
+            };
+            let Some(content) = args.get("content").and_then(Value::as_str) else {
+                return tool_error("lineage_patch_section requires 'content'");
+            };
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let req = PatchLineageSectionRequest {
+                expected_revision,
+                content: content.to_owned(),
+                summary,
+                include_children: false,
+            };
+            match hub.lineage_patch_section(doc_id, slug, &req).await {
+                Ok(res) => {
+                    let rebased = if res.concurrently_changed_sections.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (rebased over unrelated changes: {})",
+                            res.concurrently_changed_sections.join(", ")
+                        )
+                    };
+                    tool_text(&format!(
+                        "Patched section '{}' in {} ({}, now r{}){rebased}",
+                        slug, res.doc.title, res.doc.doc_id, res.doc.revision
+                    ))
+                }
+                Err(err) => tool_error(&err),
+            }
+        }
+        "lineage_diff" => {
+            let doc_id = match parse_doc_id(&args) {
+                Ok(id) => id,
+                Err(msg) => return tool_error(&msg),
+            };
+            let Some(from_revision) = args.get("fromRevision").and_then(Value::as_i64) else {
+                return tool_error("lineage_diff requires integer 'fromRevision'");
+            };
+            let acknowledge = args
+                .get("acknowledge")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match hub.lineage_diff(doc_id, from_revision, acknowledge).await {
+                Ok(diff) => {
+                    if !diff.has_changes {
+                        return tool_text(&format!(
+                            "No changes between r{} and r{} for {}.",
+                            diff.from_revision, diff.to_revision, diff.slug
+                        ));
+                    }
+                    let mut out = format!(
+                        "# Diff for {} (r{} -> r{})\n",
+                        diff.slug, diff.from_revision, diff.to_revision
+                    );
+                    if !diff.added_sections.is_empty() {
+                        out.push_str("\nAdded sections:\n");
+                        for s in diff.added_sections {
+                            out.push_str(&format!("- {} ({})\n", s.title, s.section_slug));
+                        }
+                    }
+                    if !diff.removed_sections.is_empty() {
+                        out.push_str("\nRemoved sections:\n");
+                        for s in diff.removed_sections {
+                            out.push_str(&format!("- {} ({})\n", s.title, s.section_slug));
+                        }
+                    }
+                    for m in diff.modified_sections {
+                        out.push_str(&format!(
+                            "\n## Modified: {} ({})\n```diff\n{}\n```\n",
+                            m.title, m.section_slug, m.unified_diff
+                        ));
+                    }
+                    tool_text(&out)
+                }
                 Err(err) => tool_error(&err),
             }
         }

@@ -4,6 +4,8 @@ import type {
   GesangClient,
   LineageDocKind,
   LineageDocRecord,
+  LineageRevisionDiff,
+  LineageTocResponse,
   MemoryCategory,
   MemoryRecord,
 } from "@gesang/sdk";
@@ -85,6 +87,11 @@ export function MemoryView({
   const [revokeTarget, setRevokeTarget] = useState<MemoryRecord | null>(null);
 
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [toc, setToc] = useState<LineageTocResponse | null>(null);
+  const [activeSectionSlug, setActiveSectionSlug] = useState<string | null>(null);
+  const [activeSectionMarkdown, setActiveSectionMarkdown] = useState<string | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffReport, setDiffReport] = useState<LineageRevisionDiff | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [docDialogMode, setDocDialogMode] = useState<"create" | "edit" | null>(null);
 
@@ -98,6 +105,68 @@ export function MemoryView({
     }
     return lineageDocs[0] ?? null;
   }, [docsById, lineageDocs, selectedDocId]);
+
+  useEffect(() => {
+    if (!selectedDoc) {
+      setToc(null);
+      setActiveSectionSlug(null);
+      setActiveSectionMarkdown(null);
+      setDiffOpen(false);
+      setDiffReport(null);
+      return;
+    }
+    let cancelled = false;
+    setActiveSectionSlug(null);
+    setActiveSectionMarkdown(null);
+    setDiffOpen(false);
+    setDiffReport(null);
+    void client
+      .lineageToc(selectedDoc.docId)
+      .then((res) => {
+        if (!cancelled) setToc(res);
+      })
+      .catch(() => {
+        if (!cancelled) setToc(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedDoc?.docId, selectedDoc?.revision]);
+
+  async function handleSelectSection(slug: string | null) {
+    if (!selectedDoc || !slug) {
+      setActiveSectionSlug(null);
+      setActiveSectionMarkdown(null);
+      return;
+    }
+    setActiveSectionSlug(slug);
+    try {
+      const read = await client.lineageReadSection(selectedDoc.docId, slug, {
+        includeChildren: true,
+      });
+      setActiveSectionMarkdown(read.markdown);
+    } catch {
+      setActiveSectionMarkdown(null);
+    }
+  }
+
+  async function handleToggleDiff() {
+    if (!selectedDoc || selectedDoc.revision <= 1) return;
+    if (diffOpen) {
+      setDiffOpen(false);
+      return;
+    }
+    setDiffOpen(true);
+    try {
+      const res = await client.lineageDiff(selectedDoc.docId, selectedDoc.revision - 1, {
+        toRevision: selectedDoc.revision,
+        acknowledge: false,
+      });
+      setDiffReport(res);
+    } catch {
+      setDiffReport(null);
+    }
+  }
 
   const visibleMemories = useMemo(() => {
     const base = searchHits ?? memories;
@@ -459,6 +528,17 @@ export function MemoryView({
                     <h2>{selectedDoc.title}</h2>
                   </div>
                   <div className="row-gap">
+                    {selectedDoc.revision > 1 && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleToggleDiff()}
+                      >
+                        {diffOpen
+                          ? "Hide changes"
+                          : `Compare changes (r${selectedDoc.revision - 1} -> r${selectedDoc.revision})`}
+                      </button>
+                    )}
                     {selectedDoc.drifted && selectedDoc.parentDocId && (
                       <button
                         type="button"
@@ -503,8 +583,87 @@ export function MemoryView({
                       ))}
                     </div>
                   )}
+                  {diffOpen && diffReport && (
+                    <section className="card mb-3" aria-label="Revision changes">
+                      <div className="row-between mb-2">
+                        <h3 className="card-title text-sm">
+                          Changes from r{diffReport.fromRevision} to r{diffReport.toRevision}
+                        </h3>
+                        <span className="muted text-xs">
+                          {diffReport.addedSections.length} added ·{" "}
+                          {diffReport.removedSections.length} removed ·{" "}
+                          {diffReport.modifiedSections.length} modified
+                        </span>
+                      </div>
+                      {!diffReport.hasChanges ? (
+                        <p className="muted text-xs">No section differences recorded.</p>
+                      ) : (
+                        <div className="col-stack-sm">
+                          {diffReport.addedSections.map((s) => (
+                            <div key={`add-${s.sectionSlug}`} className="callout callout-ok text-xs">
+                              Added section: {s.title}
+                            </div>
+                          ))}
+                          {diffReport.removedSections.map((s) => (
+                            <div key={`rem-${s.sectionSlug}`} className="callout callout-err text-xs">
+                              Removed section: {s.title}
+                            </div>
+                          ))}
+                          {diffReport.modifiedSections.map((m) => (
+                            <div key={`mod-${m.sectionSlug}`} className="card">
+                              <div className="font-medium text-xs mb-1">{m.title}</div>
+                              <pre className="mono text-xs overflow-auto">
+                                {m.unifiedDiff}
+                              </pre>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )}
+                  {toc && toc.sections.length > 0 && (
+                    <nav className="card mb-3" aria-label="Section outline">
+                      <div className="row-between mb-2">
+                        <span className="text-xs font-semibold">
+                          Section outline ({toc.sections.length})
+                        </span>
+                        <span className="muted text-xs tabular">
+                          ~{toc.totalEstimatedTokens} tok total
+                        </span>
+                      </div>
+                      <div className="row-gap flex-wrap">
+                        <button
+                          type="button"
+                          className={activeSectionSlug === null ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                          onClick={() => void handleSelectSection(null)}
+                        >
+                          Full document
+                        </button>
+                        {toc.sections.map((sec) => (
+                          <button
+                            key={sec.sectionSlug}
+                            type="button"
+                            className={
+                              activeSectionSlug === sec.sectionSlug
+                                ? "btn btn-sm btn-primary"
+                                : "btn btn-sm"
+                            }
+                            onClick={() => void handleSelectSection(sec.sectionSlug)}
+                          >
+                            {sec.title} · ~{sec.estimatedTokens} tok
+                          </button>
+                        ))}
+                      </div>
+                    </nav>
+                  )}
                   <div className="doc-reader">
-                    <MarkdownContent text={selectedDoc.bodyMarkdown} />
+                    <MarkdownContent
+                      text={
+                        activeSectionSlug !== null && activeSectionMarkdown !== null
+                          ? activeSectionMarkdown
+                          : selectedDoc.bodyMarkdown
+                      }
+                    />
                   </div>
                 </div>
               </>

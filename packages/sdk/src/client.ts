@@ -34,6 +34,11 @@ import type {
   HubVersionResponse,
   LineageDocRecord,
   LineageDriftReport,
+  LineageRevisionDiff,
+  LineageSectionRead,
+  LineageTocResponse,
+  PatchLineageSectionRequest,
+  PatchLineageSectionResponse,
   LoopChange,
   LoopSettings,
   LoopSettingsPatch,
@@ -833,6 +838,74 @@ export class GesangClient {
       "POST",
       `/v1/lineage/${encodeURIComponent(docId)}/propose-freeze`,
       { signal },
+    );
+  }
+
+  async lineageToc(
+    docId: string,
+    revision?: number,
+    signal?: AbortSignal,
+  ): Promise<LineageTocResponse> {
+    const query = revision !== undefined ? `?revision=${encodeURIComponent(String(revision))}` : "";
+    return this.requestJson<LineageTocResponse>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/toc${query}`,
+      { signal },
+    );
+  }
+
+  async lineageReadSection(
+    docId: string,
+    sectionSlug: string,
+    options?: { includeChildren?: boolean; revision?: number },
+    signal?: AbortSignal,
+  ): Promise<LineageSectionRead> {
+    const params = new URLSearchParams();
+    if (options?.includeChildren !== undefined) {
+      params.set("includeChildren", String(options.includeChildren));
+    }
+    if (options?.revision !== undefined) {
+      params.set("revision", String(options.revision));
+    }
+    const qs = params.toString();
+    return this.requestJson<LineageSectionRead>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/sections/${encodeURIComponent(sectionSlug)}${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  }
+
+  async lineageDiff(
+    docId: string,
+    fromRevision: number,
+    options?: { toRevision?: number; acknowledge?: boolean },
+    signal?: AbortSignal,
+  ): Promise<LineageRevisionDiff> {
+    const params = new URLSearchParams();
+    params.set("fromRevision", String(fromRevision));
+    if (options?.toRevision !== undefined) {
+      params.set("toRevision", String(options.toRevision));
+    }
+    if (options?.acknowledge !== undefined) {
+      params.set("acknowledge", String(options.acknowledge));
+    }
+    return this.requestJson<LineageRevisionDiff>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/diff?${params.toString()}`,
+      { signal },
+    );
+  }
+
+  async patchLineageSection(
+    docId: string,
+    sectionSlug: string,
+    req: PatchLineageSectionRequest,
+    signal?: AbortSignal,
+  ): Promise<PatchLineageSectionResponse> {
+    return this.requestJson<PatchLineageSectionResponse>(
+      "PATCH",
+      `/v1/lineage/${encodeURIComponent(docId)}/sections/${encodeURIComponent(sectionSlug)}`,
+      { body: req, signal },
     );
   }
 

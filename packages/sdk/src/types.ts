@@ -769,3 +769,70 @@ export interface StepUpReceiptResponse {
   actionScope: string;
   expiresAt: string;
 }
+
+export interface LineageSectionSummary {
+  sectionSlug: string;
+  headingLevel: number;
+  title: string;
+  headingPath: string[];
+  startLine: number;
+  endLine: number;
+  subtreeEndLine: number;
+  estimatedTokens: number;
+  subtreeEstimatedTokens: number;
+  contentSha256: string;
+}
+
+export interface LineageTocResponse {
+  docId: string;
+  slug: string;
+  title: string;
+  kind: LineageDocKind;
+  status: LineageDocStatus;
+  revision: number;
+  parentDocId?: string | null;
+  parentRevision?: number | null;
+  totalEstimatedTokens: number;
+  sections: LineageSectionSummary[];
+}
+
+export interface LineageSectionRead {
+  docId: string;
+  slug: string;
+  docRevision: number;
+  parentDocId?: string | null;
+  parentRevision?: number | null;
+  section: LineageSectionSummary;
+  includeChildren: boolean;
+  markdown: string;
+}
+
+export interface LineageSectionDiffEntry {
+  sectionSlug: string;
+  title: string;
+  headingLevel: number;
+  unifiedDiff: string;
+}
+
+export interface LineageRevisionDiff {
+  docId: string;
+  slug: string;
+  fromRevision: number;
+  toRevision: number;
+  addedSections: LineageSectionSummary[];
+  removedSections: LineageSectionSummary[];
+  modifiedSections: LineageSectionDiffEntry[];
+  hasChanges: boolean;
+}
+
+export interface PatchLineageSectionRequest {
+  expectedRevision: number;
+  content: string;
+  summary?: string;
+  includeChildren?: boolean;
+}
+
+export interface PatchLineageSectionResponse {
+  doc: LineageDocRecord;
+  concurrentlyChangedSections: string[];
+}

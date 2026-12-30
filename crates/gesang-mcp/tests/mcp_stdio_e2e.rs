@@ -252,7 +252,9 @@ async fn mcp_stdio_end_to_end() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(!instructions.is_empty() && instructions.len() < 2_000);
     assert!(instructions.contains("memory_search"));
-    assert!(instructions.contains("lineage_check_drift"));
+    assert!(instructions.contains("lineage_toc"));
+    assert!(instructions.contains("lineage_read_section"));
+    assert!(instructions.contains("lineage_diff"));
 
     // 2. notifications/initialized (no response expected).
     stdin
@@ -261,7 +263,7 @@ async fn mcp_stdio_end_to_end() {
         .unwrap();
     stdin.flush().await.unwrap();
 
-    // 3. tools/list -> exact 9 tools, zero approve/freeze/revoke/delete tools.
+    // 3. tools/list -> exact 13 tools, zero approve/freeze/revoke/delete tools.
     let tools_resp = rpc_call(
         &mut stdin,
         &mut stdout,
@@ -279,6 +281,10 @@ async fn mcp_stdio_end_to_end() {
             "memory_propose",
             "lineage_tree",
             "lineage_get",
+            "lineage_toc",
+            "lineage_read_section",
+            "lineage_patch_section",
+            "lineage_diff",
             "lineage_upsert",
             "lineage_check_drift",
             "lineage_propose_freeze",

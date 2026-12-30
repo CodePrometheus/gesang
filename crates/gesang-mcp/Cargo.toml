@@ -15,6 +15,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 gesang-api = { path = "../gesang-api" }
 reqwest.workspace = true
