@@ -7,6 +7,7 @@ pub mod hook_server;
 pub mod orca;
 pub mod service;
 pub mod tunnel;
+pub mod upgrade;
 pub mod workspace;
 
 pub use claude::{
@@ -24,4 +25,8 @@ pub use service::{
     ServicePlatform, generate_launchd_plist, generate_systemd_unit, install_service_file,
 };
 pub use tunnel::{AdapterMode, RunNodeOptions, enroll_with_hub, run_node_daemon};
+pub use upgrade::{
+    compute_sha256_hex, current_node_version, current_target_triple, download_and_stage_upgrade,
+    exec_self_replace, run_cli_upgrade, run_doctor,
+};
 pub use workspace::WorkspaceAllowlist;

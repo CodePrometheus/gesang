@@ -1,4 +1,4 @@
-//! Static web UI hosting with safe path resolution and SPA fallback.
+//! Static and compile-time embedded web UI hosting with strict CSP headers and SPA fallback.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -8,6 +8,9 @@ use axum::{
     http::{HeaderValue, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use sha2::{Digest as _, Sha256};
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
 /// Shared state for serving a built static frontend directory (such as `apps/web/dist`).
 #[derive(Clone, Debug)]
@@ -100,18 +103,88 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
     };
 
     let content_type = mime_for_path(&file_path);
-    let cache_control = if is_fallback
-        || file_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "index.html" | "manifest.webmanifest" | "sw.js"))
+    let cache_control = cache_control_for_url(path, is_fallback);
+    build_web_response(request.method(), bytes, content_type, cache_control)
+}
+
+/// Axum fallback handler for serving compile-time embedded Web Console assets.
+pub async fn serve_embedded_web(request: Request<Body>) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = request.uri().path();
+    if path.starts_with("/v1/") || path == "/v1" || path.starts_with("/.well-known/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let lookup = if path == "/" || path.is_empty() {
+        "/index.html"
+    } else {
+        path
+    };
+    if let Some((_, content_type, bytes)) = EMBEDDED_WEB_ASSETS
+        .iter()
+        .find(|(asset_path, _, _)| *asset_path == lookup)
     {
-        "no-store"
+        let cache_control = cache_control_for_url(lookup, false);
+        return build_web_response(
+            request.method(),
+            bytes.to_vec(),
+            content_type,
+            cache_control,
+        );
+    }
+
+    // SPA fallback for extensionless client-side routes.
+    if !lookup.trim_start_matches('/').contains('.')
+        && let Some((_, content_type, bytes)) = EMBEDDED_WEB_ASSETS
+            .iter()
+            .find(|(asset_path, _, _)| *asset_path == "/index.html")
+    {
+        return build_web_response(request.method(), bytes.to_vec(), content_type, "no-cache");
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Returns a deterministic 16-hex-char build ID for a runtime `--web-dir` directory.
+#[must_use]
+pub fn compute_dir_ui_build_id(root: &Path) -> String {
+    let index = root.join("index.html");
+    let Ok(bytes) = std::fs::read(&index) else {
+        return "dir-unknown".to_owned();
+    };
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn cache_control_for_url(url_path: &str, is_fallback: bool) -> &'static str {
+    if is_fallback
+        || matches!(
+            url_path,
+            "/" | "/index.html" | "/theme-init.js" | "/manifest.webmanifest" | "/sw.js"
+        )
+    {
+        "no-cache"
+    } else if url_path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
-    };
+    }
+}
 
-    let body = if request.method() == Method::HEAD {
+fn build_web_response(
+    method: &Method,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Response {
+    let body = if method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(bytes)
@@ -132,7 +205,7 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
+        HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),

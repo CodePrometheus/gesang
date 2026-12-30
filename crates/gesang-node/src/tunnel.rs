@@ -177,13 +177,14 @@ pub async fn run_node_daemon(
     };
 
     let orca_refresh = Arc::new(Notify::new());
-    let _hook_server = start_hook_server(
+    let hook_server = start_hook_server(
         &options.state_dir,
         options.hook_port,
         claude.clone(),
         orca_refresh.clone(),
     )
     .await?;
+    let (upgrade_tx, mut upgrade_rx) = mpsc::channel::<(String, String, String)>(4);
 
     // Spawn periodic Orca poller if enabled.
     let orca_poll_interval = options
@@ -277,10 +278,11 @@ pub async fn run_node_daemon(
 
         // Send Hello + initial full_snapshot session sync on every connect/reconnect.
         let hello = NodeTunnelClientFrame::Hello {
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: crate::upgrade::current_node_version(),
             os: creds.os,
             tags: creds.tags.clone(),
             capabilities: capabilities.clone(),
+            target_triple: Some(crate::upgrade::current_target_triple().to_owned()),
         };
         if send_frame(&mut sink, &hello).await.is_err() {
             if sleep_with_backoff(&mut shutdown_rx, &mut backoff).await {
@@ -344,6 +346,75 @@ pub async fn run_node_daemon(
                         break;
                     }
                 }
+                upgrade_req = upgrade_rx.recv() => {
+                    if let Some((target_version, download_path, sha256)) = upgrade_req {
+                        let _ = send_frame(
+                            &mut sink,
+                            &NodeTunnelClientFrame::UpgradeStatus {
+                                status: "downloading".to_owned(),
+                                version: target_version.clone(),
+                                detail: None,
+                            },
+                        )
+                        .await;
+                        let current_exe = match std::env::current_exe() {
+                            Ok(exe) => exe,
+                            Err(err) => {
+                                let _ = send_frame(
+                                    &mut sink,
+                                    &NodeTunnelClientFrame::UpgradeStatus {
+                                        status: "failed".to_owned(),
+                                        version: target_version,
+                                        detail: Some(format!("current_exe failed: {err}")),
+                                    },
+                                )
+                                .await;
+                                continue;
+                            }
+                        };
+                        match crate::upgrade::download_and_stage_upgrade(
+                            &creds.hub_url,
+                            creds.node_token.as_str(),
+                            &download_path,
+                            &sha256,
+                            &current_exe,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let _ = send_frame(
+                                    &mut sink,
+                                    &NodeTunnelClientFrame::UpgradeStatus {
+                                        status: "restarting".to_owned(),
+                                        version: target_version,
+                                        detail: None,
+                                    },
+                                )
+                                .await;
+                                if let Some(handle) = poller_handle {
+                                    handle.abort();
+                                }
+                                hook_server.drain_and_stop(Duration::from_secs(5)).await;
+                                let _ = sink.send(Message::Close(None)).await;
+                                drop(sink);
+                                drop(stream);
+                                let args: Vec<String> = std::env::args().skip(1).collect();
+                                return Err(crate::upgrade::exec_self_replace(&current_exe, &args));
+                            }
+                            Err(err) => {
+                                let _ = send_frame(
+                                    &mut sink,
+                                    &NodeTunnelClientFrame::UpgradeStatus {
+                                        status: "failed".to_owned(),
+                                        version: target_version,
+                                        detail: Some(err.to_string()),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
                 incoming = stream.next() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
@@ -353,6 +424,7 @@ pub async fn run_node_daemon(
                                     claude.clone(),
                                     orca.clone(),
                                     outbound_tx.clone(),
+                                    upgrade_tx.clone(),
                                 );
                             }
                         }
@@ -396,8 +468,16 @@ fn handle_server_frame(
     claude: Option<Arc<ClaudeAdapter>>,
     orca: Option<Arc<OrcaAdapter>>,
     outbound_tx: mpsc::Sender<NodeTunnelClientFrame>,
+    upgrade_tx: mpsc::Sender<(String, String, String)>,
 ) {
     match frame {
+        NodeTunnelServerFrame::UpgradeNode {
+            target_version,
+            download_path,
+            sha256,
+        } => {
+            let _ = upgrade_tx.try_send((target_version, download_path, sha256));
+        }
         NodeTunnelServerFrame::Ping { ts } => {
             let active_sessions = claude
                 .as_ref()

@@ -1,6 +1,14 @@
 //! Loopback-only HTTP hook server authenticated via constant-time `X-Gesang-Hook-Token`.
 
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -10,7 +18,10 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -27,6 +38,22 @@ struct HookServerState {
     token: Zeroizing<String>,
     claude: Option<Arc<ClaudeAdapter>>,
     orca_refresh: Arc<Notify>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Running loopback hook server bound strictly to `127.0.0.1`.
@@ -36,6 +63,19 @@ pub struct HookServer {
     pub addr: SocketAddr,
     /// Random secret token required on `X-Gesang-Hook-Token`.
     pub token: Zeroizing<String>,
+    in_flight: Arc<AtomicUsize>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl HookServer {
+    /// Signals shutdown and waits up to `timeout` for in-flight hook requests to finish.
+    pub async fn drain_and_stop(&self, timeout: Duration) {
+        let _ = self.shutdown_tx.send(true);
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.in_flight.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 /// Starts the loopback hook server on `127.0.0.1:<port>` and writes `<state_dir>/hook-endpoint.json`.
@@ -64,10 +104,13 @@ pub async fn start_hook_server(
         },
     )?;
 
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = HookServerState {
         token: token.clone(),
         claude,
         orca_refresh,
+        in_flight: Arc::clone(&in_flight),
     };
     let app = Router::new()
         .route("/hook/claude/lifecycle", post(claude_lifecycle))
@@ -77,10 +120,19 @@ pub async fn start_hook_server(
         .with_state(state);
 
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
     });
 
-    Ok(HookServer { addr, token })
+    Ok(HookServer {
+        addr,
+        token,
+        in_flight,
+        shutdown_tx,
+    })
 }
 
 fn verify_hook_token(headers: &HeaderMap, expected: &str) -> bool {
@@ -101,6 +153,7 @@ async fn claude_lifecycle(
             Json(json!({ "error": "unauthorized" })),
         );
     }
+    let _guard = InFlightGuard::enter(&state.in_flight);
     let response = match &state.claude {
         Some(claude) => claude.handle_lifecycle(body).await,
         None => json!({}),
@@ -119,6 +172,7 @@ async fn claude_permission(
             Json(json!({ "error": "unauthorized" })),
         );
     }
+    let _guard = InFlightGuard::enter(&state.in_flight);
     let response = match &state.claude {
         Some(claude) => claude.handle_permission_request(body).await,
         None => json!({}),

@@ -625,11 +625,41 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
     };
     let (unified_push_policy, push_dispatcher) =
         build_push(store.clone(), config.server.push.as_ref())?;
+    let resolved_web_dir = options
+        .web_dir
+        .or_else(|| {
+            std::env::var("GESANG_WEB_DIR")
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| config.server.web_dir.clone());
+    let ui_build_id = if let Some(ref dir) = resolved_web_dir {
+        web::compute_dir_ui_build_id(dir)
+    } else {
+        web::EMBEDDED_UI_BUILD_ID.to_owned()
+    };
+    let releases_dir = std::env::var("GESANG_RELEASES_DIR")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            config
+                .storage
+                .sqlite_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("releases")
+        });
     let host = GesangHost::builder(kernel.clone(), engine.clone(), auth)
         .public_metadata(metadata)
         .unified_push_policy(unified_push_policy)
         .push_dispatcher(push_dispatcher.clone())
         .personal_credential_claims(personal_claims)
+        .ui_build_id(ui_build_id)
+        .releases_dir(releases_dir)
         .shutdown(shutdown_rx.clone())
         .build()?;
 
@@ -641,20 +671,13 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024));
         router = router.merge(oauth_router);
     }
-    let resolved_web_dir = options
-        .web_dir
-        .or_else(|| {
-            std::env::var("GESANG_WEB_DIR")
-                .ok()
-                .map(|raw| raw.trim().to_owned())
-                .filter(|raw| !raw.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| config.server.web_dir.clone());
     let has_web_console = if let Some(dir) = resolved_web_dir {
         let static_web =
             web::StaticWebDir::open(&dir).map_err(|source| CliError::Io { path: dir, source })?;
         router = router.fallback(axum::routing::get(web::serve_static_web).with_state(static_web));
+        true
+    } else if !web::EMBEDDED_WEB_ASSETS.is_empty() {
+        router = router.fallback(axum::routing::get(web::serve_embedded_web));
         true
     } else {
         false

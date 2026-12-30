@@ -95,6 +95,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Download or read a verified binary and atomically replace this `gesang` executable.
+    Upgrade {
+        /// Local file path or HTTP(S) URL of the replacement `gesang` binary.
+        #[arg(long)]
+        bundle: String,
+        /// Expected lowercase hex SHA-256 digest of the replacement binary.
+        #[arg(long)]
+        sha256: String,
+    },
     /// Authenticate against a `gesang` server and save a client profile.
     Login {
         /// Base URL of the `gesang` server.
@@ -612,6 +621,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Doctor { config, json } => {
             server::run_doctor(DoctorOptions { config, json }).await
         }
+        Command::Upgrade { bundle, sha256 } => run_cli_upgrade(&bundle, &sha256).await,
         Command::Login {
             endpoint,
             token_env,
@@ -823,4 +833,99 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             }
         },
     }
+}
+
+async fn run_cli_upgrade(bundle: &str, sha256: &str) -> Result<(), CliError> {
+    use std::{fmt::Write as _, io::Write as _};
+
+    use sha2::Digest as _;
+
+    let bytes = if bundle.starts_with("http://") || bundle.starts_with("https://") {
+        let resp = reqwest::get(bundle).await.map_err(|err| CliError::Io {
+            path: PathBuf::from(bundle),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+        if !resp.status().is_success() {
+            return Err(CliError::Io {
+                path: PathBuf::from(bundle),
+                source: std::io::Error::other(format!("download returned HTTP {}", resp.status())),
+            });
+        }
+        resp.bytes()
+            .await
+            .map_err(|err| CliError::Io {
+                path: PathBuf::from(bundle),
+                source: std::io::Error::other(err.to_string()),
+            })?
+            .to_vec()
+    } else {
+        std::fs::read(bundle).map_err(|source| CliError::Io {
+            path: PathBuf::from(bundle),
+            source,
+        })?
+    };
+
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(actual_hex, "{b:02x}");
+    }
+    let expected = sha256.trim().to_ascii_lowercase();
+    if actual_hex != expected {
+        return Err(CliError::Io {
+            path: PathBuf::from(bundle),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SHA-256 mismatch: expected {expected}, got {actual_hex}"),
+            ),
+        });
+    }
+
+    let current_exe = std::env::current_exe().map_err(|source| CliError::Io {
+        path: PathBuf::from("current_exe"),
+        source,
+    })?;
+    let exe_dir = current_exe.parent().ok_or_else(|| CliError::Io {
+        path: current_exe.clone(),
+        source: std::io::Error::other("executable has no parent directory"),
+    })?;
+    let staged = exe_dir.join(format!(".gesang.stage.{}", std::process::id()));
+    let mut out = std::fs::File::create(&staged).map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    out.write_all(&bytes).map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = out
+            .metadata()
+            .map_err(|source| CliError::Io {
+                path: staged.clone(),
+                source,
+            })?
+            .permissions();
+        perms.set_mode(0o755);
+        out.set_permissions(perms).map_err(|source| CliError::Io {
+            path: staged.clone(),
+            source,
+        })?;
+    }
+    out.sync_all().map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    drop(out);
+    std::fs::rename(&staged, &current_exe).map_err(|source| CliError::Io {
+        path: current_exe.clone(),
+        source,
+    })?;
+    println!(
+        "Upgraded {} (sha256={actual_hex}). Restart the server to activate.",
+        current_exe.display()
+    );
+    Ok(())
 }

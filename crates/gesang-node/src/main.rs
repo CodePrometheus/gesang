@@ -9,7 +9,7 @@ use gesang_api::NodeOs;
 use gesang_node::{
     AdapterMode, OrcaAdapter, RunNodeOptions, ServicePlatform, default_state_dir, enroll_with_hub,
     generate_launchd_plist, generate_systemd_unit, install_claude_hooks, install_service_file,
-    load_credentials, run_hook_client, run_node_daemon,
+    load_credentials, run_cli_upgrade, run_doctor, run_hook_client, run_node_daemon,
 };
 use tokio::sync::watch;
 
@@ -95,6 +95,18 @@ enum Command {
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
+    },
+    /// Download, verify SHA-256, and atomically upgrade `gesang-node` (and `gesang-mcp`).
+    Upgrade {
+        /// Directory containing `credentials.json`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Print diagnostic health checks for credentials, Hub connectivity, and local CLIs.
+    Doctor {
+        /// Directory containing `credentials.json`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -314,5 +326,15 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
                 Ok(())
             }
         },
+        Command::Upgrade { state_dir } => {
+            let dir = state_dir.unwrap_or_else(default_state_dir);
+            let version = run_cli_upgrade(&dir).await?;
+            println!("Upgraded gesang-node to version {version}");
+            Ok(())
+        }
+        Command::Doctor { state_dir } => {
+            let dir = state_dir.unwrap_or_else(default_state_dir);
+            run_doctor(&dir).await
+        }
     }
 }
