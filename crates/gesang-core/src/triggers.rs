@@ -236,11 +236,12 @@ pub enum WebhookOutcome {
 }
 
 /// Derives the deterministic idempotent command request identifier for one scheduled slot.
+///
+/// Aligns `scheduled_for` to microsecond precision so IDs stay identical before and after
+/// SQLite round-tripping on platforms whose clocks report sub-microsecond nanoseconds.
 pub fn schedule_fire_request_id(schedule_id: Uuid, scheduled_for: Timestamp) -> Uuid {
-    Uuid::new_v5(
-        &schedule_id,
-        format!("fire:{}", scheduled_for.as_nanosecond()).as_bytes(),
-    )
+    let aligned_nanos = scheduled_for.as_nanosecond().div_euclid(1_000) * 1_000;
+    Uuid::new_v5(&schedule_id, format!("fire:{aligned_nanos}").as_bytes())
 }
 
 /// Verifies an HMAC-SHA256 signature header (raw hex or `sha256=<hex>`) in constant time.
@@ -388,5 +389,16 @@ mod tests {
         }))
         .unwrap();
         assert!(!filter.matches(&matching_headers, &noise_body).unwrap());
+    }
+
+    #[test]
+    fn schedule_fire_request_id_normalizes_to_microseconds() {
+        let schedule_id = Uuid::new_v4();
+        let with_nanos = Timestamp::from_nanosecond(1_735_689_600_123_456_789).unwrap();
+        let aligned = Timestamp::from_nanosecond(1_735_689_600_123_456_000).unwrap();
+        assert_eq!(
+            schedule_fire_request_id(schedule_id, with_nanos),
+            schedule_fire_request_id(schedule_id, aligned)
+        );
     }
 }

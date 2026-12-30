@@ -45,7 +45,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -53,15 +53,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-arm64
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
       - name: Install pinned Android SDK packages
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
       - name: Run unit tests and assemble debug APK
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
           GESANG_ANDROID_ABIS: "arm64-v8a"
           GESANG_NATIVE_PROFILE: "dev"
         run: apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:assembleDebug
@@ -79,7 +94,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -87,16 +102,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-x86_64
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
       - name: Install pinned Android SDK packages
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "emulator"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
       - name: Run VisualStateTest on emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
           GESANG_ANDROID_ABIS: "x86_64"
           GESANG_NATIVE_PROFILE: "dev"
         with:
