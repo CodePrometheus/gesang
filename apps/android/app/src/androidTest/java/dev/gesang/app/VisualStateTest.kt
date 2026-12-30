@@ -2,6 +2,7 @@ package dev.gesang.app
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inspector.WindowInspector
@@ -105,26 +106,42 @@ class VisualStateTest {
     }
 
     private fun click(label: String) {
-        waitForIdle()
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val root = requireNotNull(automation.rootInActiveWindow)
-        val nodes = ArrayDeque<AccessibilityNodeInfo>()
-        nodes.add(root)
-        while (nodes.isNotEmpty()) {
-            val node = nodes.removeFirst()
-            if (
-                node.isVisibleToUser &&
-                    (node.text?.toString() == label || node.contentDescription?.toString() == label)
-            ) {
-                var clickable: AccessibilityNodeInfo? = node
-                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
-                check(clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
-                    "The labeled control could not be activated: $label"
+        var scrollAttempts = 0
+        repeat(25) {
+            waitForIdle()
+            val root = automation.rootInActiveWindow
+            if (root != null) {
+                val nodes = ArrayDeque<AccessibilityNodeInfo>()
+                nodes.add(root)
+                var scrollable: AccessibilityNodeInfo? = null
+                while (nodes.isNotEmpty()) {
+                    val node = nodes.removeFirst()
+                    if (node.isVisibleToUser && node.isScrollable && scrollable == null) {
+                        scrollable = node
+                    }
+                    if (
+                        node.isVisibleToUser &&
+                            (node.text?.toString() == label ||
+                                node.contentDescription?.toString() == label)
+                    ) {
+                        var clickable: AccessibilityNodeInfo? = node
+                        while (clickable != null && !clickable.isClickable) {
+                            clickable = clickable.parent
+                        }
+                        if (clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
+                            waitForIdle()
+                            return
+                        }
+                    }
+                    for (index in 0 until node.childCount) node.getChild(index)?.let(nodes::add)
                 }
-                waitForIdle()
-                return
+                if (scrollAttempts < 4 && scrollable != null) {
+                    scrollAttempts++
+                    scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                }
             }
-            for (index in 0 until node.childCount) node.getChild(index)?.let(nodes::add)
+            Thread.sleep(100L)
         }
         error("The labeled control was not found: $label")
     }
@@ -135,6 +152,11 @@ class VisualStateTest {
         val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
         val destination = File(instrumentation.targetContext.filesDir, "$name.png")
         destination.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val pfd =
+            instrumentation.uiAutomation.executeShellCommand(
+                "sh -c 'mkdir -p /data/local/tmp/gesang-shots && run-as dev.gesang.app cat files/$name.png > /data/local/tmp/gesang-shots/$name.png'"
+            )
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
     }
 
     private fun fixture(): AppState {

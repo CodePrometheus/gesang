@@ -140,7 +140,7 @@ jobs:
           target: default
           arch: x86_64
           script: |
-            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; for f in fixture-inbox-light fixture-inbox-dark fixture-fleet-light fixture-fleet-dark fixture-memory-rules-light fixture-memory-rules-dark fixture-memory-lineage-light fixture-memory-lineage-dark fixture-settings-light fixture-settings-dark fixture-permission-light fixture-permission-dark; do adb exec-out run-as dev.gesang.app test -f "files/${f}.png" && adb exec-out run-as dev.gesang.app cat "files/${f}.png" > "screenshots/${f}.png" || true; done; exit $rc
+            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; adb pull /data/local/tmp/gesang-shots/. screenshots/ || true; exit $rc
       - name: Upload visual screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -159,6 +159,9 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
+          cache-dependency-path: |
+            packages/sdk/pnpm-lock.yaml
+            apps/web/pnpm-lock.yaml
       - name: Build and test @gesang/sdk
         run: pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build && pnpm --dir packages/sdk test
       - name: Typecheck, build, and test apps/web
