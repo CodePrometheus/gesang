@@ -3,7 +3,6 @@ package dev.gesang.app.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -82,7 +81,7 @@ fun SduiCardView(
         modifier = modifier.fillMaxWidth().semantics { contentDescription = title },
         color = colors.surface,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, colors.borderHairline),
+        border = BorderStroke(1.dp, colors.hairline),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -107,7 +106,6 @@ fun SduiCardView(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SduiBlockList(
     blocks: JSONArray,

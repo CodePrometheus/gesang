@@ -98,7 +98,7 @@ internal fun InboxScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 color = colors.surface,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, colors.borderHairline),
+                border = BorderStroke(1.dp, colors.hairline),
             ) {
                 Text(
                     text = sduiBanner,

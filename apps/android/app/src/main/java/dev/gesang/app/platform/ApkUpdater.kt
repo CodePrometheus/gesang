@@ -22,8 +22,10 @@ object ApkUpdater {
 
     fun otaApkFile(context: Context): File = File(otaDir(context), "gesang-update.apk")
 
-    fun currentBaseApkPath(context: Context): String? =
-        context.applicationInfo?.sourceDir?.takeIf { File(it).canRead() }
+    fun currentBaseApkPath(context: Context): String? {
+        val path: String? = context.applicationInfo.sourceDir
+        return if (!path.isNullOrBlank() && File(path).canRead()) path else null
+    }
 
     fun canRequestPackageInstalls(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

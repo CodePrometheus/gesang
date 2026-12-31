@@ -2,7 +2,6 @@ package dev.gesang.app
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inspector.WindowInspector
