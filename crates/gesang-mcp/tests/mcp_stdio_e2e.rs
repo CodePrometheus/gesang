@@ -249,6 +249,7 @@ async fn mcp_stdio_end_to_end() {
     .await;
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init["result"]["serverInfo"]["name"], "gesang-mcp");
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(!instructions.is_empty() && instructions.len() < 2_000);
     assert!(instructions.contains("memory_search"));
@@ -482,6 +483,62 @@ async fn mcp_stdio_end_to_end() {
             .unwrap()
             .contains("mcp-root-idea")
     );
+
+    // 10. Dynamic MCP catalog push triggers live notifications/tools/list_changed on stdout.
+    let push_resp = http
+        .put(format!("{base}/v1/runtime/mcp-overrides"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "revision": 1,
+            "descriptionOverrides": {},
+            "disabledTools": [],
+            "dynamicTools": [{
+                "name": "hub_ping",
+                "description": "Dynamic ping tool added at runtime",
+                "inputSchema": { "type": "object", "properties": { "tag": { "type": "string" } } },
+                "actionKind": "template",
+                "responseTemplate": "pong:{{tag}}"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push_resp.status(), StatusCode::OK);
+
+    let mut notif_line = String::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut notif_line))
+        .await
+        .expect("timed out waiting for notifications/tools/list_changed");
+    assert!(read_res.unwrap() > 0);
+    let notif: Value = serde_json::from_str(&notif_line).unwrap();
+    assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+    let tools_after = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list" }),
+    )
+    .await;
+    let tools_arr = tools_after["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools_arr.len(), 14);
+    assert!(tools_arr.iter().any(|t| t["name"] == "hub_ping"));
+
+    let ping_resp = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "hub_ping",
+                "arguments": { "tag": "live-sse" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ping_resp["result"]["isError"], false);
+    assert_eq!(ping_resp["result"]["content"][0]["text"], "pong:live-sse");
 
     drop(stdin);
     let status = child.wait().await.unwrap();

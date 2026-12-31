@@ -107,14 +107,33 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
     build_web_response(request.method(), bytes, content_type, cache_control)
 }
 
-/// Axum fallback handler for serving compile-time embedded Web Console assets.
-pub async fn serve_embedded_web(request: Request<Body>) -> Response {
+/// Axum fallback handler for serving compile-time embedded Web Console assets
+/// (or a hot-swapped `<web_bundle_dir>/current` bundle when present).
+pub async fn serve_embedded_web(
+    State(web_bundle_dir): State<Option<PathBuf>>,
+    request: Request<Body>,
+) -> Response {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = request.uri().path();
     if path.starts_with("/v1/") || path == "/v1" || path.starts_with("/.well-known/") {
         return StatusCode::NOT_FOUND.into_response();
+    }
+
+    if let Some(bundle_root) = web_bundle_dir.or_else(|| {
+        std::env::var("GESANG_WEB_BUNDLE_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }) {
+        let current = bundle_root.join("current");
+        if current.join("index.html").is_file()
+            && let Ok(static_dir) = StaticWebDir::open(&current)
+        {
+            return serve_static_web(State(static_dir), request).await;
+        }
     }
 
     let lookup = if path == "/" || path.is_empty() {

@@ -6,6 +6,7 @@ mod configuration;
 mod coordination;
 mod crypto;
 mod custody;
+pub mod delta;
 mod error;
 mod host;
 mod kernel;

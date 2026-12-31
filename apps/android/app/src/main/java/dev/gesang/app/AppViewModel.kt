@@ -110,6 +110,8 @@ internal data class AppState(
     val nodes: List<NodeView> = emptyList(),
     val remoteSessions: List<RemoteSessionView> = emptyList(),
     val decisions: List<DecisionCardView> = emptyList(),
+    val uiBootstrapJson: String? = null,
+    val uiBootstrapEtag: String? = null,
     val resolvingDecisions: Map<String, String> = emptyMap(),
     val decisionErrors: Map<String, Int> = emptyMap(),
     val hubObservation: ObservationConnection = ObservationConnection.CONNECTING,
@@ -1714,6 +1716,7 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
     fun refreshHub() {
         val current = client ?: return
         if (signingOut) return
+        refreshUiBootstrap()
         accountScope.launch {
             try {
                 val (nodes, sessions, decisions) =
@@ -1782,6 +1785,11 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
                             )
                         }
                         when (event.kind) {
+                            HubEventKindView.UI_CONFIG_UPDATED -> {
+                                refreshUiBootstrap()
+                            }
+                            HubEventKindView.MCP_CATALOG_UPDATED,
+                            HubEventKindView.UI_RELOAD_AVAILABLE -> {}
                             HubEventKindView.RESET,
                             HubEventKindView.NODE_UPDATED,
                             HubEventKindView.SESSION_UPDATED,
@@ -2106,6 +2114,66 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    internal fun refreshUiBootstrap() {
+        val activeClient = client ?: return
+        if (signingOut) return
+        accountScope.launch {
+            try {
+                val resp =
+                    withContext(Dispatchers.IO) {
+                        activeClient.fetchUiBootstrap(stateFlow.value.uiBootstrapEtag)
+                    }
+                if (resp.statusCode == 200u.toUShort() && resp.bodyJson.isNotBlank()) {
+                    stateFlow.update {
+                        it.copy(
+                            uiBootstrapJson = resp.bodyJson,
+                            uiBootstrapEtag = resp.etag,
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal: older hubs may not expose /v1/ui/bootstrap.
+            }
+        }
+    }
+
+    internal fun executeSduiAction(
+        context: android.content.Context,
+        method: String,
+        path: String,
+        bodyJson: String?,
+    ) {
+        val activeClient = client ?: return
+        accountScope.launch {
+            try {
+                val resp =
+                    withContext(Dispatchers.IO) {
+                        activeClient.callHubJson(method, path, bodyJson, null)
+                    }
+                if (resp.statusCode == 428u.toUShort()) {
+                    val scope =
+                        runCatching {
+                                org.json.JSONObject(resp.bodyJson)
+                                    .optString("actionScope", "security_settings")
+                            }
+                            .getOrDefault("security_settings")
+                    promptStepUp(context, scope) { receipt ->
+                        accountScope.launch {
+                            withContext(Dispatchers.IO) {
+                                activeClient.callHubJson(method, path, bodyJson, receipt)
+                            }
+                            refreshHub()
+                        }
+                    }
+                    return@launch
+                }
+                refreshHub()
+            } catch (_: Exception) {
+                // Ignore transient SDUI action error; refresh restores current state.
+            }
+        }
+    }
+
     internal fun performAppUpdate(context: android.content.Context) {
         val activeClient = client ?: return
         val current = stateFlow.value
@@ -2126,10 +2194,11 @@ internal class AppViewModel(application: Application) : AndroidViewModel(applica
             try {
                 val dest = dev.gesang.app.platform.ApkUpdater.otaApkFile(context)
                 withContext(Dispatchers.IO) {
-                    activeClient.downloadReleaseArtifact(
-                        artifactName,
-                        expectedSha,
-                        dest.absolutePath,
+                    activeClient.downloadReleaseArtifactIncremental(
+                        artifactName = artifactName,
+                        expectedSha256 = expectedSha,
+                        baseFilePath = dev.gesang.app.platform.ApkUpdater.currentBaseApkPath(context),
+                        destPath = dest.absolutePath,
                     )
                 }
                 stateFlow.update { it.copy(otaDownloading = false, otaMessageRes = null) }

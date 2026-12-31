@@ -148,10 +148,30 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS and manifest.json
+      - name: Generate SHA256SUMS, Zstd deltas, and manifest.json
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+          mkdir -p prev-release release-artifacts/archive release-artifacts/deltas
+          gh release download --pattern '*.tar.gz' --pattern '*.apk' -D prev-release || true
+          for new_file in release-artifacts/*.tar.gz release-artifacts/*.apk; do
+            [ -f "$new_file" ] || continue
+            name="$(basename "$new_file")"
+            old_file="prev-release/$name"
+            if [ -f "$old_file" ]; then
+              old_sha="$(sha256sum "$old_file" | awk '{print $1}')"
+              new_sha="$(sha256sum "$new_file" | awk '{print $1}')"
+              if [ "$old_sha" != "$new_sha" ]; then
+                cp "$old_file" "release-artifacts/archive/${old_sha}.bin"
+                zstd -19 --long=27 --patch-from="$old_file" "$new_file" -o "release-artifacts/deltas/${old_sha}_to_${new_sha}.zst" || true
+              fi
+            fi
+          done
           python3 -c '
           import hashlib, json, os, pathlib, re
           version = os.environ["RELEASE_TAG"].lstrip("v")
@@ -174,8 +194,10 @@ jobs:
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
+          fail_on_unmatched_files: false
           files: |
             release-artifacts/*.tar.gz
             release-artifacts/*.apk
+            release-artifacts/deltas/*.zst
             release-artifacts/SHA256SUMS
             release-artifacts/manifest.json

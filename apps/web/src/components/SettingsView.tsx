@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   AndroidKeySummary,
+  DynamicMcpToolRule,
   GesangClient,
   HubVersionResponse,
+  McpCatalogOverrides,
   NodeRecord,
+  NodeRuntimePolicy,
   PasskeySummary,
+  UiBootstrapConfig,
 } from "@gesang/sdk";
 import { formatRelativeTime, type ThemePreference } from "../state/storage.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
@@ -27,6 +31,7 @@ interface SettingsViewProps {
   onSwitchHub: () => void;
   onSignOut: () => void;
   onAnnounce: (message: string) => void;
+  sduiSlot?: ReactNode;
 }
 
 export function SettingsView({
@@ -42,6 +47,7 @@ export function SettingsView({
   onSwitchHub,
   onSignOut,
   onAnnounce,
+  sduiSlot,
 }: SettingsViewProps) {
   const [revokeTarget, setRevokeTarget] = useState<NodeRecord | null>(null);
   const [signOutOpen, setSignOutOpen] = useState(false);
@@ -62,14 +68,42 @@ export function SettingsView({
   const passkeyAbortRef = useRef<AbortController | null>(null);
   const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [policy, setPolicy] = useState<NodeRuntimePolicy | null>(null);
+  const [mcpOverrides, setMcpOverrides] = useState<McpCatalogOverrides | null>(null);
+  const [uiConfig, setUiConfig] = useState<UiBootstrapConfig | null>(null);
+  const [redactionLines, setRedactionLines] = useState("");
+  const [correctionLines, setCorrectionLines] = useState("");
+  const [bannerMessage, setBannerMessage] = useState("");
+  const [bannerTone, setBannerTone] = useState<"info" | "warn" | "ok">("info");
+  const [newToolName, setNewToolName] = useState("");
+  const [newToolDesc, setNewToolDesc] = useState("");
+  const [newToolKind, setNewToolKind] = useState<"submit_idea" | "list_hosts" | "template">("submit_idea");
+  const [newToolTemplate, setNewToolTemplate] = useState("");
+  const [runtimeStatus, setRuntimeStatus] = useState<string | null>(null);
+  const [savingRuntime, setSavingRuntime] = useState<string | null>(null);
 
   useEffect(() => {
     void Promise.all([
       client.listPasskeys().catch(() => []),
       client.listAndroidKeys().catch(() => []),
-    ]).then(([pks, aks]) => {
+      client.getNodePolicy().catch(() => null),
+      client.getMcpOverrides().catch(() => null),
+      client.getUiConfig().catch(() => null),
+    ]).then(([pks, aks, pol, mcp, uiCfg]) => {
       setPasskeys(pks);
       setAndroidKeys(aks);
+      if (pol) {
+        setPolicy(pol);
+        setRedactionLines((pol.extraRedactionPatterns ?? []).join("\n"));
+        setCorrectionLines((pol.correctionMarkers ?? []).join("\n"));
+      }
+      if (mcp) setMcpOverrides(mcp);
+      if (uiCfg) {
+        setUiConfig(uiCfg);
+        setBannerMessage(uiCfg.features?.banner?.message ?? "");
+        const t = uiCfg.features?.banner?.tone;
+        setBannerTone(t === "warn" || t === "ok" ? t : "info");
+      }
     });
     const pkStatic = (typeof window !== "undefined"
       ? window.PublicKeyCredential
@@ -280,6 +314,8 @@ export function SettingsView({
       <div className="page-header">
         <h1>Settings</h1>
       </div>
+
+      {sduiSlot}
 
       {error && (
         <div className="callout callout-err mb-3" role="alert">
@@ -537,6 +573,449 @@ export function SettingsView({
               Sign out
             </button>
           </div>
+        </section>
+
+        <section className="card">
+          <h2 className="card-title mb-2">Node Runtime Policy</h2>
+          <p className="text-xs muted mb-3">
+            Live timing, SessionStart banners, Review Council limits, and redaction rules pushed to
+            connected nodes without restarting.
+          </p>
+          {runtimeStatus && (
+            <p className="status-inline ok mb-2" role="status">
+              {runtimeStatus}
+            </p>
+          )}
+          {policy ? (
+            <div className="sdui-blocks">
+              <label className="field-label">
+                <span>SessionStart memory header</span>
+                <input
+                  type="text"
+                  className="input"
+                  value={policy.sessionStartHeader}
+                  onChange={(e) => setPolicy({ ...policy, sessionStartHeader: e.target.value })}
+                />
+              </label>
+              <label className="field-label">
+                <span>Degraded fallback notice</span>
+                <input
+                  type="text"
+                  className="input"
+                  value={policy.sessionStartDegradedBanner}
+                  onChange={(e) =>
+                    setPolicy({ ...policy, sessionStartDegradedBanner: e.target.value })
+                  }
+                />
+              </label>
+              <div className="runtime-grid">
+                <label className="field-label">
+                  <span>Orca sync interval (seconds)</span>
+                  <input
+                    type="number"
+                    className="input"
+                    min={1}
+                    max={120}
+                    value={Math.round(policy.orcaPollIntervalMs / 1000)}
+                    onChange={(e) => {
+                      const secs = Math.min(120, Math.max(1, Number(e.target.value) || 1));
+                      setPolicy({ ...policy, orcaPollIntervalMs: secs * 1000 });
+                    }}
+                  />
+                </label>
+                <label className="field-label">
+                  <span>Max Review Council questions</span>
+                  <input
+                    type="number"
+                    className="input"
+                    min={1}
+                    max={5}
+                    value={policy.maxCouncilQuestions}
+                    onChange={(e) => {
+                      const val = Math.min(5, Math.max(1, Number(e.target.value) || 1));
+                      setPolicy({ ...policy, maxCouncilQuestions: val });
+                    }}
+                  />
+                </label>
+                <label className="field-label">
+                  <span>Quick Idea batch limit</span>
+                  <input
+                    type="number"
+                    className="input"
+                    min={1}
+                    max={10}
+                    value={policy.ideaBatchLimit}
+                    onChange={(e) => {
+                      const val = Math.min(10, Math.max(1, Number(e.target.value) || 1));
+                      setPolicy({ ...policy, ideaBatchLimit: val });
+                    }}
+                  />
+                </label>
+              </div>
+              <label className="field-label">
+                <span>Extra secret redaction patterns (one per line)</span>
+                <textarea
+                  className="input"
+                  rows={2}
+                  value={redactionLines}
+                  onChange={(e) => setRedactionLines(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                <span>Owner correction phrases (one per line)</span>
+                <textarea
+                  className="input"
+                  rows={2}
+                  value={correctionLines}
+                  onChange={(e) => setCorrectionLines(e.target.value)}
+                />
+              </label>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingRuntime !== null}
+                  onClick={async () => {
+                    setSavingRuntime("policy");
+                    setRuntimeStatus(null);
+                    try {
+                      const nextPolicy: NodeRuntimePolicy = {
+                        ...policy,
+                        extraRedactionPatterns: redactionLines
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                        correctionMarkers: correctionLines
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      };
+                      const saved = await client.updateNodePolicy(nextPolicy);
+                      setPolicy(saved);
+                      setRedactionLines((saved.extraRedactionPatterns ?? []).join("\n"));
+                      setCorrectionLines((saved.correctionMarkers ?? []).join("\n"));
+                      setRuntimeStatus(`Node policy saved (revision ${saved.revision}).`);
+                      onAnnounce("Node runtime policy updated.");
+                    } catch (err) {
+                      setRuntimeStatus(
+                        err instanceof Error ? err.message : "Failed to save node policy.",
+                      );
+                    } finally {
+                      setSavingRuntime(null);
+                    }
+                  }}
+                >
+                  {savingRuntime === "policy" ? "Saving..." : "Save node policy"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs muted">Unable to load node policy from this hub.</p>
+          )}
+        </section>
+
+        <section className="card">
+          <h2 className="card-title mb-2">Interface &amp; Feature Controls</h2>
+          <p className="text-xs muted mb-3">
+            Configure the global notice banner and toggle optional modules across Web and Android.
+          </p>
+          {uiConfig ? (
+            <div className="sdui-blocks">
+              <div className="runtime-grid">
+                <label className="field-label">
+                  <span>Announcement banner</span>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="Optional global notice across Web and Android"
+                    value={bannerMessage}
+                    onChange={(e) => setBannerMessage(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  <span>Tone</span>
+                  <select
+                    className="input"
+                    value={bannerTone}
+                    onChange={(e) =>
+                      setBannerTone(
+                        e.target.value === "warn" || e.target.value === "ok"
+                          ? e.target.value
+                          : "info",
+                      )
+                    }
+                  >
+                    <option value="info">Info</option>
+                    <option value="warn">Warning</option>
+                    <option value="ok">Success</option>
+                  </select>
+                </label>
+              </div>
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={uiConfig.features.showQuickIdeas}
+                  onChange={(e) =>
+                    setUiConfig({
+                      ...uiConfig,
+                      features: { ...uiConfig.features, showQuickIdeas: e.target.checked },
+                    })
+                  }
+                />
+                <span>Show Quick Ideas bar</span>
+              </label>
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={uiConfig.features.showReviewCouncil}
+                  onChange={(e) =>
+                    setUiConfig({
+                      ...uiConfig,
+                      features: { ...uiConfig.features, showReviewCouncil: e.target.checked },
+                    })
+                  }
+                />
+                <span>Enable Review Council</span>
+              </label>
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={uiConfig.features.showNightlyDistill}
+                  onChange={(e) =>
+                    setUiConfig({
+                      ...uiConfig,
+                      features: { ...uiConfig.features, showNightlyDistill: e.target.checked },
+                    })
+                  }
+                />
+                <span>Enable daytime transcript distillation</span>
+              </label>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingRuntime !== null}
+                  onClick={async () => {
+                    setSavingRuntime("ui");
+                    setRuntimeStatus(null);
+                    try {
+                      const trimmedBanner = bannerMessage.trim();
+                      const nextUi: UiBootstrapConfig = {
+                        ...uiConfig,
+                        features: {
+                          ...uiConfig.features,
+                          banner: trimmedBanner
+                            ? {
+                                id: uiConfig.features.banner?.id || "global-notice",
+                                tone: bannerTone,
+                                message: trimmedBanner,
+                              }
+                            : null,
+                        },
+                      };
+                      const saved = await client.updateUiConfig(nextUi);
+                      setUiConfig(saved);
+                      setRuntimeStatus(`Interface settings saved (revision ${saved.revision}).`);
+                      onAnnounce("Interface settings updated.");
+                    } catch (err) {
+                      setRuntimeStatus(
+                        err instanceof Error ? err.message : "Failed to save interface settings.",
+                      );
+                    } finally {
+                      setSavingRuntime(null);
+                    }
+                  }}
+                >
+                  {savingRuntime === "ui" ? "Saving..." : "Save interface settings"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs muted">Unable to load interface settings from this hub.</p>
+          )}
+        </section>
+
+        <section className="card">
+          <h2 className="card-title mb-2">Dynamic MCP Tool Catalog</h2>
+          <p className="text-xs muted mb-3">
+            Update shared agent instructions and publish declarative Hub-backed tools. Connected
+            MCP servers refresh automatically over SSE.
+          </p>
+          {mcpOverrides ? (
+            <div className="sdui-blocks">
+              <label className="field-label">
+                <span>Agent instructions</span>
+                <textarea
+                  className="input"
+                  rows={3}
+                  placeholder="Plain guidance returned to connected MCP agents"
+                  value={mcpOverrides.instructionsOverride ?? ""}
+                  onChange={(e) =>
+                    setMcpOverrides({
+                      ...mcpOverrides,
+                      instructionsOverride: e.target.value,
+                    })
+                  }
+                />
+              </label>
+
+              {mcpOverrides.dynamicTools.length > 0 && (
+                <ul className="runtime-tool-list">
+                  {mcpOverrides.dynamicTools.map((tool: DynamicMcpToolRule) => (
+                    <li key={tool.name} className="runtime-tool-item">
+                      <div>
+                        <div className="row-gap">
+                          <strong>{tool.name}</strong>
+                          <span className="tag">
+                            {tool.actionKind === "submit_idea"
+                              ? "Submit quick idea"
+                              : tool.actionKind === "list_hosts"
+                                ? "List connected hosts"
+                                : "Text template"}
+                          </span>
+                        </div>
+                        <p className="text-xs muted">{tool.description}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          setMcpOverrides({
+                            ...mcpOverrides,
+                            dynamicTools: mcpOverrides.dynamicTools.filter(
+                              (t) => t.name !== tool.name,
+                            ),
+                          })
+                        }
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="runtime-add-tool">
+                <div className="runtime-grid">
+                  <label className="field-label">
+                    <span>Tool name</span>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="e.g. fleet_summary"
+                      value={newToolName}
+                      onChange={(e) => setNewToolName(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Action type</span>
+                    <select
+                      className="input"
+                      value={newToolKind}
+                      onChange={(e) =>
+                        setNewToolKind(
+                          e.target.value === "list_hosts" || e.target.value === "template"
+                            ? e.target.value
+                            : "submit_idea",
+                        )
+                      }
+                    >
+                      <option value="submit_idea">Submit quick idea</option>
+                      <option value="list_hosts">List connected hosts</option>
+                      <option value="template">Text template</option>
+                    </select>
+                  </label>
+                </div>
+                <label className="field-label">
+                  <span>Description</span>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="What this tool does"
+                    value={newToolDesc}
+                    onChange={(e) => setNewToolDesc(e.target.value)}
+                  />
+                </label>
+                {newToolKind === "template" && (
+                  <label className="field-label">
+                    <span>Response template</span>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="e.g. Hello, {{name}}!"
+                      value={newToolTemplate}
+                      onChange={(e) => setNewToolTemplate(e.target.value)}
+                    />
+                  </label>
+                )}
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!newToolName.trim() || !newToolDesc.trim()}
+                    onClick={() => {
+                      const cleanName = newToolName.trim();
+                      const rule: DynamicMcpToolRule = {
+                        name: cleanName,
+                        description: newToolDesc.trim(),
+                        inputSchema:
+                          newToolKind === "submit_idea"
+                            ? {
+                                type: "object",
+                                properties: { text: { type: "string" } },
+                                required: ["text"],
+                              }
+                            : { type: "object", properties: {} },
+                        actionKind: newToolKind,
+                        responseTemplate:
+                          newToolKind === "template" ? newToolTemplate.trim() || null : null,
+                      };
+                      setMcpOverrides({
+                        ...mcpOverrides,
+                        dynamicTools: [
+                          ...mcpOverrides.dynamicTools.filter((t) => t.name !== cleanName),
+                          rule,
+                        ],
+                      });
+                      setNewToolName("");
+                      setNewToolDesc("");
+                      setNewToolTemplate("");
+                    }}
+                  >
+                    Add tool
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingRuntime !== null}
+                  onClick={async () => {
+                    setSavingRuntime("mcp");
+                    setRuntimeStatus(null);
+                    try {
+                      const saved = await client.updateMcpOverrides(mcpOverrides);
+                      setMcpOverrides(saved);
+                      setRuntimeStatus(`MCP catalog published (revision ${saved.revision}).`);
+                      onAnnounce("MCP catalog overrides updated.");
+                    } catch (err) {
+                      setRuntimeStatus(
+                        err instanceof Error ? err.message : "Failed to publish MCP catalog.",
+                      );
+                    } finally {
+                      setSavingRuntime(null);
+                    }
+                  }}
+                >
+                  {savingRuntime === "mcp" ? "Publishing..." : "Publish MCP catalog"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs muted">Unable to load MCP catalog overrides from this hub.</p>
+          )}
         </section>
       </div>
 

@@ -42,6 +42,12 @@ pub struct ScanFindings {
 /// Scrubs bearer tokens, common API key prefixes, `.env` assignments, and high-entropy secrets.
 #[must_use]
 pub fn redact_secrets(input: &str) -> String {
+    redact_secrets_with_patterns(input, &[])
+}
+
+/// Scrubs secrets using both compiled-in baseline rules and extra Hub-pushed regex patterns.
+#[must_use]
+pub fn redact_secrets_with_patterns(input: &str, extra_patterns: &[String]) -> String {
     let mut out = Vec::new();
     for token in input.split_whitespace() {
         let lower = token.to_ascii_lowercase();
@@ -68,7 +74,13 @@ pub fn redact_secrets(input: &str) -> String {
             out.push(token.to_owned());
         }
     }
-    out.join(" ")
+    let mut joined = out.join(" ");
+    for pat in extra_patterns {
+        if let Ok(re) = regex::RegexBuilder::new(pat).size_limit(256 * 1024).build() {
+            joined = re.replace_all(&joined, "[REDACTED]").into_owned();
+        }
+    }
+    joined
 }
 
 fn is_env_secret_assignment(token: &str) -> bool {
@@ -95,6 +107,17 @@ fn looks_like_bearer_value(prev: Option<&str>, token: &str) -> bool {
 pub fn scan_jsonl_incremental(
     path: &Path,
     byte_offset: u64,
+) -> std::io::Result<(u64, ScanFindings)> {
+    scan_jsonl_incremental_with_policy(path, byte_offset, &[], &[])
+}
+
+/// Incrementally scans a JSONL transcript with extra Hub-configured redaction patterns and
+/// owner correction markers unioned with the compiled-in baseline.
+pub fn scan_jsonl_incremental_with_policy(
+    path: &Path,
+    byte_offset: u64,
+    extra_redaction_patterns: &[String],
+    extra_correction_markers: &[String],
 ) -> std::io::Result<(u64, ScanFindings)> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -132,7 +155,7 @@ pub fn scan_jsonl_incremental(
             continue;
         }
         // ALWAYS redact secrets BEFORE any rule/clue extraction!
-        let safe_text = redact_secrets(text);
+        let safe_text = redact_secrets_with_patterns(text, extra_redaction_patterns);
         let lower = safe_text.to_ascii_lowercase();
 
         let is_user = role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human");
@@ -146,8 +169,12 @@ pub fn scan_jsonl_incremental(
             || safe_text.contains("\u{8bb0}\u{4f4f}")
             || safe_text.contains("\u{4ee5}\u{540e}\u{90fd}")
             || safe_text.contains("\u{5207}\u{8bb0}");
+        let has_extra_correction = extra_correction_markers.iter().any(|marker| {
+            let m = marker.trim();
+            !m.is_empty() && lower.contains(&m.to_ascii_lowercase())
+        });
         if is_user
-            && (has_en_correction || has_cjk_correction)
+            && (has_en_correction || has_cjk_correction || has_extra_correction)
             && !seen_corrections.contains(&safe_text)
         {
             seen_corrections.push(safe_text.clone());
@@ -180,6 +207,16 @@ pub fn scan_transcript_dirs(
     roots: &[std::path::PathBuf],
     cursors: &mut std::collections::BTreeMap<String, u64>,
 ) -> ScanFindings {
+    scan_transcript_dirs_with_policy(roots, cursors, &[], &[])
+}
+
+/// Scans all `.jsonl` files up to depth 3 inside `roots` with extra policy patterns/markers.
+pub fn scan_transcript_dirs_with_policy(
+    roots: &[std::path::PathBuf],
+    cursors: &mut std::collections::BTreeMap<String, u64>,
+    extra_redaction_patterns: &[String],
+    extra_correction_markers: &[String],
+) -> ScanFindings {
     let mut aggregated = ScanFindings::default();
     let mut files = Vec::new();
     for root in roots {
@@ -189,7 +226,12 @@ pub fn scan_transcript_dirs(
     for path in files {
         let key = path.to_string_lossy().to_string();
         let prev = *cursors.get(&key).unwrap_or(&0);
-        if let Ok((new_offset, f)) = scan_jsonl_incremental(&path, prev) {
+        if let Ok((new_offset, f)) = scan_jsonl_incremental_with_policy(
+            &path,
+            prev,
+            extra_redaction_patterns,
+            extra_correction_markers,
+        ) {
             cursors.insert(key, new_offset);
             aggregated.lines_scanned += f.lines_scanned;
             aggregated.candidate_rules.extend(f.candidate_rules);

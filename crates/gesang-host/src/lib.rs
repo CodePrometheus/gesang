@@ -19,6 +19,7 @@ mod push;
 mod releases;
 mod routes;
 mod rsi_memory;
+mod runtime;
 mod sandbox;
 mod sse;
 mod subscription;

@@ -247,7 +247,7 @@ impl HubSseHub {
         }
     }
 
-    fn stream(
+    pub(crate) fn stream(
         &self,
         owner_id: Uuid,
         device_id: Option<Uuid>,
@@ -481,8 +481,9 @@ pub(crate) struct MultiHostState {
     pub(crate) hub_sse: HubSseHub,
     pub(crate) registry: NodeConnectionRegistry,
     pub(crate) push_dispatcher: Option<PushDispatcher>,
-    pub(crate) ui_build_id: String,
+    pub(crate) active_ui_build_id: Arc<std::sync::RwLock<String>>,
     pub(crate) releases_dir: Option<std::path::PathBuf>,
+    pub(crate) web_bundle_dir: Option<std::path::PathBuf>,
     _default_shutdown_tx: Option<Arc<watch::Sender<bool>>>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -498,15 +499,21 @@ impl MultiHostState {
         default_shutdown_tx: Option<Arc<watch::Sender<bool>>>,
         ui_build_id: String,
         releases_dir: Option<std::path::PathBuf>,
+        web_bundle_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        let initial_build_id = web_bundle_dir
+            .as_deref()
+            .and_then(crate::runtime::read_hot_bundle_build_id)
+            .unwrap_or(ui_build_id);
         Self {
             store,
             authenticator,
             hub_sse,
             registry: NodeConnectionRegistry::default(),
             push_dispatcher,
-            ui_build_id,
+            active_ui_build_id: Arc::new(std::sync::RwLock::new(initial_build_id)),
             releases_dir,
+            web_bundle_dir,
             _default_shutdown_tx: default_shutdown_tx,
             shutdown_rx,
         }
@@ -518,6 +525,7 @@ impl MultiHostState {
         let releases_router = crate::releases::router(self.clone());
         let biometric_router = crate::biometric_auth::router(self.clone());
         let autonomy_router = crate::autonomy::router(self.clone());
+        let runtime_router = crate::runtime::router(self.clone());
         Router::new()
             .route("/v1/nodes/enrollments", post(create_enrollment))
             .route("/v1/nodes/enroll", post(enroll_node))
@@ -542,6 +550,7 @@ impl MultiHostState {
             .merge(releases_router)
             .merge(biometric_router)
             .merge(autonomy_router)
+            .merge(runtime_router)
     }
 
     pub(crate) async fn authenticate_owner(
@@ -1271,6 +1280,11 @@ async fn handle_node_socket(state: MultiHostState, node: AuthenticatedNode, mut 
             revision: snapshot.revision,
             rendered_prefix: snapshot.rendered_prefix,
         });
+    }
+    if let Ok(Some(policy)) = state.store.get_node_runtime_policy_if_set().await {
+        let _ = conn
+            .tx
+            .try_send(NodeTunnelServerFrame::PolicySnapshot { policy });
     }
     replay_pending_commands(&state, &node, &conn).await;
     if let Ok(jobs) = state

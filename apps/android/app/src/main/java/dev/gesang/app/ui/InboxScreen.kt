@@ -89,6 +89,42 @@ internal fun InboxScreen(
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
         )
 
+        val (sduiBanner, sduiInboxCards) =
+            remember(state.uiBootstrapJson) {
+                parseSduiBannerAndCards(state.uiBootstrapJson, "inbox_top")
+            }
+        if (!sduiBanner.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                color = colors.surface,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, colors.borderHairline),
+            ) {
+                Text(
+                    text = sduiBanner,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+        if (sduiInboxCards.isNotEmpty()) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                sduiInboxCards.forEach { card ->
+                    SduiCardView(
+                        cardJson = card,
+                        onAction = { method, path, body ->
+                            model.executeSduiAction(ctx, method, path, body)
+                        },
+                    )
+                }
+            }
+        }
+
         Spacer(Modifier.height(10.dp))
 
         if (state.decisions.isEmpty()) {

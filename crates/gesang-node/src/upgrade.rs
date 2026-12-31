@@ -64,8 +64,18 @@ pub fn current_node_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// Downloads an artifact from `hub_url + download_path`, verifies streaming SHA-256 in
-/// constant time, and atomically swaps `gesang-node` (and sibling `gesang-mcp` if present).
+/// Outcome metadata for a staged upgrade download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeDownloadReport {
+    /// True when reconstructed from a Zstd `ref_prefix` binary delta patch.
+    pub used_delta: bool,
+    /// Total bytes transferred over HTTP.
+    pub bytes_downloaded: u64,
+}
+
+/// Downloads an artifact from `hub_url + download_path`, attempting a Zstd `ref_prefix` binary
+/// delta patch first and falling back to a resumable full download, verifies SHA-256 in constant
+/// time, and atomically swaps `gesang-node` (and sibling `gesang-mcp` if present).
 pub async fn download_and_stage_upgrade(
     hub_url: &str,
     node_token: &str,
@@ -73,38 +83,143 @@ pub async fn download_and_stage_upgrade(
     expected_sha256: &str,
     current_exe: &Path,
 ) -> Result<()> {
+    let _ = download_and_stage_upgrade_with_report(
+        hub_url,
+        node_token,
+        download_path,
+        expected_sha256,
+        current_exe,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Same as [`download_and_stage_upgrade`] but reports whether a Zstd delta was used and the
+/// exact number of bytes downloaded over the wire.
+pub async fn download_and_stage_upgrade_with_report(
+    hub_url: &str,
+    node_token: &str,
+    download_path: &str,
+    expected_sha256: &str,
+    current_exe: &Path,
+) -> Result<UpgradeDownloadReport> {
+    use std::io::Read as _;
+
     let exe_dir = current_exe
         .parent()
         .ok_or_else(|| NodeError::Adapter("cannot resolve executable directory".into()))?;
     let pid = std::process::id();
     let download_tmp = exe_dir.join(format!(".gesang-download.{pid}.tmp"));
-
-    let url = format!("{}{}", hub_url.trim_end_matches('/'), download_path);
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header(AUTHORIZATION, format!("Bearer {node_token}"))
-        .send()
-        .await
-        .map_err(|err| NodeError::Adapter(format!("upgrade download failed: {err}")))?;
-    if !resp.status().is_success() {
-        return Err(NodeError::Adapter(format!(
-            "upgrade download returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| NodeError::Adapter(format!("failed reading upgrade payload: {err}")))?;
-
-    let actual_hex = compute_sha256_hex(&bytes);
     let expected_norm = expected_sha256.trim().to_ascii_lowercase();
-    if !constant_time_eq(actual_hex.as_bytes(), expected_norm.as_bytes()) {
-        return Err(NodeError::Adapter(format!(
-            "SHA-256 mismatch: expected {expected_norm}, got {actual_hex}"
-        )));
+    let base_url = hub_url.trim_end_matches('/');
+    let client = reqwest::Client::new();
+
+    // 1. Try Zstd ref_prefix binary delta against the running executable.
+    let artifact_name = download_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains(".."));
+    let mut used_delta = false;
+    let mut bytes_downloaded: u64 = 0;
+    let mut verified_bytes: Option<Vec<u8>> = None;
+
+    if let Some(name) = artifact_name
+        && let Ok(old_bytes) = fs::read(current_exe)
+    {
+        let base_sha = compute_sha256_hex(&old_bytes);
+        let delta_url = format!("{base_url}/v1/releases/delta/{name}?base_sha256={base_sha}");
+        if let Ok(resp) = client
+            .get(&delta_url)
+            .header(AUTHORIZATION, format!("Bearer {node_token}"))
+            .send()
+            .await
+            && resp.status() == reqwest::StatusCode::OK
+            && let Ok(patch_bytes) = resp.bytes().await
+            && !patch_bytes.is_empty()
+            && let Ok(mut decoder) = zstd::stream::read::Decoder::with_ref_prefix(
+                std::io::BufReader::new(patch_bytes.as_ref()),
+                &old_bytes,
+            )
+        {
+            let _ = decoder.window_log_max(27);
+            let mut reconstructed = Vec::new();
+            if decoder.read_to_end(&mut reconstructed).is_ok() {
+                let actual_hex = compute_sha256_hex(&reconstructed);
+                if constant_time_eq(actual_hex.as_bytes(), expected_norm.as_bytes()) {
+                    used_delta = true;
+                    bytes_downloaded = patch_bytes.len() as u64;
+                    verified_bytes = Some(reconstructed);
+                }
+            }
+        }
     }
+
+    // 2. Fallback: resumable HTTP Range full download.
+    let bytes = match verified_bytes {
+        Some(b) => b,
+        None => {
+            let url = format!("{base_url}{download_path}");
+            let mut existing_len = fs::metadata(&download_tmp).map(|m| m.len()).unwrap_or(0);
+            let mut req = client
+                .get(&url)
+                .header(AUTHORIZATION, format!("Bearer {node_token}"));
+            if existing_len > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| NodeError::Adapter(format!("upgrade download failed: {err}")))?;
+            let status = resp.status();
+            let chunk = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let mut existing = fs::read(&download_tmp).unwrap_or_default();
+                let tail = resp.bytes().await.map_err(|err| {
+                    NodeError::Adapter(format!("failed reading upgrade range payload: {err}"))
+                })?;
+                bytes_downloaded = tail.len() as u64;
+                existing.extend_from_slice(&tail);
+                existing
+            } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                existing_len = 0;
+                let _ = existing_len;
+                let full_resp = client
+                    .get(&url)
+                    .header(AUTHORIZATION, format!("Bearer {node_token}"))
+                    .send()
+                    .await
+                    .map_err(|err| NodeError::Adapter(format!("upgrade retry failed: {err}")))?;
+                if !full_resp.status().is_success() {
+                    return Err(NodeError::Adapter(format!(
+                        "upgrade download returned HTTP {}",
+                        full_resp.status()
+                    )));
+                }
+                let data = full_resp.bytes().await.map_err(|err| {
+                    NodeError::Adapter(format!("failed reading upgrade payload: {err}"))
+                })?;
+                bytes_downloaded = data.len() as u64;
+                data.to_vec()
+            } else if status.is_success() {
+                let data = resp.bytes().await.map_err(|err| {
+                    NodeError::Adapter(format!("failed reading upgrade payload: {err}"))
+                })?;
+                bytes_downloaded = data.len() as u64;
+                data.to_vec()
+            } else {
+                return Err(NodeError::Adapter(format!(
+                    "upgrade download returned HTTP {status}"
+                )));
+            };
+
+            let actual_hex = compute_sha256_hex(&chunk);
+            if !constant_time_eq(actual_hex.as_bytes(), expected_norm.as_bytes()) {
+                return Err(NodeError::Adapter(format!(
+                    "SHA-256 mismatch: expected {expected_norm}, got {actual_hex}"
+                )));
+            }
+            chunk
+        }
+    };
 
     let mut tmp_file = File::create(&download_tmp).map_err(|source| NodeError::Io {
         path: download_tmp.clone(),
@@ -151,7 +266,10 @@ pub async fn download_and_stage_upgrade(
         atomic_replace_binary(&download_tmp, current_exe, exe_dir, "gesang-node", pid)?;
     }
 
-    Ok(())
+    Ok(UpgradeDownloadReport {
+        used_delta,
+        bytes_downloaded,
+    })
 }
 
 /// Replaces the current Unix process image in-place using `execv` (preserves PID).

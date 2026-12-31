@@ -30,6 +30,10 @@ pub(crate) fn router(state: MultiHostState) -> Router {
             "/v1/releases/download/{artifact_name}",
             get(download_artifact),
         )
+        .route(
+            "/v1/releases/delta/{artifact_name}",
+            get(download_artifact_delta),
+        )
         .route("/v1/nodes/upgrade-all", post(upgrade_all_nodes))
         .route("/v1/nodes/{node_id}/upgrade", post(upgrade_single_node))
         .with_state(state)
@@ -73,10 +77,15 @@ async fn get_version(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
 ) -> Json<HubVersionResponse> {
+    let current_ui_build_id = state
+        .active_ui_build_id
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let base = HubVersionResponse {
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         protocol_version: HUB_PROTOCOL_VERSION,
-        ui_build_id: state.ui_build_id.clone(),
+        ui_build_id: current_ui_build_id,
         latest_node_version: None,
         android_latest_version_code: None,
         android_latest_version_name: None,
@@ -129,6 +138,200 @@ async fn get_manifest(
     Ok(Json(load_manifest(state.releases_dir.as_deref())))
 }
 
+fn parse_byte_range(header_val: &str, total_len: usize) -> Option<Result<(usize, usize), ()>> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || total_len == 0 {
+        return Some(Err(()));
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: usize = start_s.trim().parse().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end: usize = if end_s.trim().is_empty() {
+        total_len - 1
+    } else {
+        end_s.trim().parse::<usize>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
+fn build_ranged_response(
+    bytes: &[u8],
+    req_headers: &HeaderMap,
+    content_type: &'static str,
+    sha256: &str,
+) -> Response {
+    let total = bytes.len();
+    let range_result = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| parse_byte_range(raw, total));
+
+    let (status, slice, content_range) = match range_result {
+        Some(Err(())) => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
+            return resp;
+        }
+        Some(Ok((start, end))) => (
+            StatusCode::PARTIAL_CONTENT,
+            bytes[start..=end].to_vec(),
+            Some(format!("bytes {start}-{end}/{total}")),
+        ),
+        None => (StatusCode::OK, bytes.to_vec(), None),
+    };
+
+    let mut resp = Response::new(Body::from(slice.clone()));
+    *resp.status_mut() = status;
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(len_val) = HeaderValue::from_str(&slice.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Some(cr) = content_range
+        && let Ok(cr_val) = HeaderValue::from_str(&cr)
+    {
+        resp_headers.insert(header::CONTENT_RANGE, cr_val);
+    }
+    if let Ok(sha_val) = HeaderValue::from_str(sha256) {
+        resp_headers.insert(header::HeaderName::from_static(SHA256_HEADER), sha_val);
+    }
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DeltaQuery {
+    base_sha256: String,
+}
+
+fn is_hex_sha256(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn download_artifact_delta(
+    State(state): State<MultiHostState>,
+    headers: HeaderMap,
+    AxumPath(artifact_name): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<DeltaQuery>,
+) -> Result<Response, ApiFailure> {
+    if !is_authenticated_owner_or_node(&state, &headers).await {
+        return Err(ApiFailure::unauthorized());
+    }
+    let base_sha = query.base_sha256.trim().to_ascii_lowercase();
+    if !is_safe_artifact_name(&artifact_name) || !is_hex_sha256(&base_sha) {
+        return Err(ApiFailure::from(CoreError::InvalidCommand(
+            "invalid artifact name or base_sha256".into(),
+        )));
+    }
+    let Some(releases_dir) = state.releases_dir.as_deref() else {
+        return Err(ApiFailure::from(CoreError::NotFound));
+    };
+    let manifest = load_manifest(Some(releases_dir));
+    let Some(entry) = manifest.artifacts.iter().find(|a| a.name == artifact_name) else {
+        return Err(ApiFailure::from(CoreError::NotFound));
+    };
+    let target_sha = entry.sha256.trim().to_ascii_lowercase();
+    if base_sha == target_sha {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-gesang-up-to-date"),
+            HeaderValue::from_static("true"),
+        );
+        return Ok(resp);
+    }
+
+    let deltas_dir = releases_dir.join("deltas");
+    let cached_path = deltas_dir.join(format!("{base_sha}_to_{target_sha}.zst"));
+    let patch_bytes = if cached_path.is_file() {
+        tokio::fs::read(&cached_path)
+            .await
+            .map_err(|_| CoreError::NotFound)?
+    } else {
+        let archive_path = releases_dir.join("archive").join(format!("{base_sha}.bin"));
+        let manifest_base_path = manifest
+            .artifacts
+            .iter()
+            .find(|a| a.sha256.eq_ignore_ascii_case(&base_sha) && is_safe_artifact_name(&a.name))
+            .map(|a| releases_dir.join(&a.name))
+            .filter(|p| p.is_file());
+        let resolved_base = if archive_path.is_file() {
+            Some(archive_path)
+        } else {
+            manifest_base_path
+        };
+        let target_path = releases_dir.join(&artifact_name);
+        let (Some(old_path), true) = (resolved_base, target_path.is_file()) else {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-gesang-delta-fallback"),
+                HeaderValue::from_static("full"),
+            );
+            return Ok(resp);
+        };
+        let old_bytes = tokio::fs::read(&old_path)
+            .await
+            .map_err(|_| CoreError::NotFound)?;
+        let new_bytes = tokio::fs::read(&target_path)
+            .await
+            .map_err(|_| CoreError::NotFound)?;
+        let target_len = new_bytes.len();
+        let generated = tokio::task::spawn_blocking(move || {
+            gesang_core::delta::create_zstd_delta(&old_bytes, &new_bytes, 19)
+        })
+        .await
+        .map_err(|_| ApiFailure::unavailable())?
+        .map_err(|_| ApiFailure::unavailable())?;
+        if generated.len() >= (target_len * 85) / 100 {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-gesang-delta-fallback"),
+                HeaderValue::from_static("full"),
+            );
+            return Ok(resp);
+        }
+        let _ = std::fs::create_dir_all(&deltas_dir);
+        let tmp = deltas_dir.join(format!(
+            ".{base_sha}_to_{target_sha}.{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+        if std::fs::write(&tmp, &generated).is_ok() {
+            let _ = std::fs::rename(&tmp, &cached_path);
+        }
+        generated
+    };
+
+    let target_size = tokio::fs::metadata(releases_dir.join(&artifact_name))
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut resp = build_ranged_response(&patch_bytes, &headers, "application/zstd", &target_sha);
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&target_sha) {
+        h.insert(header::HeaderName::from_static("x-gesang-target-sha256"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&target_size.to_string()) {
+        h.insert(header::HeaderName::from_static("x-gesang-target-size"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&base_sha) {
+        h.insert(
+            header::HeaderName::from_static("x-gesang-delta-base-sha256"),
+            v,
+        );
+    }
+    Ok(resp)
+}
+
 async fn download_artifact(
     State(state): State<MultiHostState>,
     headers: HeaderMap,
@@ -160,9 +363,6 @@ async fn download_artifact(
         .await
         .map_err(|_| CoreError::NotFound)?;
 
-    let mut resp = Response::new(Body::from(bytes.clone()));
-    *resp.status_mut() = StatusCode::OK;
-    let resp_headers = resp.headers_mut();
     let content_type = if artifact_name.ends_with(".apk") {
         "application/vnd.android.package-archive"
     } else if artifact_name.ends_with(".tar.gz") || artifact_name.ends_with(".tgz") {
@@ -170,18 +370,12 @@ async fn download_artifact(
     } else {
         "application/octet-stream"
     };
-    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
-        resp_headers.insert(header::CONTENT_LENGTH, len_val);
-    }
-    if let Ok(sha_val) = HeaderValue::from_str(&entry.sha256) {
-        resp_headers.insert(header::HeaderName::from_static(SHA256_HEADER), sha_val);
-    }
-    resp_headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(resp)
+    Ok(build_ranged_response(
+        &bytes,
+        &headers,
+        content_type,
+        &entry.sha256,
+    ))
 }
 
 fn match_artifact_for_node<'a>(

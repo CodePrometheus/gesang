@@ -17,6 +17,7 @@ base64 = "0.23.1"
 chopin-job-broker = { git = "https://github.com/CodePrometheus/chopin-ai.git", rev = "8ab5a58bba3c40d3bd3b57d40e63bdfa7ad5db5e", version = "=0.7.0-rc2", features = ["transport"] }
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+flate2 = "1.1.1"
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
@@ -25,6 +26,7 @@ hkdf = "0.13.0"
 jiff = { version = "0.2.38", default-features = false, features = ["std", "serde"] }
 jsonschema = { version = "0.61.2", default-features = false, features = ["idna"] }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
+regex = "1.11.1"
 serde = { version = "1.0.229", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json", "form", "query"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -32,6 +34,7 @@ schemars = { version = "1.2.3", features = ["jiff02", "uuid1"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "uuid", "json", "migrate", "macros"] }
+tar = "0.4.44"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
@@ -42,6 +45,7 @@ uuid = { version = "1.29.2", features = ["v4", "v5", "serde"] }
 webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 webpki-roots = "1.0.12"
 zeroize = { version = "1.9.1", features = ["derive"] }
+zstd = "0.13.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

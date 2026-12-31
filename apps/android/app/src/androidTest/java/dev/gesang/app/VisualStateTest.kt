@@ -150,13 +150,12 @@ class VisualStateTest {
         waitForIdle()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
-        val destination = File(instrumentation.targetContext.filesDir, "$name.png")
+        val shotsDir =
+            instrumentation.targetContext.getExternalFilesDir("gesang-shots")
+                ?: File(instrumentation.targetContext.filesDir, "gesang-shots")
+        if (!shotsDir.exists()) shotsDir.mkdirs()
+        val destination = File(shotsDir, "$name.png")
         destination.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        val pfd =
-            instrumentation.uiAutomation.executeShellCommand(
-                "sh -c 'mkdir -p /data/local/tmp/gesang-shots && run-as dev.gesang.app cat files/$name.png > /data/local/tmp/gesang-shots/$name.png'"
-            )
-        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
     }
 
     private fun fixture(): AppState {

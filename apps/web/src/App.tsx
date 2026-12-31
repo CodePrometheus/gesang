@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   GesangClient,
   type ConversationState,
@@ -19,7 +19,9 @@ import {
   type RemoteSessionView,
   type Schedule,
   type ScheduleDefinition,
+  type SduiActionButton,
   type SessionSnapshot,
+  type UiBootstrapView,
   type WebhookTrigger,
   type WebhookTriggerDefinition,
 } from "@gesang/sdk";
@@ -28,6 +30,7 @@ import { InboxView } from "./components/InboxView.js";
 import { MemoryView } from "./components/MemoryView.js";
 import { RsiView } from "./components/RsiView.js";
 import { SchedulesWebhooksView } from "./components/SchedulesWebhooksView.js";
+import { SduiCard } from "./components/SduiBlocks.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { SignInView } from "./components/SignInView.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
@@ -111,6 +114,7 @@ export function App() {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookTrigger[]>([]);
   const [hubVersion, setHubVersion] = useState<HubVersionResponse | null>(null);
+  const [uiBootstrap, setUiBootstrap] = useState<UiBootstrapView | null>(null);
   const initialUiBuildId = useRef<string | null>(null);
   const [uiUpdateAvailable, setUiUpdateAvailable] = useState(false);
   const [cookieAuthenticated, setCookieAuthenticated] = useState(false);
@@ -311,6 +315,12 @@ export function App() {
     } catch {
       // Older hub without /v1/version degrades gracefully.
     }
+    try {
+      const boot = await client.getUiBootstrap();
+      setUiBootstrap(boot);
+    } catch {
+      // Older hub without /v1/ui/bootstrap degrades gracefully.
+    }
   }, [client]);
 
   // Global Hub SSE observer
@@ -346,6 +356,10 @@ export function App() {
           setSseState("live");
           if (ev.kind === "decision.created") {
             announce("New decision awaiting your attention in Inbox.");
+          } else if (ev.kind === "ui.config_updated") {
+            void checkVersion();
+          } else if (ev.kind === "ui.reload_available") {
+            setUiUpdateAvailable(true);
           }
           scheduleHubRefresh();
         }
@@ -781,27 +795,71 @@ export function App() {
           </div>
         )}
 
-        <main id="main-content" className="main-area app-main">
-          {tab === "inbox" && (
-            <InboxView
-              client={client}
-              decisions={decisions}
-              loading={hubLoading}
-              onRefresh={refreshHub}
-              onAnnounce={announce}
-            />
-          )}
+        {uiBootstrap?.features.banner && (
+          <div className="update-banner" role="status">
+            <span>{uiBootstrap.features.banner.message}</span>
+          </div>
+        )}
 
-          {tab === "fleet" && (
-            <FleetView
-              client={client}
-              baseUrl={baseUrl}
-              nodes={nodes}
-              sessions={sessions}
-              onRefresh={refreshHub}
-              onAnnounce={announce}
-            />
-          )}
+        <main id="main-content" className="main-area app-main">
+          {(() => {
+            const matchingCards = (uiBootstrap?.opsCards ?? []).filter(
+              (card) =>
+                card.placement === "global" ||
+                (tab === "inbox" && card.placement === "inbox_top") ||
+                (tab === "fleet" && card.placement === "fleet_top") ||
+                (tab === "settings" && card.placement === "settings_top"),
+            );
+            const sduiSlot: ReactNode =
+              matchingCards.length > 0 ? (
+                <div className="sdui-card-stack">
+                  {matchingCards.map((card) => (
+                    <SduiCard
+                      key={card.id}
+                      card={card}
+                      onAction={async (
+                        action: SduiActionButton,
+                        formValues: Record<string, string>,
+                      ) => {
+                        const mergedBody =
+                          action.method === "GET"
+                            ? null
+                            : { ...(action.body ?? {}), ...formValues };
+                        await client.callDynamicAction(action.method, action.path, mergedBody);
+                        await refreshHub();
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : null;
+
+            return (
+              <>
+                {tab === "inbox" && (
+                  <InboxView
+                    client={client}
+                    decisions={decisions}
+                    loading={hubLoading}
+                    onRefresh={refreshHub}
+                    onAnnounce={announce}
+                    sduiSlot={sduiSlot}
+                  />
+                )}
+
+                {tab === "fleet" && (
+                  <FleetView
+                    client={client}
+                    baseUrl={baseUrl}
+                    nodes={nodes}
+                    sessions={sessions}
+                    onRefresh={refreshHub}
+                    onAnnounce={announce}
+                    sduiSlot={sduiSlot}
+                  />
+                )}
+              </>
+            );
+          })()}
 
           {tab === "memory" && (
             <MemoryView
@@ -967,6 +1025,35 @@ export function App() {
               systemScheme={systemScheme}
               onChangeTheme={handleChangeTheme}
               onRefresh={refreshHub}
+              sduiSlot={
+                (() => {
+                  const settingsCards = (uiBootstrap?.opsCards ?? []).filter(
+                    (card) => card.placement === "global" || card.placement === "settings_top",
+                  );
+                  if (settingsCards.length === 0) return null;
+                  return (
+                    <div className="sdui-card-stack">
+                      {settingsCards.map((card) => (
+                        <SduiCard
+                          key={card.id}
+                          card={card}
+                          onAction={async (
+                            action: SduiActionButton,
+                            formValues: Record<string, string>,
+                          ) => {
+                            const mergedBody =
+                              action.method === "GET"
+                                ? null
+                                : { ...(action.body ?? {}), ...formValues };
+                            await client.callDynamicAction(action.method, action.path, mergedBody);
+                            await refreshHub();
+                          }}
+                        />
+                      ))}
+                    </div>
+                  );
+                })()
+              }
               onSwitchHub={() => {
                 setConnectBaseInput(baseUrl);
                 setConnectError(null);

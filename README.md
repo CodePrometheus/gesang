@@ -126,14 +126,22 @@ The multi-stage [`Dockerfile`](Dockerfile) builds `gesang`, `gesang-node`, and `
 | [`crates/gesang-host`](crates/gesang-host/) | [`GesangHostBuilder`](docs/embedding.md), WS tunnel, SSE hubs, memory/lineage routes, RSI distillation, SSRF-safe push |
 | [`crates/gesang-cli`](crates/gesang-cli/) | Single-binary `gesang` server/CLI with built-in OAuth2 PKCE and process runtime driver |
 | [`crates/gesang-node`](crates/gesang-node/) | Outbound macOS (Orca) & Linux (Claude Code) host connector, hook bridge, and service unit generator |
-| [`crates/gesang-mcp`](crates/gesang-mcp/) | Pure-Rust stdio JSON-RPC 2.0 MCP server (9 read/propose/drift tools) |
-| [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust UniFFI client transport, Hub SSE observer, memory & lineage APIs |
+| [`crates/gesang-mcp`](crates/gesang-mcp/) | Pure-Rust stdio JSON-RPC 2.0 MCP server with dynamic Hub catalog & `notifications/tools/list_changed` |
+| [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust UniFFI client transport, Hub SSE observer, SDUI bootstrap, and delta OTA |
 | [`crates/gesang-services`](crates/gesang-services/) | Local/Kubernetes runtime providers and scoped service authorization |
 | [`crates/gesang-plugins`](crates/gesang-plugins/) | Scoped service dependencies and plugin lifecycle coordination |
 | [`plugins/orca-gesang-bridge`](plugins/orca-gesang-bridge/) | Thin trusted-worker Orca plugin forwarding session status updates over loopback |
-| [`apps/android`](apps/android/) | Native Jetpack Compose zero-local-storage no-GMS Android app |
+| [`apps/android`](apps/android/) | Native Jetpack Compose zero-local-storage no-GMS Android app with SDUI & silent `PackageInstaller` OTA |
 | [`xtask`](xtask/) | Workspace formatting, clippy, SQLite migration validation, and transactional test runner |
 | [`docs`](docs/) | [CLI](docs/cli.md), [API](docs/api.md), [Embedding](docs/embedding.md), [Runtimes](docs/runtimes.md), [Architecture](docs/architecture.md), and [Rust conventions](docs/rust.md) |
+
+## Server-Driven Runtime & Delta OTA
+
+- **Live Node Policy (`PUT /v1/runtime/node-policy`)**: Push timeouts, polling intervals, SessionStart headers/banners, Review Council limits, and extra secret redaction patterns to connected `gesang-node` daemons over WebSocket (`policy_snapshot`) without restarting.
+- **Dynamic MCP Catalog (`GET /v1/mcp/catalog`, `POST /v1/mcp/call`)**: Override tool descriptions, hide baseline tools, or add declarative Hub-backed tools; connected `gesang-mcp` servers receive `mcp.catalog_updated` over SSE and emit `notifications/tools/list_changed`.
+- **SDUI Bootstrap (`GET /v1/ui/bootstrap`)**: Serve declarative banners, theme overrides, feature flags, and safe action cards (8 whitelisted primitives) with `ETag` / `304 Not Modified` caching to both Web and Android clients.
+- **Hot Web Console Bundle (`POST /v1/releases/web-bundle`)**: Atomically swap the static Web Console bundle served from `GESANG_WEB_BUNDLE_DIR/current` and notify browsers via SSE `ui.reload_available`.
+- **Zstd Binary Delta & Silent Android OTA (`GET /v1/releases/delta/{artifact}`)**: Generate and apply Zstd `ref_prefix` binary diffs with constant-time SHA-256 verification and HTTP `Range` (`206`/`416`) resume, paired with Android `PackageInstaller.Session` silent updates (`UPDATE_PACKAGES_WITHOUT_USER_ACTION`).
 
 ## Verification
 

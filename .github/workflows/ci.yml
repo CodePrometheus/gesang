@@ -140,7 +140,7 @@ jobs:
           target: default
           arch: x86_64
           script: |
-            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; adb pull /data/local/tmp/gesang-shots/. screenshots/ || true; exit $rc
+            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; adb pull /sdcard/Android/data/dev.gesang.app/files/gesang-shots/. screenshots/ || true; exit $rc
       - name: Upload visual screenshots
         if: always()
         uses: actions/upload-artifact@v4

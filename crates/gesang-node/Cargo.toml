@@ -18,6 +18,7 @@ futures-util.workspace = true
 gesang-api = { path = "../gesang-api" }
 getrandom.workspace = true
 jiff.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -28,6 +29,7 @@ tokio = { workspace = true, features = ["io-util", "net", "process", "fs"] }
 tokio-tungstenite.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -61,6 +61,23 @@ internal fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            val (_, sduiSettingsCards) =
+                parseSduiBannerAndCards(state.uiBootstrapJson, "settings_top")
+            if (sduiSettingsCards.isNotEmpty()) {
+                item {
+                    val context = androidx.compose.ui.platform.LocalContext.current
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        sduiSettingsCards.forEach { card ->
+                            SduiCardView(
+                                cardJson = card,
+                                onAction = { method, path, body ->
+                                    model.executeSduiAction(context, method, path, body)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
             if (state.otaAvailableVersionName != null) {
                 item {
                     val context = androidx.compose.ui.platform.LocalContext.current

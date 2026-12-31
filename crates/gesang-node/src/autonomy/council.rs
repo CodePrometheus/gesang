@@ -117,6 +117,17 @@ pub async fn run_review_council(
     body_markdown: &str,
     runner: &dyn ReviewLensRunner,
 ) -> CouncilSynthesis {
+    run_review_council_with_limit(title, body_markdown, 3, runner).await
+}
+
+/// Executes all 3 review lenses, applies consensus polish, and caps choice cards at `max_questions`.
+pub async fn run_review_council_with_limit(
+    title: &str,
+    body_markdown: &str,
+    max_questions: usize,
+    runner: &dyn ReviewLensRunner,
+) -> CouncilSynthesis {
+    let cap = max_questions.clamp(1, 5);
     let detected_providers = detect_local_cli_providers();
     let (f1, f2, f3) = tokio::join!(
         runner.run_lens(ReviewLens::FailureAndSecurity, title, body_markdown),
@@ -133,7 +144,7 @@ pub async fn run_review_council(
             }
         }
         for card in finding.tradeoffs {
-            if decisions.len() >= 3 {
+            if decisions.len() >= cap {
                 break;
             }
             decisions.push(card);

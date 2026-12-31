@@ -863,6 +863,12 @@ pub enum NodeTunnelServerFrame {
         /// Structured job payload JSON.
         payload: Value,
     },
+    /// Pushes live server-driven runtime behavior policy to the connected node.
+    #[serde(rename = "policy.snapshot")]
+    PolicySnapshot {
+        /// Clamped policy snapshot with monotonic revision and SHA-256.
+        policy: crate::NodeRuntimePolicy,
+    },
 }
 
 /// Kind of event emitted on the unified multi-host SSE stream `/v1/hub/events`.
@@ -887,6 +893,15 @@ pub enum HubSseEventKind {
     CommandUpdated,
     /// Cursor gap or server restart; client must re-fetch REST snapshots.
     Reset,
+    /// Sent when dynamic MCP catalog overrides are updated.
+    #[serde(rename = "mcp.catalog_updated")]
+    McpCatalogUpdated,
+    /// Sent when `/v1/ui/bootstrap` configuration is updated.
+    #[serde(rename = "ui.config_updated")]
+    UiConfigUpdated,
+    /// Sent when a hot web bundle has been swapped in and reload is available.
+    #[serde(rename = "ui.reload_available")]
+    UiReloadAvailable,
 }
 
 impl HubSseEventKind {
@@ -900,6 +915,9 @@ impl HubSseEventKind {
             Self::DecisionUpdated => "decision.updated",
             Self::CommandUpdated => "command.updated",
             Self::Reset => "reset",
+            Self::McpCatalogUpdated => "mcp.catalog_updated",
+            Self::UiConfigUpdated => "ui.config_updated",
+            Self::UiReloadAvailable => "ui.reload_available",
         }
     }
 }

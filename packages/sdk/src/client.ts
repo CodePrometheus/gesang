@@ -1123,6 +1123,81 @@ export class GesangClient {
     });
   }
 
+  // --- Server-Driven Runtime & SDUI ---
+
+  async getUiBootstrap(signal?: AbortSignal): Promise<import("./types.js").UiBootstrapView> {
+    return this.requestJson("GET", "/v1/ui/bootstrap", { signal });
+  }
+
+  async getNodePolicy(signal?: AbortSignal): Promise<import("./types.js").NodeRuntimePolicy> {
+    return this.requestJson("GET", "/v1/runtime/node-policy", { signal });
+  }
+
+  async updateNodePolicy(
+    policy: import("./types.js").NodeRuntimePolicy,
+    stepUpReceipt?: string,
+    signal?: AbortSignal,
+  ): Promise<import("./types.js").NodeRuntimePolicy> {
+    const headers: Record<string, string> = {};
+    if (stepUpReceipt) headers["X-Gesang-Step-Up"] = stepUpReceipt;
+    return this.requestJson("PUT", "/v1/runtime/node-policy", {
+      body: policy,
+      headers,
+      signal,
+    });
+  }
+
+  async getMcpOverrides(signal?: AbortSignal): Promise<import("./types.js").McpCatalogOverrides> {
+    return this.requestJson("GET", "/v1/runtime/mcp-overrides", { signal });
+  }
+
+  async updateMcpOverrides(
+    overrides: import("./types.js").McpCatalogOverrides,
+    stepUpReceipt?: string,
+    signal?: AbortSignal,
+  ): Promise<import("./types.js").McpCatalogOverrides> {
+    const headers: Record<string, string> = {};
+    if (stepUpReceipt) headers["X-Gesang-Step-Up"] = stepUpReceipt;
+    return this.requestJson("PUT", "/v1/runtime/mcp-overrides", {
+      body: overrides,
+      headers,
+      signal,
+    });
+  }
+
+  async getUiConfig(signal?: AbortSignal): Promise<import("./types.js").UiBootstrapConfig> {
+    return this.requestJson("GET", "/v1/runtime/ui-config", { signal });
+  }
+
+  async updateUiConfig(
+    config: import("./types.js").UiBootstrapConfig,
+    stepUpReceipt?: string,
+    signal?: AbortSignal,
+  ): Promise<import("./types.js").UiBootstrapConfig> {
+    const headers: Record<string, string> = {};
+    if (stepUpReceipt) headers["X-Gesang-Step-Up"] = stepUpReceipt;
+    return this.requestJson("PUT", "/v1/runtime/ui-config", {
+      body: config,
+      headers,
+      signal,
+    });
+  }
+
+  async callDynamicAction(
+    method: string,
+    path: string,
+    body?: Record<string, unknown> | null,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    if (!path.startsWith("/v1/") || path.includes("..") || path.includes("://")) {
+      throw new Error("Unsafe SDUI action path");
+    }
+    return this.requestJson(method, path, {
+      ...(body !== undefined && body !== null ? { body } : {}),
+      signal,
+    });
+  }
+
   private async requestJson<T>(
     method: string,
     path: string,
