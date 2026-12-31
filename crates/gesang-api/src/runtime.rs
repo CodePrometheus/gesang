@@ -53,7 +53,7 @@ fn default_hook_timeout_ms() -> u64 {
     2_000
 }
 
-fn default_orca_poll_interval_ms() -> u64 {
+fn default_session_sync_interval_ms() -> u64 {
     3_000
 }
 
@@ -96,9 +96,13 @@ pub struct NodeRuntimePolicy {
     /// Timeout for local hook calls in milliseconds (`200..=15_000`).
     #[serde(default = "default_hook_timeout_ms")]
     pub hook_timeout_ms: u64,
-    /// Orca bot item polling interval in milliseconds (`1_000..=120_000`).
-    #[serde(default = "default_orca_poll_interval_ms")]
-    pub orca_poll_interval_ms: u64,
+    /// Session polling/sync interval in milliseconds (`1_000..=120_000`).
+    #[serde(
+        default = "default_session_sync_interval_ms",
+        alias = "orcaPollIntervalMs",
+        alias = "orca_poll_interval_ms"
+    )]
+    pub session_sync_interval_ms: u64,
     /// Header prepended to `SessionStart` memory injection.
     #[serde(default = "default_session_start_header")]
     pub session_start_header: String,
@@ -129,7 +133,7 @@ impl Default for NodeRuntimePolicy {
             revision: 1,
             sha256: String::new(),
             hook_timeout_ms: default_hook_timeout_ms(),
-            orca_poll_interval_ms: default_orca_poll_interval_ms(),
+            session_sync_interval_ms: default_session_sync_interval_ms(),
             session_start_header: default_session_start_header(),
             session_start_degraded_banner: default_session_start_degraded_banner(),
             review_council_lenses: default_review_council_lenses(),
@@ -147,7 +151,7 @@ impl NodeRuntimePolicy {
     #[must_use]
     pub fn clamped(mut self) -> Self {
         self.hook_timeout_ms = self.hook_timeout_ms.clamp(200, 15_000);
-        self.orca_poll_interval_ms = self.orca_poll_interval_ms.clamp(1_000, 120_000);
+        self.session_sync_interval_ms = self.session_sync_interval_ms.clamp(1_000, 120_000);
         self.max_council_questions = self.max_council_questions.clamp(1, 5);
         self.idea_batch_limit = self.idea_batch_limit.clamp(1, 10);
         if self.review_council_lenses.is_empty() {
@@ -589,4 +593,44 @@ pub fn validate_sdui_blocks(blocks: &[SduiBlock]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_runtime_policy_deserializes_legacy_orca_poll_interval_alias() {
+        let p: NodeRuntimePolicy = serde_json::from_str(r#"{"orcaPollIntervalMs": 7500}"#).unwrap();
+        assert_eq!(p.session_sync_interval_ms, 7_500);
+        let p2: NodeRuntimePolicy =
+            serde_json::from_str(r#"{"sessionSyncIntervalMs": 9000}"#).unwrap();
+        assert_eq!(p2.session_sync_interval_ms, 9_000);
+    }
+
+    #[test]
+    fn session_adapter_parses_canonical_and_legacy_names() {
+        use crate::SessionAdapter;
+        assert_eq!(
+            SessionAdapter::parse("orca_chat"),
+            Some(SessionAdapter::WorkspaceChat)
+        );
+        assert_eq!(
+            SessionAdapter::parse("orca_terminal"),
+            Some(SessionAdapter::TerminalSession)
+        );
+        assert_eq!(
+            SessionAdapter::parse("claude_linux"),
+            Some(SessionAdapter::CliAgent)
+        );
+        assert_eq!(
+            SessionAdapter::parse("cloud_chopin"),
+            Some(SessionAdapter::CloudSandbox)
+        );
+        assert_eq!(SessionAdapter::WorkspaceChat.as_str(), "workspace_chat");
+        assert_eq!(SessionAdapter::TerminalSession.as_str(), "terminal_session");
+        assert_eq!(SessionAdapter::CliAgent.as_str(), "cli_agent");
+        assert_eq!(SessionAdapter::CloudSandbox.as_str(), "cloud_sandbox");
+    }
 }

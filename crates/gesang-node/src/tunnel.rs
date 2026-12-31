@@ -38,31 +38,67 @@ use crate::{
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const DEFAULT_ORCA_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_SESSION_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Selection of local adapters enabled inside `gesang-node run`.
+/// Selection of local runtime drivers enabled inside `gesang-node run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterMode {
-    /// Detect based on host OS (`orca` on macOS, `claude` on Linux).
+    /// Enable the universal CLI/hook runtime on all OSes, plus the workspace multiplexer
+    /// bridge whenever its binary is available on `PATH`.
     Auto,
-    /// Enable only the Orca adapter.
+    /// Enable only the workspace chat/terminal multiplexer bridge.
     Orca,
-    /// Enable only the Claude Code adapter.
+    /// Enable only the standalone CLI & lifecycle-hook agent runtime.
     Claude,
-    /// Enable both Orca and Claude Code adapters simultaneously.
+    /// Enable both workspace multiplexer and CLI/hook runtimes unconditionally.
     Both,
 }
 
+/// Checks whether a binary exists as an executable file on `PATH` (or as a direct path).
+#[must_use]
+pub fn binary_available(bin: &str) -> bool {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let direct = Path::new(trimmed);
+    if direct.components().count() > 1 {
+        return direct.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| dir.join(trimmed).is_file())
+    })
+}
+
+/// Detects installed local agent CLI runtimes without assuming any OS/vendor coupling.
+#[must_use]
+pub fn detect_local_runtimes(extra_agent_bin: Option<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    for candidate in ["claude", "codex", "gemini", "orca"] {
+        if binary_available(candidate) {
+            found.push(candidate.to_owned());
+        }
+    }
+    if let Some(extra) = extra_agent_bin
+        && let Some(stem) = Path::new(extra).file_name().and_then(|s| s.to_str())
+        && !stem.is_empty()
+        && binary_available(extra)
+        && !found.iter().any(|existing| existing == stem)
+    {
+        found.push(stem.to_owned());
+    }
+    found
+}
+
 impl AdapterMode {
-    fn resolve(self) -> (bool, bool) {
+    /// Resolves `(use_workspace_bridge, use_cli_hooks)` without hardcoding OS/vendor rules.
+    /// In `Auto` mode, CLI & lifecycle-hook support is ALWAYS enabled on both macOS and Linux,
+    /// and the workspace bridge is enabled whenever its binary is installed.
+    #[must_use]
+    pub fn resolve(self) -> (bool, bool) {
+        let workspace_bin = OrcaAdapter::default_bin();
         match self {
-            Self::Auto => {
-                if cfg!(target_os = "macos") {
-                    (true, false)
-                } else {
-                    (false, true)
-                }
-            }
+            Self::Auto => (binary_available(&workspace_bin), true),
             Self::Orca => (true, false),
             Self::Claude => (false, true),
             Self::Both => (true, true),
@@ -226,9 +262,9 @@ pub async fn run_node_daemon(
                     let ms = policy_ref
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .orca_poll_interval_ms;
+                        .session_sync_interval_ms;
                     if ms == 0 {
-                        DEFAULT_ORCA_POLL_INTERVAL
+                        DEFAULT_SESSION_SYNC_INTERVAL
                     } else {
                         Duration::from_millis(ms.clamp(1_000, 120_000))
                     }
@@ -871,7 +907,10 @@ async fn dispatch_command(
                 .get("prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let agent = payload.get("agent").and_then(Value::as_str);
+            let runtime = payload
+                .get("runtime")
+                .or_else(|| payload.get("agent"))
+                .and_then(Value::as_str);
             let adapter_kind = payload
                 .get("adapter")
                 .and_then(Value::as_str)
@@ -881,18 +920,21 @@ async fn dispatch_command(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             match adapter_kind {
-                Some(SessionAdapter::OrcaChat | SessionAdapter::OrcaTerminal) => {
+                Some(SessionAdapter::WorkspaceChat | SessionAdapter::TerminalSession) => {
                     if let Some(o) = orca {
-                        o.spawn_session(workspace, prompt, agent).await
+                        o.spawn_session(workspace, prompt, runtime).await
                     } else {
-                        Err(NodeError::Adapter("orca adapter not enabled".into()))
+                        Err(NodeError::Adapter(
+                            "workspace multiplexer bridge not enabled".into(),
+                        ))
                     }
                 }
                 _ => {
                     if let Some(c) = claude {
-                        c.spawn_session(workspace, prompt, background).await
+                        c.spawn_session_with_runtime(workspace, prompt, background, runtime)
+                            .await
                     } else if let Some(o) = orca {
-                        o.spawn_session(workspace, prompt, agent).await
+                        o.spawn_session(workspace, prompt, runtime).await
                     } else {
                         Err(NodeError::Adapter("no adapter enabled".into()))
                     }
@@ -956,15 +998,18 @@ fn build_ws_url(hub_url: &str) -> Result<String> {
 }
 
 fn default_capabilities(mode: AdapterMode) -> Vec<String> {
-    let (use_orca, use_claude) = mode.resolve();
+    let (use_workspace, use_cli) = mode.resolve();
     let mut caps = Vec::new();
-    if use_orca {
-        caps.push("orca_chat".to_owned());
-        caps.push("orca_terminal".to_owned());
+    if use_workspace {
+        caps.push("workspace_chat".to_owned());
+        caps.push("terminal_session".to_owned());
     }
-    if use_claude {
-        caps.push("claude_hooks".to_owned());
-        caps.push("claude_bg".to_owned());
+    if use_cli {
+        caps.push("cli_agent".to_owned());
+        caps.push("lifecycle_hooks".to_owned());
+    }
+    for rt in detect_local_runtimes(None) {
+        caps.push(format!("runtime:{rt}"));
     }
     caps.push("spawn_session".to_owned());
     caps
@@ -981,5 +1026,19 @@ async fn sleep_with_backoff(
         biased;
         changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
         () = tokio::time::sleep(delay) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_adapter_mode_always_enables_cli_hooks_across_os() {
+        let (_use_workspace, use_cli) = AdapterMode::Auto.resolve();
+        assert!(
+            use_cli,
+            "AdapterMode::Auto must enable CLI/hook runtime on all OSes"
+        );
     }
 }

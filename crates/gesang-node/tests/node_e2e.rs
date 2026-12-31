@@ -1000,7 +1000,7 @@ async fn real_orca_envelopes_both_mode_routing_nonblocking_ws_and_ask_user_quest
         .bearer_auth(&owner_token)
         .json(&json!({
             "requestId": Uuid::new_v4(),
-            "adapter": "orca_chat",
+            "adapter": "workspace_chat",
             "workspace": "gesang",
             "prompt": "hello launch"
         }))
@@ -1231,7 +1231,7 @@ esac
     assert_eq!(sessions.len(), 1);
     assert_eq!(
         sessions[0].adapter,
-        gesang_api::SessionAdapter::OrcaTerminal
+        gesang_api::SessionAdapter::TerminalSession
     );
 
     let msgs = adapter.fetch_messages("term-agent-1", 10).await.unwrap();

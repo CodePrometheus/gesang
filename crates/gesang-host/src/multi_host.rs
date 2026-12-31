@@ -894,6 +894,7 @@ async fn spawn_session(
     let owner = state.authenticate_owner_write(&headers).await?;
     let payload = json!({
         "adapter": req.adapter.as_str(),
+        "runtime": req.runtime,
         "workspace": req.workspace,
         "prompt": req.prompt,
         "title": req.title,

@@ -162,9 +162,9 @@ impl OrcaAdapter {
                 .and_then(Value::as_str)
                 .unwrap_or("terminal");
             let adapter = if kind_raw.eq_ignore_ascii_case("chat") {
-                SessionAdapter::OrcaChat
+                SessionAdapter::WorkspaceChat
             } else {
-                SessionAdapter::OrcaTerminal
+                SessionAdapter::TerminalSession
             };
             let title = entry
                 .get("title")
@@ -202,7 +202,7 @@ impl OrcaAdapter {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .or_else(|| {
-                    if adapter != SessionAdapter::OrcaTerminal {
+                    if adapter != SessionAdapter::TerminalSession {
                         return None;
                     }
                     entry
@@ -220,6 +220,7 @@ impl OrcaAdapter {
             let snapshot = SyncSessionItem {
                 session_id: session_id.to_owned(),
                 adapter,
+                runtime: Some("orca".to_owned()),
                 title,
                 workspace,
                 branch,
@@ -590,7 +591,9 @@ impl OrcaAdapter {
             .get(session_id)
             .cloned();
         let (use_terminal, handle) = match cached {
-            Some(c) if c.adapter == SessionAdapter::OrcaTerminal && c.terminal_handle.is_some() => {
+            Some(c)
+                if c.adapter == SessionAdapter::TerminalSession && c.terminal_handle.is_some() =>
+            {
                 (true, c.terminal_handle.unwrap_or_default())
             }
             _ => (false, session_id.to_owned()),
@@ -720,7 +723,9 @@ impl OrcaAdapter {
             .get(session_id)
             .cloned();
         let output = match cached {
-            Some(c) if c.adapter == SessionAdapter::OrcaTerminal && c.terminal_handle.is_some() => {
+            Some(c)
+                if c.adapter == SessionAdapter::TerminalSession && c.terminal_handle.is_some() =>
+            {
                 let handle = c.terminal_handle.unwrap_or_default();
                 crate::claude::validate_cli_identifier(&handle, "terminal_handle")?;
                 Command::new(&self.orca_bin)

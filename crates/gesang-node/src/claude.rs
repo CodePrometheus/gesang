@@ -901,22 +901,33 @@ impl ClaudeAdapter {
         prompt: &str,
         background: bool,
     ) -> Result<Value> {
+        self.spawn_session_with_runtime(workspace, prompt, background, None)
+            .await
+    }
+
+    /// Spawns a CLI agent session using the configured binary or an allowlisted runtime
+    /// (`claude`, `codex`, or `gemini`) with `--` argument separation.
+    pub async fn spawn_session_with_runtime(
+        &self,
+        workspace: &str,
+        prompt: &str,
+        background: bool,
+        runtime: Option<&str>,
+    ) -> Result<Value> {
         let canonical = self.allowlist.resolve(workspace)?;
+        let (program, args, runtime_label) =
+            resolve_cli_runtime(&self.claude_bin, runtime, prompt)?;
         if background {
-            let mut child = Command::new(&self.claude_bin)
+            let mut child = Command::new(program)
                 .current_dir(&canonical)
-                .args([
-                    "-p",
-                    "--output-format=stream-json",
-                    "--verbose",
-                    "--",
-                    prompt,
-                ])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|err| NodeError::Adapter(format!("failed to spawn claude: {err}")))?;
+                .map_err(|err| {
+                    NodeError::Adapter(format!("failed to spawn {runtime_label}: {err}"))
+                })?;
             let pid = child.id();
             if let Some(p) = pid {
                 self.state
@@ -940,28 +951,64 @@ impl ClaudeAdapter {
                 "ok": true,
                 "background": true,
                 "pid": pid,
+                "runtime": runtime_label,
                 "workspace": canonical.to_string_lossy(),
             }));
         }
-        let output = Command::new(&self.claude_bin)
+        let output = Command::new(program)
             .current_dir(&canonical)
-            .args([
+            .args(&args)
+            .output()
+            .await
+            .map_err(|err| NodeError::Adapter(format!("failed to spawn {runtime_label}: {err}")))?;
+        if !output.status.success() {
+            return Err(NodeError::Adapter(format!(
+                "{runtime_label} spawn exited with status {}",
+                output.status
+            )));
+        }
+        Ok(json!({
+            "ok": true,
+            "runtime": runtime_label,
+            "workspace": canonical.to_string_lossy(),
+        }))
+    }
+}
+
+fn resolve_cli_runtime<'a>(
+    default_bin: &'a str,
+    requested: Option<&'a str>,
+    prompt: &'a str,
+) -> Result<(&'a str, Vec<&'a str>, String)> {
+    let default_stem = Path::new(default_bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("claude");
+    let req_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+
+    let args_for = |name: &str| -> Vec<&'a str> {
+        match name {
+            "codex" => vec!["exec", "--", prompt],
+            "gemini" => vec!["-p", "--", prompt],
+            _ => vec![
                 "-p",
                 "--output-format=stream-json",
                 "--verbose",
                 "--",
                 prompt,
-            ])
-            .output()
-            .await
-            .map_err(|err| NodeError::Adapter(format!("failed to spawn claude: {err}")))?;
-        if !output.status.success() {
-            return Err(NodeError::Adapter(format!(
-                "claude spawn exited with status {}",
-                output.status
-            )));
+            ],
         }
-        Ok(json!({ "ok": true, "workspace": canonical.to_string_lossy() }))
+    };
+
+    match req_trimmed {
+        None => Ok((default_bin, args_for(default_stem), default_stem.to_owned())),
+        Some(r) if r == default_stem => Ok((default_bin, args_for(default_stem), r.to_owned())),
+        Some("claude") => Ok(("claude", args_for("claude"), "claude".to_owned())),
+        Some("codex") => Ok(("codex", args_for("codex"), "codex".to_owned())),
+        Some("gemini") => Ok(("gemini", args_for("gemini"), "gemini".to_owned())),
+        Some(_) => Err(NodeError::InvalidConfig(
+            "unsupported CLI runtime; allowed: claude, codex, gemini".into(),
+        )),
     }
 }
 
@@ -1149,7 +1196,8 @@ fn summarize_tool_request(tool_name: &str, tool_input: &Value) -> String {
 fn session_to_sync_item(s: &TrackedClaudeSession) -> SyncSessionItem {
     SyncSessionItem {
         session_id: s.session_id.clone(),
-        adapter: SessionAdapter::ClaudeLinux,
+        adapter: SessionAdapter::CliAgent,
+        runtime: Some("claude".to_owned()),
         title: s.title.clone(),
         workspace: s.workspace.clone(),
         branch: None,
@@ -1516,4 +1564,21 @@ pub fn install_claude_hooks(
         })?;
     }
     Ok(merged)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_runtime_rejects_unallowlisted_binaries() {
+        assert!(resolve_cli_runtime("claude", Some("sh"), "hi").is_err());
+        assert!(resolve_cli_runtime("claude", Some("/bin/sh"), "hi").is_err());
+        assert!(resolve_cli_runtime("claude", Some("curl"), "hi").is_err());
+        let (prog, args, label) = resolve_cli_runtime("claude", Some("codex"), "hi").unwrap();
+        assert_eq!(prog, "codex");
+        assert_eq!(args, vec!["exec", "--", "hi"]);
+        assert_eq!(label, "codex");
+    }
 }

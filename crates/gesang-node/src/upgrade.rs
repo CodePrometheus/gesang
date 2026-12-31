@@ -419,14 +419,11 @@ pub async fn run_doctor(state_dir: &Path) -> Result<()> {
         }
     }
 
-    for tool in ["orca", "claude"] {
-        let found = std::process::Command::new(tool)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+    for tool in ["claude", "codex", "gemini", "orca"] {
+        let found = crate::tunnel::binary_available(tool);
         println!(
-            "  cli.{tool}: {}",
-            if found { "available" } else { "not found" }
+            "  runtime.{tool}: {}",
+            if found { "available" } else { "not installed" }
         );
     }
     Ok(())

@@ -20,17 +20,53 @@ interface FleetViewProps {
   sduiSlot?: ReactNode;
 }
 
-function adapterLabel(adapter: SessionAdapter): string {
-  switch (adapter) {
-    case "orca_chat":
-      return "Orca Chat";
-    case "orca_terminal":
-      return "Orca Terminal";
-    case "claude_linux":
-      return "Claude Code";
-    case "cloud_chopin":
-      return "Cloud";
+function adapterLabel(adapter: SessionAdapter | string, runtime?: string | null): string {
+  const base = (() => {
+    switch (adapter) {
+      case "workspace_chat":
+      case "orca_chat":
+        return "Workspace Chat";
+      case "terminal_session":
+      case "orca_terminal":
+        return "Terminal Session";
+      case "cli_agent":
+      case "claude_linux":
+        return "CLI Agent";
+      case "cloud_sandbox":
+      case "cloud_chopin":
+        return "Cloud Sandbox";
+      default:
+        return adapter;
+    }
+  })();
+  return runtime && runtime.trim().length > 0 ? `${base} · ${runtime.trim()}` : base;
+}
+
+function supportedAdaptersForNode(node?: NodeRecord): { value: SessionAdapter; label: string }[] {
+  const caps = new Set(node?.capabilities ?? []);
+  const options: { value: SessionAdapter; label: string }[] = [];
+  if (caps.has("workspace_chat") || caps.has("orca_chat")) {
+    options.push({ value: "workspace_chat", label: "Workspace Chat" });
   }
+  if (caps.has("terminal_session") || caps.has("orca_terminal")) {
+    options.push({ value: "terminal_session", label: "Terminal Session" });
+  }
+  if (
+    caps.has("cli_agent") ||
+    caps.has("lifecycle_hooks") ||
+    caps.has("claude_hooks") ||
+    options.length === 0
+  ) {
+    options.push({ value: "cli_agent", label: "CLI Agent" });
+  }
+  return options;
+}
+
+function detectedRuntimesForNode(node?: NodeRecord): string[] {
+  return (node?.capabilities ?? [])
+    .filter((c) => c.startsWith("runtime:"))
+    .map((c) => c.slice("runtime:".length))
+    .filter(Boolean);
 }
 
 function sessionStatusLabel(status: RemoteSessionView["status"]): string {
@@ -321,7 +357,7 @@ export function FleetView({
                                 )}
                               </span>
                               <span className="muted text-xs truncate">
-                                {adapterLabel(sess.adapter)} · {sessionStatusLabel(sess.status)} ·{" "}
+                                {adapterLabel(sess.adapter, sess.runtime)} · {sessionStatusLabel(sess.status)} ·{" "}
                                 <span className="mono">{sess.workspace}</span>
                                 {sess.branch ? ` (${sess.branch})` : ""} ·{" "}
                                 <span className="tabular">
@@ -363,7 +399,7 @@ export function FleetView({
                   <p className="muted text-xs mt-2">
                     <span className={sessionDotClass(selectedSession.status)} />{" "}
                     {sessionStatusLabel(selectedSession.status)} · {selectedSession.nodeName} ·{" "}
-                    {adapterLabel(selectedSession.adapter)} ·{" "}
+                    {adapterLabel(selectedSession.adapter, selectedSession.runtime)} ·{" "}
                     <span className="mono">{selectedSession.workspace}</span>
                     {selectedSession.branch ? ` (${selectedSession.branch})` : ""}
                   </p>
@@ -520,24 +556,47 @@ function SpawnSessionDialog({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [nodeId, setNodeId] = useState("");
-  const [adapter, setAdapter] = useState<SessionAdapter>("orca_chat");
+  const [adapter, setAdapter] = useState<SessionAdapter>("cli_agent");
+  const [runtime, setRuntime] = useState("");
   const [workspace, setWorkspace] = useState("");
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.nodeId === nodeId) ?? nodes[0],
+    [nodes, nodeId],
+  );
+  const adapterOptions = useMemo(
+    () => supportedAdaptersForNode(selectedNode),
+    [selectedNode],
+  );
+  const runtimeSuggestions = useMemo(
+    () => detectedRuntimesForNode(selectedNode),
+    [selectedNode],
+  );
+
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     if (open && !dialog.open) {
-      setNodeId(nodes[0]?.nodeId ?? "");
+      const first = nodes[0];
+      setNodeId(first?.nodeId ?? "");
+      const opts = supportedAdaptersForNode(first);
+      if (opts[0]) setAdapter(opts[0].value);
       setError(null);
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
   }, [open, nodes]);
+
+  useEffect(() => {
+    if (!adapterOptions.some((o) => o.value === adapter) && adapterOptions[0]) {
+      setAdapter(adapterOptions[0].value);
+    }
+  }, [adapterOptions, adapter]);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -558,10 +617,12 @@ function SpawnSessionDialog({
     try {
       await client.spawnRemoteSession(nodeId, {
         adapter,
+        ...(runtime.trim() ? { runtime: runtime.trim() } : {}),
         workspace: workspace.trim(),
         prompt: prompt.trim(),
         ...(title.trim() ? { title: title.trim() } : {}),
       });
+      setRuntime("");
       setWorkspace("");
       setTitle("");
       setPrompt("");
@@ -609,10 +670,27 @@ function SpawnSessionDialog({
             value={adapter}
             onChange={(e) => setAdapter(e.target.value as SessionAdapter)}
           >
-            <option value="orca_chat">Orca Chat</option>
-            <option value="orca_terminal">Orca Terminal</option>
-            <option value="claude_linux">Claude Code</option>
+            {adapterOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
           </select>
+        </div>
+        <div className="field">
+          <label htmlFor="spawn-runtime">Agent runtime (optional)</label>
+          <input
+            id="spawn-runtime"
+            type="text"
+            className="input"
+            placeholder={
+              runtimeSuggestions.length > 0
+                ? runtimeSuggestions.join(", ")
+                : "e.g. claude, codex, gemini"
+            }
+            value={runtime}
+            onChange={(e) => setRuntime(e.target.value)}
+          />
         </div>
         <div className="field">
           <label htmlFor="spawn-workspace">Workspace path (must match host allowlist)</label>

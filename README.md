@@ -28,8 +28,8 @@
 
 Running coding agents across multiple laptops, workstations, and cloud Linux hosts quickly fragments approvals, memory, and specifications. **gesang** gives a single decision-maker one calm, auditable control plane without opening inbound ports on development machines or relying on Google Mobile Services:
 
-- **Dynamic `1..N` Multi-Host Fleet** — Enroll any number of macOS (Orca) and Linux (Claude Code) machines via outbound WebSocket tunnels (`gesang-node`). Inspect live sessions, send instructions, spawn allowlisted workspaces, and arbitrate permission prompts race-safely from your phone.
-- **Progressive Global Memory Hub & 9-Tool MCP** — SQLite FTS5 + bi-temporal (`valid_at` / `invalid_at`) global rules governed strictly by human approval. The Hub pushes a compact index (`<= 4,000` chars) to each node's RAM over the tunnel for sub-15ms `SessionStart` (`startup|compact`) injection with loud offline degradation, while `gesang-mcp` delivers cross-tool instructions and 2-step recall (`memory_search` -> `memory_get`) to Claude Code, Codex, and Orca.
+- **Dynamic `1..N` Multi-Host Fleet** — Enroll any number of macOS and Linux machines via outbound WebSocket tunnels (`gesang-node`). Inspect live sessions across CLI agents, interactive terminal multiplexers, and workspace chats, send instructions, spawn allowlisted workspaces, and arbitrate permission prompts race-safely from Web or mobile.
+- **Progressive Global Memory Hub & Dynamic MCP** — SQLite FTS5 + bi-temporal (`valid_at` / `invalid_at`) global rules governed strictly by human approval. The Hub pushes a compact index (`<= 4,000` chars) to each node's RAM over the tunnel for sub-15ms `SessionStart` (`startup|compact`) injection with loud offline degradation, while `gesang-mcp` delivers cross-tool instructions, 2-step recall (`memory_search` -> `memory_get`), and live `notifications/tools/list_changed` updates to any MCP-compatible agent.
 - **Document Lineage DAG with Hard Drift Blocking** — Track `idea -> spec -> plan -> pr` documents with cycle rejection, optimistic concurrency (`expectedRevision`), full ancestor drift detection, hard `409 Conflict` freeze blocking when upstream specs move, and atomic mobile `ApprovalFreeze` promotion.
 - **Automatic Cross-Node Decision Distillation** — Periodically (or on demand via `POST /v1/memory/distill`) distills recurring human denials and corrections across hosts into candidate memories with FTS5 deduplication, superseding links, and a weekly candidate budget — never auto-activating without human sign-off.
 - **Ultra-Light, Zero-Local-Storage, No-GMS Android Console** — Pure Jetpack Compose + Rust UniFFI (`arm64-v8a`), zero Firebase/GMS dependencies, zero local transcript SQLite or draft persistence on the phone (only `< 2 KB` AndroidKeyStore-encrypted OAuth2 session, UnifiedPush endpoint, and theme preference), and opaque zero-content UnifiedPush wakeups.
@@ -38,12 +38,14 @@ Running coding agents across multiple laptops, workstations, and cloud Linux hos
 
 ```mermaid
 flowchart LR
-    APP["Android App (No-GMS · Zero Local DB)"] -->|OAuth2 PKCE + SSE| HUB["gesang Hub (Axum + SQLite WAL/FTS5)"]
-    PUSH["UnifiedPush Distributor (e.g. ntfy)"] -->|Opaque v1 Locator| APP
+    CONSOLE["Web Console & No-GMS Android App"] -->|OAuth2 PKCE + SSE| HUB["gesang Hub (Axum + SQLite WAL/FTS5)"]
+    PUSH["UnifiedPush Distributor (e.g. ntfy)"] -->|Opaque v1 Locator| CONSOLE
     HUB -->|SSRF-Guarded HTTPS Push| PUSH
-    MAC["gesang-node (macOS · Orca + Claude)"] <-->|Outbound WSS + RAM Memory Sync| HUB
-    LIN["gesang-node (Linux · Claude Code)"] <-->|Outbound WSS + RAM Memory Sync| HUB
-    MCP["gesang-mcp (Stdio JSON-RPC · 9 Tools)"] -->|Read / Propose Only| HUB
+    NODE_A["gesang-node (macOS Host Daemon)"] <-->|Outbound WSS + RAM Memory Sync| HUB
+    NODE_B["gesang-node (Linux Host Daemon)"] <-->|Outbound WSS + RAM Memory Sync| HUB
+    RUNTIMES["Local Agent Runtimes (CLI · Terminal · IDE · Multiplexers)"] <-->|Lifecycle Hooks / Bridges| NODE_A
+    RUNTIMES <-->|Lifecycle Hooks / Bridges| NODE_B
+    MCP["gesang-mcp (Stdio JSON-RPC · Dynamic Catalog)"] -->|Read / Propose / Drift-Check| HUB
 ```
 
 ## Quick Start
@@ -71,17 +73,26 @@ Issue a one-time OAuth2 invite for your phone and an enrollment token for each h
 
 ```sh
 gesang-node enroll --hub https://hub.example.com --token-file /path/to/enroll.token --name dev-box
-gesang-node install-claude-hooks
-gesang-node service generate --adapter both --workspace-root /path/to/workspaces --install
+gesang-node hooks install --target claude-code   # or: gemini | codex | generic
+gesang-node service generate --adapter auto --workspace-root /path/to/workspaces --install
 ```
 
+- `--adapter auto` always enables the universal CLI & lifecycle-hook runtime on both **macOS** and **Linux**, and automatically enables the workspace multiplexer bridge when installed.
 - On **Linux**, `service generate --install` writes a hardened `systemd --user` unit (`NoNewPrivileges=true`, `PrivateTmp=true`).
-- On **macOS**, it writes a `launchd` LaunchAgent wrapped in `/usr/bin/caffeinate -dimsu`. For instant Orca session status updates, load [`plugins/orca-gesang-bridge`](plugins/orca-gesang-bridge/) as a local trusted-worker plugin.
+- On **macOS**, it writes a `launchd` LaunchAgent wrapped in `/usr/bin/caffeinate -dimsu`.
 - Set `GESANG_MEMORY_INJECT=0` in any subagent environment to suppress `SessionStart` memory injection for that session.
 
-### 3. Connect `gesang-mcp` (Claude Code, Codex, or Orca)
+### Supported Agent Integrations
 
-`gesang-mcp` reads the enrolled `gesang-node` state directory automatically and exposes 9 read/propose/drift tools (`memory_snapshot`, `memory_search`, `memory_get`, `memory_propose`, `lineage_tree`, `lineage_get`, `lineage_upsert`, `lineage_check_drift`, `lineage_propose_freeze`) with **physically zero approve, freeze, revoke, or delete tools**:
+`gesang` separates **capability** (`workspace_chat`, `terminal_session`, `cli_agent`, `cloud_sandbox`) from **runtime** (`claude`, `codex`, `gemini`, `orca`, or custom harnesses):
+
+- **Any MCP-capable agent** (Claude Code, Codex CLI, Gemini CLI, Cursor, etc.): connect `gesang-mcp` over stdio for dynamic catalog tools, 2-step memory recall, and lineage drift enforcement.
+- **Lifecycle-hook CLIs**: run `gesang-node hooks install --target <claude-code|gemini|codex|generic>` to wire loopback `gesang-node hook <event>` callbacks with zero inbound ports.
+- **Optional workspace multiplexers**: load [`plugins/orca-gesang-bridge`](plugins/orca-gesang-bridge/) on hosts running Orca to stream real-time chat and terminal status updates into the same fleet view.
+
+### 3. Connect `gesang-mcp`
+
+`gesang-mcp` reads the enrolled `gesang-node` state directory automatically and serves the 13 baseline read/propose/section/drift tools plus any owner-published dynamic Hub tools (with **physically zero approve, freeze, revoke, or delete tools**):
 
 ```json
 {
@@ -125,7 +136,7 @@ The multi-stage [`Dockerfile`](Dockerfile) builds `gesang`, `gesang-node`, and `
 | [`crates/gesang-core`](crates/gesang-core/) | Embeddable kernel, capabilities, triggers, and unified SQLite + FTS5 store |
 | [`crates/gesang-host`](crates/gesang-host/) | [`GesangHostBuilder`](docs/embedding.md), WS tunnel, SSE hubs, memory/lineage routes, RSI distillation, SSRF-safe push |
 | [`crates/gesang-cli`](crates/gesang-cli/) | Single-binary `gesang` server/CLI with built-in OAuth2 PKCE and process runtime driver |
-| [`crates/gesang-node`](crates/gesang-node/) | Outbound macOS (Orca) & Linux (Claude Code) host connector, hook bridge, and service unit generator |
+| [`crates/gesang-node`](crates/gesang-node/) | Universal outbound multi-host agent daemon with pluggable CLI, hook, and workspace-multiplexer drivers |
 | [`crates/gesang-mcp`](crates/gesang-mcp/) | Pure-Rust stdio JSON-RPC 2.0 MCP server with dynamic Hub catalog & `notifications/tools/list_changed` |
 | [`crates/gesang-client`](crates/gesang-client/) | Pure-Rust UniFFI client transport, Hub SSE observer, SDUI bootstrap, and delta OTA |
 | [`crates/gesang-services`](crates/gesang-services/) | Local/Kubernetes runtime providers and scoped service authorization |

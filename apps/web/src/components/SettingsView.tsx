@@ -610,16 +610,16 @@ export function SettingsView({
               </label>
               <div className="runtime-grid">
                 <label className="field-label">
-                  <span>Orca sync interval (seconds)</span>
+                  <span>Session sync interval (seconds)</span>
                   <input
                     type="number"
                     className="input"
                     min={1}
                     max={120}
-                    value={Math.round(policy.orcaPollIntervalMs / 1000)}
+                    value={Math.round(policy.sessionSyncIntervalMs / 1000)}
                     onChange={(e) => {
                       const secs = Math.min(120, Math.max(1, Number(e.target.value) || 1));
-                      setPolicy({ ...policy, orcaPollIntervalMs: secs * 1000 });
+                      setPolicy({ ...policy, sessionSyncIntervalMs: secs * 1000 });
                     }}
                   />
                 </label>

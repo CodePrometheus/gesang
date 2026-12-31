@@ -213,19 +213,23 @@ impl std::fmt::Debug for EnrollNodeResponse {
     }
 }
 
-/// Adapter kind that owns a remote agent session.
+/// Vendor-neutral adapter capability that owns a remote agent session.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionAdapter {
-    /// Orca chat/bot session.
-    OrcaChat,
-    /// Orca terminal agent session.
-    OrcaTerminal,
-    /// Linux CLI agent session.
-    ClaudeLinux,
-    /// Cloud execution backend session.
-    CloudChopin,
+    /// Chat or workspace-level agent session.
+    #[serde(rename = "workspace_chat", alias = "orca_chat")]
+    WorkspaceChat,
+    /// Interactive terminal multiplexer agent session.
+    #[serde(rename = "terminal_session", alias = "orca_terminal")]
+    TerminalSession,
+    /// Standalone CLI or lifecycle-hook agent session.
+    #[serde(rename = "cli_agent", alias = "claude_linux")]
+    CliAgent,
+    /// Remote cloud sandbox execution backend session.
+    #[serde(rename = "cloud_sandbox", alias = "cloud_chopin")]
+    CloudSandbox,
 }
 
 impl SessionAdapter {
@@ -233,21 +237,21 @@ impl SessionAdapter {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::OrcaChat => "orca_chat",
-            Self::OrcaTerminal => "orca_terminal",
-            Self::ClaudeLinux => "claude_linux",
-            Self::CloudChopin => "cloud_chopin",
+            Self::WorkspaceChat => "workspace_chat",
+            Self::TerminalSession => "terminal_session",
+            Self::CliAgent => "cli_agent",
+            Self::CloudSandbox => "cloud_sandbox",
         }
     }
 
-    /// Parses the canonical database/wire string representation.
+    /// Parses canonical or legacy `v0.1.0` database/wire string representations.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "orca_chat" => Some(Self::OrcaChat),
-            "orca_terminal" => Some(Self::OrcaTerminal),
-            "claude_linux" => Some(Self::ClaudeLinux),
-            "cloud_chopin" => Some(Self::CloudChopin),
+            "workspace_chat" | "orca_chat" => Some(Self::WorkspaceChat),
+            "terminal_session" | "orca_terminal" => Some(Self::TerminalSession),
+            "cli_agent" | "claude_linux" => Some(Self::CliAgent),
+            "cloud_sandbox" | "cloud_chopin" => Some(Self::CloudSandbox),
             _ => None,
         }
     }
@@ -316,6 +320,9 @@ pub struct RemoteSessionView {
     pub node_name: String,
     /// Adapter managing the session.
     pub adapter: SessionAdapter,
+    /// Optional agent runtime identifier (e.g. `"claude"`, `"codex"`, `"gemini"`, `"orca"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Human-readable session title.
     pub title: String,
     /// Workspace or repository label.
@@ -372,6 +379,9 @@ pub struct SpawnRemoteSessionRequest {
     pub request_id: Uuid,
     /// Adapter kind to launch.
     pub adapter: SessionAdapter,
+    /// Optional preferred agent runtime identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Target workspace name or path allowed by the node.
     pub workspace: String,
     /// Initial prompt text.
@@ -607,6 +617,9 @@ pub struct SyncSessionItem {
     pub session_id: String,
     /// Adapter kind.
     pub adapter: SessionAdapter,
+    /// Optional agent runtime identifier reported by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Session title.
     pub title: String,
     /// Workspace label.

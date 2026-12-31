@@ -205,7 +205,7 @@ async fn runtime_policy_mcp_overrides_sdui_etag_and_web_bundle_swap_work_end_to_
 
     // 1. Update & read NodeRuntimePolicy.
     let policy = NodeRuntimePolicy {
-        orca_poll_interval_ms: 7_500,
+        session_sync_interval_ms: 7_500,
         max_council_questions: 4,
         session_start_header: "Custom Hub Memory Header:".to_owned(),
         extra_redaction_patterns: vec!["custom_secret_[0-9]+".to_owned()],
@@ -224,7 +224,7 @@ async fn runtime_policy_mcp_overrides_sdui_etag_and_web_bundle_swap_work_end_to_
         .json()
         .await
         .unwrap();
-    assert_eq!(saved_pol.orca_poll_interval_ms, 7_500);
+    assert_eq!(saved_pol.session_sync_interval_ms, 7_500);
     assert_eq!(saved_pol.max_council_questions, 4);
     assert!(saved_pol.revision >= 1);
     assert_eq!(saved_pol.sha256.len(), 64);

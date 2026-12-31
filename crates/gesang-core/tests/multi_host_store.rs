@@ -63,7 +63,7 @@ async fn multi_host_enrollment_isolation_idempotency_and_freeze_invariant() {
             os: NodeOs::Macos,
             version: "0.1.0".into(),
             tags: vec!["orca".into()],
-            capabilities: vec!["orca_chat".into()],
+            capabilities: vec!["workspace_chat".into()],
         })
         .await
         .unwrap();
@@ -122,7 +122,8 @@ async fn multi_host_enrollment_isolation_idempotency_and_freeze_invariant() {
     // Identical local session IDs on two different nodes do not collide.
     let item = SyncSessionItem {
         session_id: "sess:shared-id".into(),
-        adapter: SessionAdapter::OrcaTerminal,
+        adapter: SessionAdapter::TerminalSession,
+        runtime: Some("orca".into()),
         title: "Work".into(),
         workspace: "gesang".into(),
         branch: Some("main".into()),
@@ -349,7 +350,7 @@ async fn open_sqlite_creates_pre_migration_backup_before_applying_pending_migrat
     let err = Store::open_sqlite(&db_path, PayloadKey::new([7u8; 32])).await;
     // Note: SQLite CREATE TABLE IF NOT EXISTS succeeds cleanly and leaves the backup intact.
     let _ = err;
-    let backup_path = format!("{}.pre-mig-v12.bak", db_path.display());
+    let backup_path = format!("{}.pre-mig-v13.bak", db_path.display());
     assert!(
         std::path::Path::new(&backup_path).is_file(),
         "expected pre-migration backup at {backup_path}"

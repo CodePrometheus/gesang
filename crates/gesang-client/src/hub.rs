@@ -102,26 +102,26 @@ impl From<NodeRecord> for NodeView {
     }
 }
 
-/// Adapter managing a remote agent session.
+/// Vendor-neutral adapter capability managing a remote agent session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionAdapterView {
-    /// Orca chat/bot session.
-    OrcaChat,
-    /// Orca terminal agent session.
-    OrcaTerminal,
-    /// Linux CLI agent session.
-    ClaudeLinux,
-    /// Cloud execution backend session.
-    CloudChopin,
+    /// Chat or workspace-level agent session.
+    WorkspaceChat,
+    /// Interactive terminal multiplexer agent session.
+    TerminalSession,
+    /// Standalone CLI or lifecycle-hook agent session.
+    CliAgent,
+    /// Remote cloud sandbox execution backend session.
+    CloudSandbox,
 }
 
 impl From<SessionAdapter> for SessionAdapterView {
     fn from(value: SessionAdapter) -> Self {
         match value {
-            SessionAdapter::OrcaChat => Self::OrcaChat,
-            SessionAdapter::OrcaTerminal => Self::OrcaTerminal,
-            SessionAdapter::ClaudeLinux => Self::ClaudeLinux,
-            SessionAdapter::CloudChopin => Self::CloudChopin,
+            SessionAdapter::WorkspaceChat => Self::WorkspaceChat,
+            SessionAdapter::TerminalSession => Self::TerminalSession,
+            SessionAdapter::CliAgent => Self::CliAgent,
+            SessionAdapter::CloudSandbox => Self::CloudSandbox,
         }
     }
 }
@@ -129,10 +129,10 @@ impl From<SessionAdapter> for SessionAdapterView {
 impl From<SessionAdapterView> for SessionAdapter {
     fn from(value: SessionAdapterView) -> Self {
         match value {
-            SessionAdapterView::OrcaChat => Self::OrcaChat,
-            SessionAdapterView::OrcaTerminal => Self::OrcaTerminal,
-            SessionAdapterView::ClaudeLinux => Self::ClaudeLinux,
-            SessionAdapterView::CloudChopin => Self::CloudChopin,
+            SessionAdapterView::WorkspaceChat => Self::WorkspaceChat,
+            SessionAdapterView::TerminalSession => Self::TerminalSession,
+            SessionAdapterView::CliAgent => Self::CliAgent,
+            SessionAdapterView::CloudSandbox => Self::CloudSandbox,
         }
     }
 }
@@ -187,6 +187,8 @@ pub struct RemoteSessionView {
     pub node_name: String,
     /// Adapter managing the session.
     pub adapter: SessionAdapterView,
+    /// Optional agent runtime identifier (e.g. `"claude"`, `"codex"`, `"gemini"`, `"orca"`).
+    pub runtime: Option<String>,
     /// Human-readable session title.
     pub title: String,
     /// Workspace or repository label.
@@ -210,6 +212,7 @@ impl From<ApiRemoteSessionView> for RemoteSessionView {
             node_id: value.node_id.to_string(),
             node_name: value.node_name,
             adapter: value.adapter.into(),
+            runtime: value.runtime,
             title: value.title,
             workspace: value.workspace,
             branch: value.branch,
@@ -1309,6 +1312,7 @@ impl Client {
         let body = SpawnRemoteSessionRequest {
             request_id: request_uuid,
             adapter: adapter.into(),
+            runtime: None,
             workspace,
             prompt,
             title,
@@ -1672,7 +1676,7 @@ mod tests {
                 .spawn_remote_session(
                     node_id.clone(),
                     req_id,
-                    SessionAdapterView::ClaudeLinux,
+                    SessionAdapterView::CliAgent,
                     " ".into(),
                     "hi".into(),
                     None,

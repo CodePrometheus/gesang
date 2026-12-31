@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff 0.2.38",
  "schemars 1.2.3",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "gesang-api",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-plugins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "gesang-api",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "gesang-services"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4926,7 +4926,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "sqlx",

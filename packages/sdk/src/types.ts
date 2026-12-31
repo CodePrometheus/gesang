@@ -460,7 +460,11 @@ export interface NodeEnrollmentResponse {
   expiresAt: string;
 }
 
-export type SessionAdapter = "orca_chat" | "orca_terminal" | "claude_linux" | "cloud_chopin";
+export type SessionAdapter =
+  | "workspace_chat"
+  | "terminal_session"
+  | "cli_agent"
+  | "cloud_sandbox";
 export type RemoteSessionStatus = "working" | "needs_decision" | "idle" | "done" | "failed";
 
 export interface RemoteSessionView {
@@ -468,6 +472,7 @@ export interface RemoteSessionView {
   nodeId: string;
   nodeName: string;
   adapter: SessionAdapter;
+  runtime?: string | null;
   title: string;
   workspace: string;
   branch?: string | null;
@@ -492,6 +497,7 @@ export interface SendRemoteMessageRequest {
 export interface SpawnRemoteSessionRequest {
   requestId: string;
   adapter: SessionAdapter;
+  runtime?: string | null;
   workspace: string;
   prompt: string;
   title?: string;
@@ -765,7 +771,7 @@ export interface NodeRuntimePolicy {
   revision: number;
   sha256: string;
   hookTimeoutMs: number;
-  orcaPollIntervalMs: number;
+  sessionSyncIntervalMs: number;
   sessionStartHeader: string;
   sessionStartDegradedBanner: string;
   reviewCouncilLenses: CouncilLensSpec[];

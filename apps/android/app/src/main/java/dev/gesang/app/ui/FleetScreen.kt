@@ -474,7 +474,34 @@ private fun SpawnSessionSheet(
     val colors = LocalGesangColors.current
     val reducedMotion = rememberReducedMotion()
     var selectedNodeId by remember { mutableStateOf(onlineNodes.first().nodeId) }
-    var adapter by remember { mutableStateOf(SessionAdapterView.ORCA_CHAT) }
+    val selectedNode = remember(onlineNodes, selectedNodeId) {
+        onlineNodes.firstOrNull { it.nodeId == selectedNodeId } ?: onlineNodes.first()
+    }
+    val supportedAdapters = remember(selectedNode) {
+        val caps = selectedNode.capabilities.toSet()
+        buildList {
+            if ("workspace_chat" in caps || "orca_chat" in caps) {
+                add(SessionAdapterView.WORKSPACE_CHAT to R.string.adapter_workspace_chat)
+            }
+            if ("terminal_session" in caps || "orca_terminal" in caps) {
+                add(SessionAdapterView.TERMINAL_SESSION to R.string.adapter_terminal_session)
+            }
+            if (
+                "cli_agent" in caps ||
+                    "lifecycle_hooks" in caps ||
+                    "claude_hooks" in caps ||
+                    isEmpty()
+            ) {
+                add(SessionAdapterView.CLI_AGENT to R.string.adapter_cli_agent)
+            }
+        }
+    }
+    var adapter by remember { mutableStateOf(supportedAdapters.first().first) }
+    LaunchedEffect(supportedAdapters) {
+        if (supportedAdapters.none { it.first == adapter }) {
+            adapter = supportedAdapters.first().first
+        }
+    }
     var workspace by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
@@ -509,11 +536,7 @@ private fun SpawnSessionSheet(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(
-                    SessionAdapterView.ORCA_CHAT to R.string.adapter_orca_chat,
-                    SessionAdapterView.ORCA_TERMINAL to R.string.adapter_orca_terminal,
-                    SessionAdapterView.CLAUDE_LINUX to R.string.adapter_claude_linux,
-                ).forEach { (kind, labelRes) ->
+                supportedAdapters.forEach { (kind, labelRes) ->
                     QuietFilterChip(
                         label = stringResource(labelRes),
                         selected = adapter == kind,

@@ -1,4 +1,4 @@
-//! Outbound multi-host node connector with macOS Orca and Linux Claude Code adapters.
+//! Universal outbound multi-host agent daemon with pluggable CLI, lifecycle-hook, and workspace-multiplexer drivers.
 
 pub mod autonomy;
 pub mod claude;

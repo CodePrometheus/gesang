@@ -209,9 +209,10 @@
     <string name="cloud_agent_title">Cloud Agent</string>
     <string name="cloud_agent_subtitle">%1$d cloud goals</string>
     <string name="spawn_session_title">New session</string>
-    <string name="adapter_orca_chat">Orca Chat</string>
-    <string name="adapter_orca_terminal">Orca Terminal</string>
-    <string name="adapter_claude_linux">Claude Linux</string>
+    <string name="adapter_workspace_chat">Workspace Chat</string>
+    <string name="adapter_terminal_session">Terminal Session</string>
+    <string name="adapter_cli_agent">CLI Agent</string>
+    <string name="adapter_cloud_sandbox">Cloud Sandbox</string>
     <string name="spawn_workspace_label">Workspace</string>
     <string name="spawn_title_label">Title (optional)</string>
     <string name="spawn_prompt_label">Prompt</string>

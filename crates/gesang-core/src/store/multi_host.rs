@@ -630,14 +630,21 @@ impl Store {
                 None => "{}".to_owned(),
             };
 
+            let runtime_norm = item
+                .runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             query(
                 tx.executor(),
                 "INSERT INTO gesang_remote_sessions(\
-                    owner_id, node_id, session_id, adapter, title, workspace, branch, \
+                    owner_id, node_id, session_id, adapter, runtime, title, workspace, branch, \
                     status, last_message_preview, metadata_json, updated_at\
-                 ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                 ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
                  ON CONFLICT(owner_id, node_id, session_id) DO UPDATE SET \
                     adapter = excluded.adapter, \
+                    runtime = excluded.runtime, \
                     title = excluded.title, \
                     workspace = excluded.workspace, \
                     branch = excluded.branch, \
@@ -650,6 +657,7 @@ impl Store {
             .bind(node_id)
             .bind(session_id)
             .bind(item.adapter.as_str())
+            .bind(runtime_norm.as_deref().unwrap_or(""))
             .bind(&item.title)
             .bind(&item.workspace)
             .bind(item.branch.as_deref())
@@ -678,6 +686,7 @@ impl Store {
                     node_id,
                     node_name: node_name.clone(),
                     adapter: item.adapter,
+                    runtime: runtime_norm,
                     title: item.title.clone(),
                     workspace: item.workspace.clone(),
                     branch: item.branch.clone(),
@@ -774,7 +783,7 @@ impl Store {
         let rows = query(
             self.database.executor(),
             "SELECT s.session_id, s.node_id, n.name AS node_name, n.tags_json, s.adapter, \
-                    s.title, s.workspace, s.branch, s.status, s.last_message_preview, \
+                    s.runtime, s.title, s.workspace, s.branch, s.status, s.last_message_preview, \
                     s.updated_at, \
                     (SELECT COUNT(*) FROM gesang_decisions d \
                      WHERE d.owner_id = s.owner_id AND d.node_id = s.node_id \
@@ -818,11 +827,14 @@ impl Store {
                 continue;
             };
             let pending_cnt: i64 = row.try_get("pending_decision_count")?;
+            let runtime_raw: String = row.try_get("runtime").unwrap_or_default();
+            let runtime = (!runtime_raw.trim().is_empty()).then_some(runtime_raw);
             sessions.push(RemoteSessionView {
                 session_id: row.try_get("session_id")?,
                 node_id: row_node_id,
                 node_name: row.try_get("node_name")?,
                 adapter,
+                runtime,
                 title: row.try_get("title")?,
                 workspace: row.try_get("workspace")?,
                 branch: row.try_get("branch")?,

@@ -209,9 +209,10 @@
     <string name="cloud_agent_title">云端 Agent</string>
     <string name="cloud_agent_subtitle">%1$d 个云端目标</string>
     <string name="spawn_session_title">新建会话</string>
-    <string name="adapter_orca_chat">Orca 对话</string>
-    <string name="adapter_orca_terminal">Orca 终端</string>
-    <string name="adapter_claude_linux">Claude Linux</string>
+    <string name="adapter_workspace_chat">工作区对话</string>
+    <string name="adapter_terminal_session">终端会话</string>
+    <string name="adapter_cli_agent">命令行智能体</string>
+    <string name="adapter_cloud_sandbox">云端沙箱</string>
     <string name="spawn_workspace_label">工作区</string>
     <string name="spawn_title_label">标题（可选）</string>
     <string name="spawn_prompt_label">提示词</string>

@@ -454,7 +454,7 @@ async fn multi_host_end_to_end_ws_push_sse_isolation_and_revocation() {
             "enrollmentToken": inv_mac.enrollment_token,
             "os": "macos",
             "version": "0.1.0",
-            "capabilities": ["orca_chat", "orca_terminal"]
+            "capabilities": ["workspace_chat", "terminal_session"]
         }))
         .send()
         .await
@@ -538,7 +538,7 @@ async fn multi_host_end_to_end_ws_push_sse_isolation_and_revocation() {
             version: "0.2.0".into(),
             os: NodeOs::Macos,
             tags: vec!["mac-local".into()],
-            capabilities: vec!["orca_chat".into()],
+            capabilities: vec!["workspace_chat".into()],
             target_triple: None,
         })
         .await;
@@ -547,7 +547,8 @@ async fn multi_host_end_to_end_ws_push_sse_isolation_and_revocation() {
             full_snapshot: false,
             sessions: vec![SyncSessionItem {
                 session_id: "claude:run-1".into(),
-                adapter: SessionAdapter::ClaudeLinux,
+                adapter: SessionAdapter::CliAgent,
+                runtime: Some("claude".into()),
                 title: "Fix tests".into(),
                 workspace: "gesang".into(),
                 branch: Some("main".into()),
@@ -896,7 +897,8 @@ async fn review_fixes_regressions() {
         full_snapshot: false,
         sessions: vec![SyncSessionItem {
             session_id: "sess-vanish".into(),
-            adapter: SessionAdapter::ClaudeLinux,
+            adapter: SessionAdapter::CliAgent,
+            runtime: Some("claude".into()),
             title: "Temp".into(),
             workspace: "gesang".into(),
             branch: None,
@@ -1044,7 +1046,8 @@ async fn review_fixes_regressions() {
         full_snapshot: false,
         sessions: vec![SyncSessionItem {
             session_id: "sess-multi-turn".into(),
-            adapter: SessionAdapter::ClaudeLinux,
+            adapter: SessionAdapter::CliAgent,
+            runtime: Some("claude".into()),
             title: "Chat".into(),
             workspace: "gesang".into(),
             branch: None,
@@ -1268,7 +1271,8 @@ async fn gesang_client_hub_methods_end_to_end() {
         full_snapshot: false,
         sessions: vec![SyncSessionItem {
             session_id: "orca:chat-42".into(),
-            adapter: SessionAdapter::OrcaChat,
+            adapter: SessionAdapter::WorkspaceChat,
+            runtime: Some("orca".into()),
             title: "Ship feature".into(),
             workspace: "gesang".into(),
             branch: Some("main".into()),
@@ -1387,7 +1391,7 @@ async fn gesang_client_hub_methods_end_to_end() {
         .spawn_remote_session(
             node_id.clone(),
             Uuid::new_v4().to_string(),
-            SessionAdapterView::OrcaChat,
+            SessionAdapterView::WorkspaceChat,
             "gesang".into(),
             "check status".into(),
             Some("Check".into()),
@@ -1514,7 +1518,8 @@ async fn initial_terminal_sessions_do_not_spam_push_notifications() {
         sessions: vec![
             SyncSessionItem {
                 session_id: "hist-done".into(),
-                adapter: SessionAdapter::ClaudeLinux,
+                adapter: SessionAdapter::CliAgent,
+                runtime: Some("claude".into()),
                 title: "Old Done".into(),
                 workspace: "gesang".into(),
                 branch: None,
@@ -1524,7 +1529,8 @@ async fn initial_terminal_sessions_do_not_spam_push_notifications() {
             },
             SyncSessionItem {
                 session_id: "hist-failed".into(),
-                adapter: SessionAdapter::ClaudeLinux,
+                adapter: SessionAdapter::CliAgent,
+                runtime: Some("claude".into()),
                 title: "Old Failed".into(),
                 workspace: "gesang".into(),
                 branch: None,
@@ -1534,7 +1540,8 @@ async fn initial_terminal_sessions_do_not_spam_push_notifications() {
             },
             SyncSessionItem {
                 session_id: "live-work".into(),
-                adapter: SessionAdapter::ClaudeLinux,
+                adapter: SessionAdapter::CliAgent,
+                runtime: Some("claude".into()),
                 title: "Active Work".into(),
                 workspace: "gesang".into(),
                 branch: None,
@@ -1557,7 +1564,8 @@ async fn initial_terminal_sessions_do_not_spam_push_notifications() {
         full_snapshot: false,
         sessions: vec![SyncSessionItem {
             session_id: "live-work".into(),
-            adapter: SessionAdapter::ClaudeLinux,
+            adapter: SessionAdapter::CliAgent,
+            runtime: Some("claude".into()),
             title: "Active Work".into(),
             workspace: "gesang".into(),
             branch: None,

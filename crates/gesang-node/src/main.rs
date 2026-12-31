@@ -61,17 +61,17 @@ enum Command {
         /// Allowlisted root directories for remote `spawn_session`.
         #[arg(long = "workspace-root")]
         workspace_roots: Vec<PathBuf>,
-        /// Path to the `orca` executable.
-        #[arg(long)]
-        orca_bin: Option<String>,
-        /// Path to the `claude` executable.
-        #[arg(long, default_value = "claude")]
-        claude_bin: String,
+        /// Path to the optional workspace multiplexer executable.
+        #[arg(long, alias = "orca-bin")]
+        workspace_bin: Option<String>,
+        /// Path to the default CLI agent executable.
+        #[arg(long, alias = "claude-bin", default_value = "claude")]
+        agent_bin: String,
         /// Loopback port for the local hook server (`0` uses an ephemeral port).
         #[arg(long, default_value_t = 0)]
         hook_port: u16,
     },
-    /// Forward a Claude Code hook stdin payload to the local loopback hook server.
+    /// Forward a lifecycle hook stdin payload to the local loopback hook server.
     Hook {
         /// Hook event slug (`session-start`, `pre-tool-use`, `permission-request`, etc.).
         event: String,
@@ -79,7 +79,13 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
-    /// Safely merge `gesang-node hook` entries into Claude Code `settings.json`.
+    /// Install or print lifecycle hook integrations for coding agent CLIs.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksCommand,
+    },
+    /// Legacy alias for `gesang-node hooks install --target claude-code`.
+    #[command(hide = true)]
     InstallClaudeHooks {
         /// Directory containing `hook-endpoint.json`.
         #[arg(long)]
@@ -117,6 +123,33 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum HooksCommand {
+    /// Install or print lifecycle hook wiring for a supported agent CLI target.
+    Install {
+        /// Target agent runtime (`claude-code`, `gemini`, `codex`, or `generic`).
+        #[arg(long, value_enum, default_value_t = HookTargetArg::ClaudeCode)]
+        target: HookTargetArg,
+        /// Directory containing `hook-endpoint.json`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Path to target settings JSON file (defaults to standard per-user path).
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Print generated JSON without modifying files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HookTargetArg {
+    ClaudeCode,
+    Gemini,
+    Codex,
+    Generic,
+}
+
+#[derive(Debug, Subcommand)]
 enum ServiceCommand {
     /// Generate a `systemd --user` unit (Linux) or `launchd` plist (macOS).
     Generate {
@@ -147,9 +180,12 @@ enum OsArg {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum AdapterArg {
     Auto,
-    Orca,
-    Claude,
-    Both,
+    #[value(alias = "orca")]
+    Workspace,
+    #[value(alias = "claude")]
+    Cli,
+    #[value(alias = "both")]
+    All,
 }
 
 #[tokio::main]
@@ -228,17 +264,17 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
             state_dir,
             adapter,
             workspace_roots,
-            orca_bin,
-            claude_bin,
+            workspace_bin,
+            agent_bin,
             hook_port,
         } => {
             let dir = state_dir.unwrap_or_else(default_state_dir);
             let creds = load_credentials(&dir)?;
             let adapter_mode = match adapter {
                 AdapterArg::Auto => AdapterMode::Auto,
-                AdapterArg::Orca => AdapterMode::Orca,
-                AdapterArg::Claude => AdapterMode::Claude,
-                AdapterArg::Both => AdapterMode::Both,
+                AdapterArg::Workspace => AdapterMode::Orca,
+                AdapterArg::Cli => AdapterMode::Claude,
+                AdapterArg::All => AdapterMode::Both,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -251,8 +287,8 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
                     state_dir: dir,
                     adapter: adapter_mode,
                     workspace_roots,
-                    orca_bin: orca_bin.unwrap_or_else(OrcaAdapter::default_bin),
-                    claude_bin,
+                    orca_bin: workspace_bin.unwrap_or_else(OrcaAdapter::default_bin),
+                    claude_bin: agent_bin,
                     hook_port,
                     permission_timeout: None,
                     orca_poll_interval: None,
@@ -276,6 +312,59 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
             println!("{out}");
             Ok(())
         }
+        Command::Hooks { action } => match action {
+            HooksCommand::Install {
+                target,
+                state_dir,
+                settings,
+                dry_run,
+            } => {
+                let dir = state_dir.unwrap_or_else(default_state_dir);
+                match target {
+                    HookTargetArg::ClaudeCode => {
+                        let settings_path = settings.unwrap_or_else(|| {
+                            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+                            PathBuf::from(home).join(".claude/settings.json")
+                        });
+                        let merged = install_claude_hooks(&dir, &settings_path, dry_run)?;
+                        if dry_run {
+                            println!("{}", serde_json::to_string_pretty(&merged)?);
+                        } else {
+                            println!("Updated Claude Code hooks in {}", settings_path.display());
+                        }
+                        Ok(())
+                    }
+                    HookTargetArg::Gemini => {
+                        let exe = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("gesang-node"));
+                        let payload = serde_json::json!({
+                            "hooks": {
+                                "SessionStart": [{ "command": format!("{} hook session-start --state-dir {}", exe.display(), dir.display()) }],
+                                "BeforeTool": [{ "command": format!("{} hook pre-tool-use --state-dir {}", exe.display(), dir.display()) }],
+                                "AfterAgent": [{ "command": format!("{} hook stop --state-dir {}", exe.display(), dir.display()) }]
+                            }
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        Ok(())
+                    }
+                    HookTargetArg::Codex | HookTargetArg::Generic => {
+                        let exe = std::env::current_exe()
+                            .unwrap_or_else(|_| PathBuf::from("gesang-node"));
+                        let payload = serde_json::json!({
+                            "hookEndpointStateDir": dir.display().to_string(),
+                            "hookCommandTemplate": format!("{} hook <event> --state-dir {}", exe.display(), dir.display()),
+                            "events": ["session-start", "pre-tool-use", "permission-request", "post-tool-use", "stop", "session-end"],
+                            "mcpStdio": {
+                                "command": "gesang-mcp",
+                                "args": ["--state-dir", dir.display().to_string()]
+                            }
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        Ok(())
+                    }
+                }
+            }
+        },
         Command::InstallClaudeHooks {
             state_dir,
             settings,
@@ -310,9 +399,9 @@ async fn dispatch(cli: Cli) -> gesang_node::Result<()> {
                 let dir = state_dir.unwrap_or_else(default_state_dir);
                 let adapter_str = match adapter {
                     AdapterArg::Auto => "auto",
-                    AdapterArg::Orca => "orca",
-                    AdapterArg::Claude => "claude",
-                    AdapterArg::Both => "both",
+                    AdapterArg::Workspace => "workspace",
+                    AdapterArg::Cli => "cli",
+                    AdapterArg::All => "all",
                 };
                 let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("gesang-node"));
                 let content = match target_platform {

@@ -809,7 +809,7 @@ test("multi-host hub, memory, lineage, and resolveDecision (200 vs 202) APIs", a
             os: "macos",
             status: "online",
             tags: ["dev"],
-            capabilities: ["orca_chat"],
+            capabilities: ["workspace_chat"],
             version: "0.1.0",
             createdAt: "2026-01-01T00:00:00Z",
             activeSessionCount: 2,
