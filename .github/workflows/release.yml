@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            packages/sdk/pnpm-lock.yaml
+            apps/web/pnpm-lock.yaml
+      - name: Build @gesang/sdk and apps/web
+        run: |
+          pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build
+          pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist/
+
+  build-server:
+    needs: build-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Build embedded-web gesang binary
+        run: cargo build --release --locked -p gesang-cli
+      - name: Package server tarball
+        run: |
+          mkdir -p dist
+          cp target/release/gesang dist/gesang
+          tar -czf dist/gesang-server-x86_64-unknown-linux-gnu.tar.gz -C dist gesang
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x86_64
+          path: dist/gesang-server-x86_64-unknown-linux-gnu.tar.gz
+
+  build-node:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - name: Build gesang-node and gesang-mcp
+        run: cargo build --release --locked --target ${{ matrix.target }} -p gesang-node -p gesang-mcp
+      - name: Package node bundle
+        run: |
+          mkdir -p dist stage
+          cp target/${{ matrix.target }}/release/gesang-node stage/gesang-node
+          cp target/${{ matrix.target }}/release/gesang-mcp stage/gesang-mcp
+          tar -czf dist/gesang-node-${{ matrix.target }}.tar.gz -C stage gesang-node gesang-mcp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ matrix.target }}
+          path: dist/gesang-node-${{ matrix.target }}.tar.gz
+
+  build-android-nogms:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-arm64
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+      - name: Build signed no-GMS APK
+        env:
+          GESANG_ANDROID_ABIS: "arm64-v8a"
+        run: |
+          apps/android/gradlew -p apps/android :app:assembleRelease
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/release/*.apk dist/gesang-nogms.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-nogms-apk
+          path: dist/gesang-nogms.apk
+
+  publish-manifest:
+    needs: [build-server, build-node, build-android-nogms]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and manifest.json
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -c '
+          import hashlib, json, os, pathlib, re
+          version = os.environ["RELEASE_TAG"].lstrip("v")
+          gradle = pathlib.Path("apps/android/app/build.gradle.kts").read_text()
+          vc_match = re.search(r"versionCode\s*=\s*(\d+)", gradle)
+          android_vc = int(vc_match.group(1)) if vc_match else 1
+          rel_dir = pathlib.Path("release-artifacts")
+          artifacts = []
+          for p in sorted(rel_dir.iterdir()):
+              if p.name.endswith((".tar.gz", ".apk")):
+                  data = p.read_bytes()
+                  sha = hashlib.sha256(data).hexdigest()
+                  target = "android-nogms-apk" if p.name.endswith(".apk") else p.name.replace("gesang-node-", "").replace("gesang-server-", "").replace(".tar.gz", "")
+                  artifacts.append({"name": p.name, "target": target, "version": version, "sha256": sha, "sizeBytes": len(data)})
+          manifest = {"version": version, "androidVersionCode": android_vc, "releaseNotes": f"Release {version}", "artifacts": artifacts}
+          (rel_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          '
+          cd release-artifacts
+          sha256sum *.tar.gz *.apk > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: |
+            release-artifacts/*.tar.gz
+            release-artifacts/*.apk
+            release-artifacts/SHA256SUMS
+            release-artifacts/manifest.json

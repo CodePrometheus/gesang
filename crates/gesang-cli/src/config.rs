@@ -59,16 +59,54 @@ pub struct ServerConfig {
 /// Storage configuration for `gesang serve`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorageConfig {
-    /// SQLite database file path (used when `postgres_url_env` is unset).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sqlite_path: Option<PathBuf>,
-    /// Environment variable containing a PostgreSQL connection string.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postgres_url_env: Option<String>,
+    /// SQLite database file path.
+    pub sqlite_path: PathBuf,
     /// Path to the 32-byte payload encryption key file.
     pub payload_key_file: PathBuf,
     /// Path to the 32-byte control key file.
     pub control_key_file: PathBuf,
+}
+
+/// Optional external OIDC issuer override (disables built-in `/oauth/*` advertisement when set).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalOidcConfig {
+    /// External issuer URL.
+    pub issuer: String,
+    /// External authorization endpoint URL.
+    pub authorization_endpoint: String,
+    /// External token endpoint URL.
+    pub token_endpoint: String,
+    /// Public client identifier registered with the external issuer.
+    pub client_id: String,
+    /// Registered callback URI.
+    pub redirect_uri: String,
+    /// Required OAuth scopes.
+    pub scopes: Vec<String>,
+}
+
+/// Optional push delivery configuration (defaults to UnifiedPush over local `ntfy`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PushConfig {
+    /// Provider kind (`unified_push` or `fcm`).
+    pub provider: String,
+    /// Default endpoint URL (for example `http://127.0.0.1:8090` for local `ntfy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Allowed UnifiedPush origins (scheme + host + optional port).
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    /// Explicitly permit loopback `http://127.0.0.1` / `localhost` / `[::1]` (dev/test only).
+    #[serde(default)]
+    pub allow_insecure_local: bool,
+    /// Optional FCM endpoint URL override when `provider = "fcm"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcm_endpoint: Option<String>,
+    /// Optional FCM project ID when `provider = "fcm"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcm_project_id: Option<String>,
+    /// Optional FCM bearer credential file path when `provider = "fcm"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcm_token_file: Option<PathBuf>,
 }
 
 /// Authentication configuration for `gesang serve`.
@@ -83,25 +121,36 @@ pub struct AuthConfig {
     /// Optional engine RPC bearer token file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_token_file: Option<PathBuf>,
+    /// Optional external OIDC provider settings; when omitted, built-in PKCE `S256` issuer is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_oidc: Option<ExternalOidcConfig>,
 }
 
-/// HTTP listener and static asset configuration for `gesang serve`.
+/// HTTP listener configuration for `gesang serve`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HttpServerConfig {
     /// Socket bind address (for example `127.0.0.1:8787`).
     pub bind: String,
-    /// Optional static frontend directory (for example `apps/web/dist`).
+    /// Loopback-only internal listener bind address for `/internal/v1/*` and `/jobs/v1/*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_dir: Option<PathBuf>,
+    pub internal_bind: Option<String>,
     /// Public issuer URI advertised in `/.well-known/gesang-configuration`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_issuer: Option<String>,
+    /// Optional push delivery configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushConfig>,
+    /// Optional built static web console directory served as SPA fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_dir: Option<PathBuf>,
 }
 
 /// Supported runtime driver backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DriverKind {
+    /// Direct single-host execution process driver (`LocalProcessRuntimeProvider`).
+    Process,
     /// Single-machine container or `bwrap` driver (`LocalRuntimeProvider`).
     Local,
     /// Kubernetes REST API driver (`KubernetesRuntimeProvider`).
@@ -124,12 +173,141 @@ pub struct RuntimeConfig {
     /// Optional idle scale-to-zero threshold in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reclaim_after_ms: Option<i64>,
+    /// Direct process driver settings when `driver = "process"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessDriverConfig>,
+    /// Optional HTTP sandbox command worker used by the embedded `chopin-job-broker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerConfig>,
     /// Local driver settings when `driver = "local"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalDriverConfig>,
     /// Kubernetes driver settings when `driver = "kubernetes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesDriverConfig>,
+}
+
+/// Configuration for an external HTTP sandbox command worker backing `chopin-job-broker`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerConfig {
+    /// Base HTTP or HTTPS URL of the worker control endpoint (for example `https://worker.internal/jobs/`).
+    pub url: String,
+    /// Immutable worker identifier validated on every response.
+    pub worker_id: uuid::Uuid,
+    /// Path to the bearer token file authenticating control requests to the worker.
+    pub bearer_token_file: PathBuf,
+    /// Optional PEM CA certificate bundle for verifying the worker TLS certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_file: Option<PathBuf>,
+    /// Explicitly allow plaintext `http://` only for loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`).
+    #[serde(default)]
+    pub allow_insecure_local: bool,
+    /// Maximum bytes accepted in one worker control response.
+    #[serde(default = "default_worker_response_bytes")]
+    pub response_bytes: usize,
+    /// Retry backoff hint in milliseconds when a worker outcome is unknown.
+    #[serde(default = "default_worker_retry_after_ms")]
+    pub retry_after_ms: u64,
+    /// Per-request HTTP timeout in milliseconds.
+    #[serde(default = "default_worker_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+fn default_worker_response_bytes() -> usize {
+    1024 * 1024
+}
+fn default_worker_retry_after_ms() -> u64 {
+    1_000
+}
+fn default_worker_request_timeout_ms() -> u64 {
+    10_000
+}
+
+/// Model provider and identifier pair passed to the execution runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRefConfig {
+    /// Provider identifier (for example `anthropic`, `openai`, or a custom `models.json` provider).
+    pub provider: String,
+    /// Model identifier within that provider.
+    pub model_id: String,
+}
+
+/// Configuration for the direct single-host execution process driver.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProcessDriverConfig {
+    /// Node.js executable name or path.
+    pub node_bin: String,
+    /// Path to the execution CLI entrypoint script (`dist/bin.js`).
+    pub chopin_entry: PathBuf,
+    /// Optional path to the encrypted SQLite native module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_module: Option<PathBuf>,
+    /// Host directory storing isolated per-owner/per-agent volumes and homes (`0700`).
+    pub workspace_root: PathBuf,
+    /// Encrypted store writer queue capacity.
+    #[serde(default = "default_queue_capacity")]
+    pub queue_capacity: u32,
+    /// Goal retry backoff in milliseconds.
+    #[serde(default = "default_goal_retry_after_ms")]
+    pub goal_retry_after_ms: u64,
+    /// Encrypted vault sync interval in milliseconds.
+    #[serde(default = "default_vault_sync_ms")]
+    pub vault_sync_ms: u64,
+    /// Graceful `SIGTERM` wait timeout in milliseconds before escalating to `SIGKILL`.
+    #[serde(default = "default_stop_timeout_ms")]
+    pub stop_timeout_ms: u64,
+    /// Optional default execution model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelRefConfig>,
+    /// Optional independent review model (defaults to `default_model` when configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_model: Option<ModelRefConfig>,
+    /// Optional allowlist of permitted models.
+    #[serde(default)]
+    pub allowed_models: Vec<ModelRefConfig>,
+    /// Allow client-configured MCP servers inside the execution runtime.
+    #[serde(default)]
+    pub allow_client_mcp: bool,
+    /// Enable owner-supplied personal model credentials claimed over the private control plane.
+    #[serde(default)]
+    pub personal_models: bool,
+    /// Enable the runtime's durable 7x24 RSI loop.
+    #[serde(default = "default_true")]
+    pub rsi_enabled: bool,
+    /// Optional RSI interval in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi_interval_ms: Option<u64>,
+    /// Optional RSI initial delay in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi_initial_delay_ms: Option<u64>,
+    /// Optional RSI busy retry delay in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi_busy_retry_ms: Option<u64>,
+    /// Policy revision string attached to local job broker requests.
+    #[serde(default = "default_jobs_policy_revision")]
+    pub jobs_policy_revision: String,
+    /// Allow inheriting host environment variables inside brokered command jobs.
+    #[serde(default)]
+    pub jobs_inherit_env: bool,
+}
+
+fn default_queue_capacity() -> u32 {
+    8
+}
+fn default_goal_retry_after_ms() -> u64 {
+    500
+}
+fn default_vault_sync_ms() -> u64 {
+    60_000
+}
+fn default_stop_timeout_ms() -> u64 {
+    5_000
+}
+fn default_true() -> bool {
+    true
+}
+fn default_jobs_policy_revision() -> String {
+    "local-v1".to_owned()
 }
 
 /// Configuration for the local runtime driver.
@@ -258,7 +436,7 @@ pub fn write_server_config(path: &Path, config: &ServerConfig) -> Result<(), Cli
     })
 }
 
-/// Writes secret material to `path`, enforcing `0600` permissions on Unix.
+/// Writes secret material to `path` atomically, enforcing `0600` permissions on Unix.
 pub fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), CliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -267,31 +445,55 @@ pub fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), CliError> {
             path: parent.to_path_buf(),
             source,
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                CliError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                }
+            })?;
+        }
     }
     #[cfg(unix)]
     {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+        let mut nonce = [0_u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| CliError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("secure randomness unavailable"),
+        })?;
+        let tmp_name = format!(
+            ".{}.tmp.{:x}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("secret"),
+            u64::from_le_bytes(nonce)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
         let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(path)
+            .open(&tmp_path)
             .map_err(|source| CliError::Io {
-                path: path.to_path_buf(),
+                path: tmp_path.clone(),
                 source,
             })?;
         file.write_all(contents).map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
+            path: tmp_path.clone(),
             source,
         })?;
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            CliError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
+        file.sync_all().map_err(|source| CliError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        drop(file);
+        fs::rename(&tmp_path, path).map_err(|source| CliError::Io {
+            path: path.to_path_buf(),
+            source,
         })?;
     }
     #[cfg(not(unix))]

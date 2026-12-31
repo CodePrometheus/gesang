@@ -98,6 +98,7 @@ pub(super) struct Instance {
     pub stopper: Option<StoredCaller>,
 }
 
+#[derive(sqlx::FromRow)]
 pub(super) struct InstanceRow {
     pub id: Uuid,
     pub endpoint: Json<ServiceEndpoint>,
@@ -128,6 +129,7 @@ impl TryFrom<InstanceRow> for Instance {
     }
 }
 
+#[derive(sqlx::FromRow)]
 pub(super) struct OperationRow {
     pub resource_id: Uuid,
     pub request_id: Uuid,

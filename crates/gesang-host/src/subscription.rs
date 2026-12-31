@@ -1,11 +1,10 @@
 //! One-time reverse delivery of a provider challenge for an exact host operation.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     fmt,
     net::{Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use axum::http::Uri;
@@ -38,61 +37,7 @@ struct Pending {
     challenge: Option<SubscriptionChallenge>,
 }
 
-pub(crate) struct ChallengeGuard {
-    pub(crate) id: Uuid,
-    challenges: SubscriptionChallenges,
-}
-
-impl Drop for ChallengeGuard {
-    fn drop(&mut self) {
-        self.challenges
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
-    }
-}
-
-impl ChallengeGuard {
-    pub(crate) fn take(&self) -> Result<SubscriptionChallenge> {
-        self.challenges
-            .0
-            .lock()
-            .map_err(|_| unavailable())?
-            .remove(&self.id)
-            .filter(|entry| Instant::now() < entry.deadline)
-            .and_then(|entry| entry.challenge)
-            .ok_or(Error::NotFound)
-    }
-}
-
 impl SubscriptionChallenges {
-    pub(crate) fn reserve(
-        &self,
-        runtime: Runtime,
-        attempt: Uuid,
-        lifetime: Duration,
-    ) -> Result<ChallengeGuard> {
-        let id = Uuid::new_v4();
-        let deadline = Instant::now()
-            .checked_add(lifetime)
-            .ok_or_else(unavailable)?;
-        let mut pending = self.0.lock().map_err(|_| unavailable())?;
-        let Entry::Vacant(entry) = pending.entry(id) else {
-            return Err(unavailable());
-        };
-        entry.insert(Pending {
-            runtime,
-            attempt,
-            deadline,
-            challenge: None,
-        });
-        Ok(ChallengeGuard {
-            id,
-            challenges: self.clone(),
-        })
-    }
-
     pub(crate) fn deliver(
         &self,
         runtime: &Runtime,

@@ -1,5 +1,5 @@
 use crate::CoordinationTransaction;
-use crate::store::database::{Row, Statement, query, query_scalar, statement};
+use crate::store::database::{Row, query, query_scalar, statement};
 use std::{collections::BTreeMap, sync::Arc};
 
 use hmac::Mac;
@@ -142,7 +142,7 @@ impl ConfigurationCenter {
             };
             references.insert(name.clone(), reference);
         }
-        let row = query(tx.executor(), Statement::new("INSERT INTO gesang_configuration_revisions(stream_id,revision,operation_id,expected_revision,schema_version,adoption_boundary,input_digest,values,secret_references,rollback_of,prepared_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *", "INSERT INTO gesang_configuration_revisions(stream_id,revision,operation_id,expected_revision,schema_version,adoption_boundary,input_digest,\"values\",secret_references,rollback_of,prepared_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *"))
+        let row = query(tx.executor(), "INSERT INTO gesang_configuration_revisions(stream_id,revision,operation_id,expected_revision,schema_version,adoption_boundary,input_digest,\"values\",secret_references,rollback_of,prepared_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *")
     .bind(stream_id)
     .bind(number)
     .bind(change.operation_id)
@@ -522,19 +522,11 @@ impl ConfigurationCenter {
 async fn stream<T: Configuration>(
     connection: &mut CoordinationTransaction<'_, '_>,
     scope: &ConfigurationScope,
-    exclusive: bool,
+    _exclusive: bool,
 ) -> Result<Row> {
-    let sql = if exclusive {
-        "SELECT * FROM gesang_configuration_streams WHERE scope_key=$1 AND component=$2 FOR UPDATE"
-    } else {
-        "SELECT * FROM gesang_configuration_streams WHERE scope_key=$1 AND component=$2 FOR SHARE"
-    };
     query(
         connection.executor(),
-        Statement::new(
-            sql,
-            "SELECT * FROM gesang_configuration_streams WHERE scope_key=$1 AND component=$2",
-        ),
+        "SELECT * FROM gesang_configuration_streams WHERE scope_key=$1 AND component=$2",
     )
     .bind(scope.key()?)
     .bind(T::COMPONENT)

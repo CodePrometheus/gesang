@@ -16,7 +16,6 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use chopin_protocol::ChordClient;
 use gesang_api::{
     AgentEvent, AgentEventKind, ApiProblem, CommandReceipt, DeliveryState, GrantSelection,
     PermissionMode, ServerConfiguration, SessionSnapshot,
@@ -28,7 +27,7 @@ use gesang_core::{
 };
 use gesang_host::{
     AuthError, AuthenticatedCaller, CallerAuthenticator, EngineAdapter, EngineConnectionPolicy,
-    EngineConnector, GesangHost, observe_command_scope, submit_command_scope,
+    EngineConnector, EngineEndpoint, GesangHost, observe_command_scope, submit_command_scope,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -58,7 +57,7 @@ struct Offline;
 
 #[async_trait]
 impl EngineConnector for Offline {
-    async fn connect(&self, _: &Runtime) -> gesang_core::Result<ChordClient> {
+    async fn connect(&self, _: &Runtime) -> gesang_core::Result<EngineEndpoint> {
         Err(Error::RuntimeNotReady)
     }
 }
@@ -474,6 +473,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
             agent_id,
             AgentEvent {
                 id: 0,
+                event_id: None,
                 kind: AgentEventKind::Update,
                 goal_id: Some("goal-1".into()),
                 conversation_id: None,
@@ -481,6 +481,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
                 state: None,
                 changed_paths: Some(json!({ "step": i })),
                 retired_members: Vec::new(),
+                data: None,
             },
         );
     }
@@ -498,7 +499,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
 
     // Resume from Last-Event-ID: 1 -> should immediately receive event 2.
     let mut stream = client
-        .events(&agent_id.to_string(), Some(1), None, None)
+        .events(&agent_id.to_string(), Some("1"), None, None)
         .await
         .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
@@ -508,13 +509,14 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
         .unwrap();
     assert_eq!(first.id, 2);
     assert_eq!(first.kind, AgentEventKind::Update);
-    assert_eq!(stream.last_event_id(), Some(2));
+    assert_eq!(stream.last_event_id(), Some("2"));
 
     // Publish event 3 while connected -> live delivery arrives with id 3.
     host.sse_hub().publish(
         agent_id,
         AgentEvent {
             id: 0,
+            event_id: None,
             kind: AgentEventKind::Update,
             goal_id: Some("goal-1".into()),
             conversation_id: None,
@@ -522,6 +524,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
             state: None,
             changed_paths: Some(json!({ "step": 3 })),
             retired_members: Vec::new(),
+            data: None,
         },
     );
     let live = tokio::time::timeout(Duration::from_secs(2), stream.next())
@@ -530,12 +533,12 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
         .unwrap()
         .unwrap();
     assert_eq!(live.id, 3);
-    assert_eq!(stream.last_event_id(), Some(3));
+    assert_eq!(stream.last_event_id(), Some("3"));
 
     // Now buffer (capacity 2) holds [2, 3]; resuming from Last-Event-ID: 0 is outside the window -> ResyncRequired.
     // A stale subscriber must not pollute healthy subscribers or evict shared replay events.
     let mut stale_stream = client
-        .events(&agent_id.to_string(), Some(0), None, None)
+        .events(&agent_id.to_string(), Some("0"), None, None)
         .await
         .unwrap();
     let resync = tokio::time::timeout(Duration::from_secs(2), stale_stream.next())
@@ -547,7 +550,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
     drop(stale_stream);
 
     let mut replay_check = client
-        .events(&agent_id.to_string(), Some(1), None, None)
+        .events(&agent_id.to_string(), Some("1"), None, None)
         .await
         .unwrap();
     let replayed = tokio::time::timeout(Duration::from_secs(2), replay_check.next())
@@ -562,6 +565,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
         agent_id,
         AgentEvent {
             id: 0,
+            event_id: None,
             kind: AgentEventKind::Update,
             goal_id: Some("goal-1".into()),
             conversation_id: None,
@@ -569,6 +573,7 @@ async fn sse_events_support_last_event_id_replay_and_resync_over_client() {
             state: None,
             changed_paths: Some(json!({ "step": 4 })),
             retired_members: Vec::new(),
+            data: None,
         },
     );
     let next_live = tokio::time::timeout(Duration::from_secs(2), stream.next())

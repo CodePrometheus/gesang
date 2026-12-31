@@ -5,10 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use chopin_protocol::{
-    GoalCommand, GoalContinuation, GoalGrant, GoalPage, GoalSnapshot, GoalStatus,
+use gesang_api::{
+    CommandAuthorization, CommandReceipt, CommandSubmission, GoalCommand, GoalContinuation,
+    GoalEvidence, GoalGrant, GoalGrantInput, GoalPage, GoalSnapshot, GoalStatus,
 };
-use gesang_api::{CommandAuthorization, CommandReceipt, CommandSubmission};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{Client, ClientError, GrantView, ReceiptView};
 
 /// Authoritative execution phase, independent of device connectivity and receipt state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum GoalPhase {
     /// Execution accepted the goal but has not begun advancing it.
     Accepted,
@@ -41,7 +41,7 @@ pub enum GoalPhase {
 }
 
 /// Execution evidence identifying a criterion and its successful source record.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct EvidenceView {
     /// Whether the verified source is an assistant delivery or a completed tool action.
     pub kind: EvidenceKind,
@@ -56,7 +56,7 @@ pub struct EvidenceView {
 }
 
 /// Kind of durable source supporting a completion decision.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum EvidenceKind {
     /// Real assistant text delivered in the goal's own conversation.
     Assistant,
@@ -65,7 +65,7 @@ pub enum EvidenceKind {
 }
 
 /// Presentation projection of one upstream snapshot; no execution state is synthesized here.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct GoalView {
     /// Stable engine-local reference, scoped by the logical agent.
     pub goal_id: String,
@@ -96,7 +96,7 @@ pub struct GoalView {
 }
 
 /// One authoritative source page; a cursor can follow an empty page.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct GoalPageView {
     /// Observed goals from this page only.
     pub goals: Vec<GoalView>,
@@ -162,10 +162,8 @@ impl From<GoalSnapshot> for GoalView {
                     .into_iter()
                     .map(|e| EvidenceView {
                         kind: match &e {
-                            chopin_protocol::GoalEvidence::Assistant { .. } => {
-                                EvidenceKind::Assistant
-                            }
-                            chopin_protocol::GoalEvidence::Tool { .. } => EvidenceKind::Tool,
+                            GoalEvidence::Assistant { .. } => EvidenceKind::Assistant,
+                            GoalEvidence::Tool { .. } => EvidenceKind::Tool,
                         },
                         criterion: e.criterion(),
                         entry_id: e.entry_id(),
@@ -214,6 +212,7 @@ struct StoredCommand {
 }
 
 /// Immutable delivery data retained before submission and reused after a lost response.
+#[derive(uniffi::Object)]
 pub struct PendingCommand {
     agent_id: Uuid,
     submission: CommandSubmission,
@@ -227,6 +226,7 @@ impl std::fmt::Debug for PendingCommand {
     }
 }
 
+#[uniffi::export]
 impl PendingCommand {
     /// Original delivery identity; retrying must preserve it.
     pub fn request_id(&self) -> String {
@@ -247,6 +247,7 @@ impl PendingCommand {
         .map_err(|_| ClientError::InvalidResponse)
     }
 
+    #[uniffi::constructor]
     /// Restore the exact supported command instead of generating a new request identifier.
     pub fn restore(encoded: Vec<u8>) -> Result<Arc<Self>, ClientError> {
         let stored: StoredCommand =
@@ -266,6 +267,7 @@ impl PendingCommand {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Prepare a goal without network effects; persist the returned delivery before sending.
     pub fn prepare_goal(
@@ -275,6 +277,18 @@ impl Client {
         objective: String,
         completion_criteria: Vec<String>,
     ) -> Result<Arc<PendingCommand>, ClientError> {
+        self.prepare_goal_with_model(agent_id, grant, objective, completion_criteria, None)
+    }
+
+    /// Persist a new goal command with an optional explicit model selection before sending it.
+    pub fn prepare_goal_with_model(
+        &self,
+        agent_id: String,
+        grant: GrantView,
+        objective: String,
+        completion_criteria: Vec<String>,
+        model: Option<crate::ModelSelectionView>,
+    ) -> Result<Arc<PendingCommand>, ClientError> {
         if objective.trim().is_empty() {
             return Err(ClientError::InvalidInput {
                 field: "objective".into(),
@@ -283,7 +297,7 @@ impl Client {
         let version = u64::try_from(grant.version).map_err(|_| ClientError::InvalidInput {
             field: "grantVersion".into(),
         })?;
-        let command = GoalCommand::submit(
+        let mut command = GoalCommand::submit(
             objective,
             completion_criteria,
             GoalGrant {
@@ -291,6 +305,19 @@ impl Client {
                 version,
             },
         );
+        if let Some(selected) = model {
+            if selected.provider.trim().is_empty() || selected.model_id.trim().is_empty() {
+                return Err(ClientError::InvalidInput {
+                    field: "model".into(),
+                });
+            }
+            if let GoalCommand::Submit { model: slot, .. } = &mut command {
+                *slot = Some(gesang_api::GoalModelRef {
+                    provider: selected.provider,
+                    model_id: selected.model_id,
+                });
+            }
+        }
         prepare_execution(agent_id, grant, command)
     }
 
@@ -394,7 +421,7 @@ impl Client {
             expected_version,
             text,
             question_id,
-            grant: Some(GoalGrant {
+            grant: Some(GoalGrantInput {
                 id: grant.id.clone(),
                 version,
             }),
@@ -449,10 +476,6 @@ impl Client {
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string());
         if let Some(cursor) = cursor {
-            let _: serde_json::Value =
-                serde_json::from_str(&cursor).map_err(|_| ClientError::InvalidInput {
-                    field: "cursor".into(),
-                })?;
             url.query_pairs_mut().append_pair("cursor", &cursor);
         }
         let response = self
@@ -466,12 +489,10 @@ impl Client {
             .into_iter()
             .map(|snapshot| self.goals.merge(&agent_id, snapshot))
             .collect::<Result<Vec<_>, _>>()?;
-        let cursor = page
-            .cursor
-            .map(|value| serde_json::to_string(&value))
-            .transpose()
-            .map_err(|_| ClientError::InvalidResponse)?;
-        Ok(GoalPageView { goals, cursor })
+        Ok(GoalPageView {
+            goals,
+            cursor: page.cursor,
+        })
     }
 
     /// Encode observed state for encrypted device storage; timestamps remain observations.

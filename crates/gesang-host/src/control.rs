@@ -883,23 +883,46 @@ async fn authority(
         },
     };
     let result = async {
-        let grant = request.grant.ok_or(Error::Forbidden)?;
         let binding = state.store.agent_binding(runtime.agent_id).await?;
         let scopes = state.policy.requirements(&binding, &action).await?;
-        state
-            .store
-            .authorize_runtime_for(
-                &runtime,
-                grant.id,
-                grant.version,
-                if action == ExecutionAction::RsiModel {
-                    gesang_api::GrantPurpose::Improvement
-                } else {
-                    gesang_api::GrantPurpose::Task
-                },
-                &scopes,
-            )
-            .await?;
+        if action == ExecutionAction::RsiModel {
+            match request.grant {
+                Some(grant) => {
+                    state
+                        .store
+                        .authorize_runtime_for(
+                            &runtime,
+                            grant.id,
+                            grant.version,
+                            gesang_api::GrantPurpose::Improvement,
+                            &scopes,
+                        )
+                        .await?;
+                }
+                None => {
+                    state
+                        .store
+                        .authorize_runtime_active_for(
+                            &runtime,
+                            gesang_api::GrantPurpose::Improvement,
+                            &scopes,
+                        )
+                        .await?;
+                }
+            }
+        } else {
+            let grant = request.grant.ok_or(Error::Forbidden)?;
+            state
+                .store
+                .authorize_runtime_for(
+                    &runtime,
+                    grant.id,
+                    grant.version,
+                    gesang_api::GrantPurpose::Task,
+                    &scopes,
+                )
+                .await?;
+        }
         Ok(())
     }
     .await;

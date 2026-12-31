@@ -102,7 +102,35 @@ CREATE TABLE gesang_configuration_streams (
     UNIQUE (scope_key, component),
     FOREIGN KEY (id, active_revision) REFERENCES gesang_configuration_revisions(stream_id, revision),
     CHECK (
-        (owner_id IS NULL AND (scope_key = 'deployment' OR scope_key LIKE 'services/%'))
+        (owner_id IS NULL AND scope_key = 'deployment')
+        OR (owner_id IS NULL AND (
+            (substr(scope_key, 1, 20) = 'services/deployment/'
+                AND length(scope_key) IN (56, 101)
+                AND length(unhex(substr(scope_key, 21, 36), '-')) = 16
+                AND substr(scope_key, 21, 36) GLOB '????????-????-????-????-????????????'
+                AND substr(scope_key, 21, 36) NOT GLOB '*[^0-9a-f-]*'
+                AND (length(scope_key) = 56 OR (
+                    substr(scope_key, 57, 9) = '/install/'
+                    AND length(unhex(substr(scope_key, 66, 36), '-')) = 16
+                    AND substr(scope_key, 66, 36) GLOB '????????-????-????-????-????????????'
+                    AND substr(scope_key, 66, 36) NOT GLOB '*[^0-9a-f-]*'
+                )))
+            OR (substr(scope_key, 1, 21) = 'services/integration/'
+                AND length(scope_key) IN (94, 139)
+                AND length(unhex(substr(scope_key, 22, 36), '-')) = 16
+                AND substr(scope_key, 22, 36) GLOB '????????-????-????-????-????????????'
+                AND substr(scope_key, 22, 36) NOT GLOB '*[^0-9a-f-]*'
+                AND substr(scope_key, 58, 1) = '/'
+                AND length(unhex(substr(scope_key, 59, 36), '-')) = 16
+                AND substr(scope_key, 59, 36) GLOB '????????-????-????-????-????????????'
+                AND substr(scope_key, 59, 36) NOT GLOB '*[^0-9a-f-]*'
+                AND (length(scope_key) = 94 OR (
+                    substr(scope_key, 95, 9) = '/install/'
+                    AND length(unhex(substr(scope_key, 104, 36), '-')) = 16
+                    AND substr(scope_key, 104, 36) GLOB '????????-????-????-????-????????????'
+                    AND substr(scope_key, 104, 36) NOT GLOB '*[^0-9a-f-]*'
+                )))
+        ))
         OR (owner_id IS NOT NULL AND substr(scope_key, 1, 6) = 'owner/'
             AND substr(scope_key, 7) = lower(substr(hex(owner_id), 1, 8) || '-' ||
               substr(hex(owner_id), 9, 4) || '-' || substr(hex(owner_id), 13, 4) || '-' ||

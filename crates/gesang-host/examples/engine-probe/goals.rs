@@ -8,7 +8,7 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use chopin_protocol::GoalSnapshot;
+use gesang_api::GoalSnapshot;
 use gesang_core::{Kernel, Owner, Store, VerifiedIdentity};
 use gesang_host::{ArtifactDownloadPolicy, EngineAdapter, GoalGateway, observe_goal_scope};
 use gesang_plugins::PrincipalId;

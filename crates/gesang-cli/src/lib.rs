@@ -53,8 +53,17 @@ pub enum Command {
         #[arg(long, default_value = "./gesang-data")]
         data_dir: PathBuf,
         /// Runtime driver backend.
-        #[arg(long, value_enum, default_value_t = DriverArg::Local)]
+        #[arg(long, value_enum, default_value_t = DriverArg::Process)]
         driver: DriverArg,
+        /// Node.js executable name or path (used when `--driver process`).
+        #[arg(long)]
+        node_bin: Option<String>,
+        /// Path to the execution CLI entrypoint (`dist/bin.js`, used when `--driver process`).
+        #[arg(long)]
+        chopin_entry: Option<PathBuf>,
+        /// Optional path to the encrypted SQLite native module (used when `--driver process`).
+        #[arg(long)]
+        native_module: Option<PathBuf>,
         /// Overwrite existing configuration and key files.
         #[arg(long)]
         force: bool,
@@ -67,10 +76,16 @@ pub enum Command {
         /// Socket bind address override (for example `127.0.0.1:8787`).
         #[arg(long)]
         bind: Option<String>,
-        /// Static frontend directory override (for example `apps/web/dist`).
+        /// Built static web console directory (for example `apps/web/dist`).
         #[arg(long)]
         web_dir: Option<PathBuf>,
     },
+    /// Issue single-use invite codes for built-in OAuth2 PKCE device login.
+    Invite(InviteArgs),
+    /// List and revoke authorized client devices.
+    Device(DeviceArgs),
+    /// Issue enrollment tokens, list, and revoke dynamic host nodes.
+    Node(NodeArgs),
     /// Verify configuration, keys, database, runtime capabilities, and dependencies.
     Doctor {
         /// Path to `gesang.toml`.
@@ -80,6 +95,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Download or read a verified binary and atomically replace this `gesang` executable.
+    Upgrade {
+        /// Local file path or HTTP(S) URL of the replacement `gesang` binary.
+        #[arg(long)]
+        bundle: String,
+        /// Expected lowercase hex SHA-256 digest of the replacement binary.
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Configure standalone owner authentication (Argon2id master password).
+    Auth(AuthArgs),
     /// Authenticate against a `gesang` server and save a client profile.
     Login {
         /// Base URL of the `gesang` server.
@@ -139,7 +165,7 @@ pub enum Command {
         goal_id: Option<String>,
         /// Resume from a previously received SSE `Last-Event-ID`.
         #[arg(long)]
-        last_event_id: Option<u64>,
+        last_event_id: Option<String>,
         /// Logical agent UUID override.
         #[arg(long)]
         agent: Option<String>,
@@ -182,9 +208,129 @@ pub enum Command {
     Evolve(EvolveArgs),
 }
 
+/// Arguments for `gesang invite`.
+#[derive(Debug, Args)]
+pub struct InviteArgs {
+    /// Invite subcommand.
+    #[command(subcommand)]
+    pub command: InviteCommand,
+}
+
+/// Subcommands under `gesang invite`.
+#[derive(Debug, Subcommand)]
+pub enum InviteCommand {
+    /// Issue a single-use, time-bounded invite/login code.
+    Issue {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Owner subject bound to this invite (defaults to configured `auth.subject`).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Lifetime of the invite code in seconds.
+        #[arg(long, default_value_t = 900)]
+        ttl_secs: i64,
+        /// OAuth scopes granted when redeemed.
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Arguments for `gesang device`.
+#[derive(Debug, Args)]
+pub struct DeviceArgs {
+    /// Device subcommand.
+    #[command(subcommand)]
+    pub command: DeviceCommand,
+}
+
+/// Subcommands under `gesang device`.
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// List authorized devices.
+    List {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Immediately revoke a device's access/refresh tokens and push registration.
+    Revoke {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Device UUID to revoke.
+        device_id: String,
+    },
+}
+
+/// Arguments for `gesang node`.
+#[derive(Debug, Args)]
+pub struct NodeArgs {
+    /// Node subcommand.
+    #[command(subcommand)]
+    pub command: NodeCommand,
+}
+
+/// Subcommands under `gesang node`.
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// Issue a single-use enrollment token for a new host node.
+    Invite {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Suggested display name for the enrolling node.
+        #[arg(long)]
+        name: String,
+        /// Optional grouping tags assigned to the node.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Owner subject bound to this enrollment (defaults to configured `auth.subject`).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Lifetime of the enrollment token in seconds.
+        #[arg(long, default_value_t = 900)]
+        ttl_secs: i64,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List enrolled non-revoked host nodes.
+    List {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Owner subject whose nodes to list (defaults to configured `auth.subject`).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Immediately revoke a host node and invalidate its token.
+    Revoke {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Owner subject owning the node (defaults to configured `auth.subject`).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Node UUID to revoke.
+        node_id: String,
+    },
+}
+
 /// Runtime driver selection for `gesang init`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum DriverArg {
+    /// Direct single-host execution process driver.
+    Process,
     /// Single-machine container or `bwrap` runtime driver.
     Local,
     /// Kubernetes REST API runtime driver.
@@ -407,15 +553,22 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Init {
             data_dir,
             driver,
+            node_bin,
+            chopin_entry,
+            native_module,
             force,
         } => {
             let driver = match driver {
+                DriverArg::Process => DriverKind::Process,
                 DriverArg::Local => DriverKind::Local,
                 DriverArg::Kubernetes => DriverKind::Kubernetes,
             };
             server::run_init(InitOptions {
                 data_dir,
                 driver,
+                node_bin,
+                chopin_entry,
+                native_module,
                 force,
             })
             .await
@@ -432,9 +585,51 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             })
             .await
         }
+        Command::Invite(args) => match args.command {
+            InviteCommand::Issue {
+                config,
+                subject,
+                ttl_secs,
+                scopes,
+                json,
+            } => server::run_invite_issue(&config, subject, ttl_secs, scopes, json).await,
+        },
+        Command::Device(args) => match args.command {
+            DeviceCommand::List { config, json } => server::run_device_list(&config, json).await,
+            DeviceCommand::Revoke { config, device_id } => {
+                server::run_device_revoke(&config, &device_id).await
+            }
+        },
+        Command::Node(args) => match args.command {
+            NodeCommand::Invite {
+                config,
+                name,
+                tags,
+                subject,
+                ttl_secs,
+                json,
+            } => server::run_node_invite(&config, subject, &name, tags, ttl_secs, json).await,
+            NodeCommand::List {
+                config,
+                subject,
+                json,
+            } => server::run_node_list(&config, subject, json).await,
+            NodeCommand::Revoke {
+                config,
+                subject,
+                node_id,
+            } => server::run_node_revoke(&config, subject, &node_id).await,
+        },
         Command::Doctor { config, json } => {
             server::run_doctor(DoctorOptions { config, json }).await
         }
+        Command::Upgrade { bundle, sha256 } => run_cli_upgrade(&bundle, &sha256).await,
+        Command::Auth(args) => match args.action {
+            AuthAction::SetPassword {
+                config,
+                password_stdin,
+            } => run_auth_set_password(&config, password_stdin).await,
+        },
         Command::Login {
             endpoint,
             token_env,
@@ -646,4 +841,159 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             }
         },
     }
+}
+
+async fn run_cli_upgrade(bundle: &str, sha256: &str) -> Result<(), CliError> {
+    use std::{fmt::Write as _, io::Write as _};
+
+    use sha2::Digest as _;
+
+    let bytes = if bundle.starts_with("http://") || bundle.starts_with("https://") {
+        let resp = reqwest::get(bundle).await.map_err(|err| CliError::Io {
+            path: PathBuf::from(bundle),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+        if !resp.status().is_success() {
+            return Err(CliError::Io {
+                path: PathBuf::from(bundle),
+                source: std::io::Error::other(format!("download returned HTTP {}", resp.status())),
+            });
+        }
+        resp.bytes()
+            .await
+            .map_err(|err| CliError::Io {
+                path: PathBuf::from(bundle),
+                source: std::io::Error::other(err.to_string()),
+            })?
+            .to_vec()
+    } else {
+        std::fs::read(bundle).map_err(|source| CliError::Io {
+            path: PathBuf::from(bundle),
+            source,
+        })?
+    };
+
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(actual_hex, "{b:02x}");
+    }
+    let expected = sha256.trim().to_ascii_lowercase();
+    if actual_hex != expected {
+        return Err(CliError::Io {
+            path: PathBuf::from(bundle),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SHA-256 mismatch: expected {expected}, got {actual_hex}"),
+            ),
+        });
+    }
+
+    let current_exe = std::env::current_exe().map_err(|source| CliError::Io {
+        path: PathBuf::from("current_exe"),
+        source,
+    })?;
+    let exe_dir = current_exe.parent().ok_or_else(|| CliError::Io {
+        path: current_exe.clone(),
+        source: std::io::Error::other("executable has no parent directory"),
+    })?;
+    let staged = exe_dir.join(format!(".gesang.stage.{}", std::process::id()));
+    let mut out = std::fs::File::create(&staged).map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    out.write_all(&bytes).map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = out
+            .metadata()
+            .map_err(|source| CliError::Io {
+                path: staged.clone(),
+                source,
+            })?
+            .permissions();
+        perms.set_mode(0o755);
+        out.set_permissions(perms).map_err(|source| CliError::Io {
+            path: staged.clone(),
+            source,
+        })?;
+    }
+    out.sync_all().map_err(|source| CliError::Io {
+        path: staged.clone(),
+        source,
+    })?;
+    drop(out);
+    std::fs::rename(&staged, &current_exe).map_err(|source| CliError::Io {
+        path: current_exe.clone(),
+        source,
+    })?;
+    println!(
+        "Upgraded {} (sha256={actual_hex}). Restart the server to activate.",
+        current_exe.display()
+    );
+    Ok(())
+}
+
+/// Arguments for `gesang auth` subcommands.
+#[derive(Debug, Args)]
+pub struct AuthArgs {
+    /// Auth action to execute.
+    #[command(subcommand)]
+    pub action: AuthAction,
+}
+
+/// Supported `gesang auth` actions.
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Set or rotate the standalone Argon2id master password.
+    SetPassword {
+        /// Path to `gesang.toml`.
+        #[arg(long, default_value = "./gesang-data/gesang.toml")]
+        config: PathBuf,
+        /// Read the plaintext master password from standard input.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+}
+
+async fn run_auth_set_password(
+    config_path: &std::path::Path,
+    password_stdin: bool,
+) -> Result<(), CliError> {
+    use std::io::Read as _;
+
+    if !password_stdin {
+        return Err(CliError::Io {
+            path: config_path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pass --password-stdin to supply the master password safely",
+            ),
+        });
+    }
+    let mut password = String::new();
+    std::io::stdin()
+        .read_to_string(&mut password)
+        .map_err(|source| CliError::Io {
+            path: PathBuf::from("stdin"),
+            source,
+        })?;
+    let trimmed = password.trim();
+    let cfg = config::load_server_config(config_path)?;
+    let store = server::open_store(&cfg.storage).await?;
+    let owner = store.primary_owner().await?.ok_or_else(|| CliError::Io {
+        path: cfg.storage.sqlite_path.clone(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no owner found; run `gesang init` first",
+        ),
+    })?;
+    let hash = gesang_core::hash_master_password(trimmed)?;
+    store.set_master_password(owner.id, &hash).await?;
+    println!("Updated Argon2id master password for owner {}", owner.id);
+    Ok(())
 }

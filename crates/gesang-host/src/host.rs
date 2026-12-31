@@ -17,36 +17,35 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use chopin_protocol::{
-    ConversationState, CorrectionKind, GoalPage, GoalSnapshot, HeldChange, LoopChange,
-    LoopSettings, LoopSettingsPatch, LoopStanding, ModelChoices, ModelSettingsSnapshot,
-    PublishedArtifact,
-};
 use gesang_api::{
-    CapabilityScope, CommandReceipt, CommandSubmission, GoalArtifactsResponse, Grant,
-    GrantSelection, JsonFieldRule, JsonMatchCondition, ModelSettingsUpdate,
-    RsiCorrectionAnswerRequest, RsiDecisionRequest, RsiUndoRequest, Schedule, ScheduleDefinition,
-    ScheduleSpec, ServerConfiguration, SessionSnapshot, WebhookFilter, WebhookIngestResponse,
-    WebhookIngestStatus, WebhookTrigger, WebhookTriggerDefinition,
+    CapabilityScope, CommandReceipt, CommandSubmission, ConversationState, CorrectionKind,
+    DevicePushRegistration, DeviceSummary, GoalArtifactsResponse, GoalPage, GoalSnapshot, Grant,
+    GrantSelection, HeldChange, JsonFieldRule, JsonMatchCondition, LoopChange, LoopSettings,
+    LoopSettingsPatch, LoopStanding, McpServerConfig, ModelChoices, ModelSettingsSnapshot,
+    ModelSettingsUpdate, PublishedArtifact, PushRegistration, RsiCorrectionAnswerRequest,
+    RsiDecisionRequest, RsiEvolveResult, RsiSummary, RsiUndoRequest, Schedule, ScheduleDefinition,
+    ScheduleSpec, ServerConfiguration, SessionSnapshot, TranscriptPage, WebhookFilter,
+    WebhookIngestResponse, WebhookIngestStatus, WebhookTrigger, WebhookTriggerDefinition,
 };
 use gesang_core::{
     CommandAdmissionCheck, CoordinationTransaction, Error, Kernel, Runtime, WebhookOutcome,
 };
 use gesang_services::Caller;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    ArtifactDownloadPolicy, ArtifactRead, CommandGatewayPolicy, EngineAdapter,
-    PersonalCredentialChange, PersonalCredentialClaims, SseHub,
+    ArtifactDownloadPolicy, ArtifactRead, CommandGatewayPolicy, EngineAdapter, HubSseHub,
+    PersonalCredentialChange, PersonalCredentialClaims, PushDispatcher, SseHub, UnifiedPushPolicy,
     auth::{AuthenticatedCaller, CallerAuthenticator, authenticate_headers},
     commands::{observe_command_scope, submit_command_scope},
     goals::{attachment, observe_goal_scope},
+    multi_host::MultiHostState,
     openapi,
+    push::validate_unified_push_endpoint,
     routes::{ApiFailure, no_store},
 };
 
@@ -81,6 +80,11 @@ pub struct GesangHostBuilder {
     personal_credential_claims: Option<PersonalCredentialClaims>,
     sse_heartbeat_interval: Duration,
     sse_replay_capacity: NonZeroUsize,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    unified_push_policy: UnifiedPushPolicy,
+    push_dispatcher: Option<PushDispatcher>,
+    ui_build_id: String,
+    releases_dir: Option<std::path::PathBuf>,
 }
 
 impl GesangHostBuilder {
@@ -108,7 +112,51 @@ impl GesangHostBuilder {
             sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT,
             sse_replay_capacity: NonZeroUsize::new(DEFAULT_SSE_REPLAY_CAPACITY)
                 .unwrap_or(NonZeroUsize::MIN),
+            shutdown_rx: None,
+            unified_push_policy: UnifiedPushPolicy::default(),
+            push_dispatcher: None,
+            ui_build_id: "dev-unembedded".to_owned(),
+            releases_dir: std::env::var("GESANG_RELEASES_DIR")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
         }
+    }
+
+    /// Sets the deterministic Web Console build identifier exposed by `GET /v1/version`.
+    #[must_use]
+    pub fn ui_build_id(mut self, ui_build_id: impl Into<String>) -> Self {
+        self.ui_build_id = ui_build_id.into();
+        self
+    }
+
+    /// Sets the directory hosting OTA release bundles and `manifest.json`.
+    #[must_use]
+    pub fn releases_dir(mut self, releases_dir: std::path::PathBuf) -> Self {
+        self.releases_dir = Some(releases_dir);
+        self
+    }
+
+    /// Configures origin allowlist and loopback policy for UnifiedPush endpoint registration.
+    #[must_use]
+    pub fn unified_push_policy(mut self, policy: UnifiedPushPolicy) -> Self {
+        self.unified_push_policy = policy;
+        self
+    }
+
+    /// Attaches an asynchronous push dispatcher for attention and terminal goal transitions.
+    #[must_use]
+    pub fn push_dispatcher(mut self, dispatcher: PushDispatcher) -> Self {
+        self.push_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Attaches a shutdown signal so active SSE streams close promptly on `SIGTERM`/`SIGINT`.
+    #[must_use]
+    pub fn shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
     }
 
     /// Sets per-file and concurrency limits for artifact downloads.
@@ -171,7 +219,36 @@ impl GesangHostBuilder {
         if self.sse_heartbeat_interval.is_zero() {
             return Err(HostBuildError::InvalidHeartbeatInterval);
         }
-        let sse_hub = SseHub::new(self.sse_replay_capacity, self.sse_heartbeat_interval);
+        let (default_shutdown_tx, shutdown_rx) = match self.shutdown_rx.clone() {
+            Some(rx) => (None, rx),
+            None => {
+                let (tx, rx) = watch::channel(false);
+                (Some(Arc::new(tx)), rx)
+            }
+        };
+        let mut sse_hub = SseHub::new(self.sse_replay_capacity, self.sse_heartbeat_interval);
+        if let Some(shutdown_rx) = self.shutdown_rx {
+            sse_hub = sse_hub.with_shutdown(shutdown_rx);
+        }
+        if let Some(dispatcher) = &self.push_dispatcher {
+            sse_hub = sse_hub.with_push_dispatcher(dispatcher.clone());
+        }
+        let hub_sse = HubSseHub::new(
+            self.sse_replay_capacity,
+            self.sse_heartbeat_interval,
+            shutdown_rx.clone(),
+        )
+        .with_default_shutdown_tx(default_shutdown_tx.clone());
+        let multi_host = MultiHostState::new(
+            self.kernel.store().clone(),
+            self.authenticator.clone(),
+            hub_sse.clone(),
+            self.push_dispatcher,
+            shutdown_rx,
+            default_shutdown_tx,
+            self.ui_build_id,
+            self.releases_dir,
+        );
         let state = HostState {
             kernel: self.kernel,
             engine: self.engine,
@@ -184,10 +261,13 @@ impl GesangHostBuilder {
             command_policy: self.command_policy,
             personal_credential_claims: self.personal_credential_claims,
             sse_hub,
+            hub_sse,
             openapi: Arc::new(openapi::document()),
+            unified_push_policy: self.unified_push_policy,
         };
         Ok(GesangHost {
             state,
+            multi_host,
             max_body_bytes: self.max_body_bytes,
         })
     }
@@ -197,6 +277,7 @@ impl GesangHostBuilder {
 #[derive(Clone, Debug)]
 pub struct GesangHost {
     state: HostState,
+    multi_host: MultiHostState,
     max_body_bytes: NonZeroUsize,
 }
 
@@ -223,6 +304,12 @@ impl GesangHost {
         &self.state.sse_hub
     }
 
+    /// Returns the unified multi-host SSE hub used for `/v1/hub/events`.
+    #[must_use]
+    pub fn hub_sse(&self) -> &HubSseHub {
+        &self.state.hub_sse
+    }
+
     /// Builds a single Axum [`Router`] exposing all public HTTP, SSE, and OpenAPI routes.
     pub fn router(&self) -> Router {
         Router::new()
@@ -237,6 +324,14 @@ impl GesangHost {
                 "/v1/agents/{agent_id}/grant/{grant_id}",
                 delete(revoke_grant),
             )
+            .route(
+                "/v1/agents/{agent_id}/improvement-grant",
+                put(select_improvement_grant),
+            )
+            .route(
+                "/v1/agents/{agent_id}/improvement-grant/{grant_id}",
+                delete(revoke_improvement_grant),
+            )
             .route("/v1/agents/{agent_id}/commands", post(submit_command))
             .route("/v1/requests/{request_id}", get(get_receipt))
             .route("/v1/agents/{agent_id}/goals", get(list_goals))
@@ -244,6 +339,10 @@ impl GesangHost {
             .route(
                 "/v1/agents/{agent_id}/goals/{goal_id}/conversation",
                 get(get_conversation),
+            )
+            .route(
+                "/v1/agents/{agent_id}/conversations/{conversation_id}/entries",
+                get(list_entries),
             )
             .route(
                 "/v1/agents/{agent_id}/goals/{goal_id}/artifacts",
@@ -259,6 +358,12 @@ impl GesangHost {
                 "/v1/agents/{agent_id}/model-settings",
                 get(get_model_settings).put(update_model_settings),
             )
+            .route(
+                "/v1/agents/{agent_id}/mcp/{name}",
+                put(set_mcp_server).delete(delete_mcp_server),
+            )
+            .route("/v1/agents/{agent_id}/rsi/summary", get(rsi_summary))
+            .route("/v1/agents/{agent_id}/rsi/evolve", post(rsi_evolve))
             .route("/v1/agents/{agent_id}/rsi/standing", get(rsi_standing))
             .route("/v1/agents/{agent_id}/rsi/changes", get(rsi_changes))
             .route("/v1/agents/{agent_id}/rsi/held", get(rsi_held))
@@ -267,6 +372,10 @@ impl GesangHost {
                 get(rsi_corrections),
             )
             .route("/v1/agents/{agent_id}/rsi/undo", post(rsi_undo))
+            .route(
+                "/v1/agents/{agent_id}/rsi/changes/{id}/undo",
+                post(rsi_undo_by_id),
+            )
             .route(
                 "/v1/agents/{agent_id}/rsi/held/{id}/decide",
                 post(rsi_decide),
@@ -278,6 +387,12 @@ impl GesangHost {
             .route(
                 "/v1/agents/{agent_id}/rsi/settings",
                 get(get_rsi_settings).put(rsi_settings),
+            )
+            .route("/v1/devices", get(list_devices))
+            .route("/v1/devices/{device_id}", delete(revoke_device))
+            .route(
+                "/v1/devices/{device_id}/push",
+                put(register_device_push).delete(revoke_device_push),
             )
             .route(
                 "/v1/agents/{agent_id}/schedules",
@@ -299,7 +414,32 @@ impl GesangHost {
             .layer(DefaultBodyLimit::max(self.max_body_bytes.get()))
             .layer(middleware::map_response(no_store))
             .with_state(self.state.clone())
+            .merge(
+                self.multi_host
+                    .clone()
+                    .router()
+                    .layer(DefaultBodyLimit::max(self.max_body_bytes.get()))
+                    .layer(middleware::map_response(no_store)),
+            )
+            .layer(middleware::from_fn(global_cookie_csrf_guard))
     }
+}
+
+async fn global_cookie_csrf_guard(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && !request.headers().contains_key(header::AUTHORIZATION)
+        && crate::biometric_auth::extract_cookie_token(request.headers()).is_some()
+        && let Err(failure) =
+            crate::biometric_auth::check_csrf_for_cookie_request(request.headers())
+    {
+        return failure.into_response();
+    }
+    next.run(request).await
 }
 
 #[derive(Clone, Debug)]
@@ -313,7 +453,9 @@ struct HostState {
     command_policy: Option<Arc<dyn CommandGatewayPolicy>>,
     personal_credential_claims: Option<PersonalCredentialClaims>,
     sse_hub: SseHub,
+    hub_sse: HubSseHub,
     openapi: Arc<Value>,
+    unified_push_policy: UnifiedPushPolicy,
 }
 
 impl HostState {
@@ -403,7 +545,52 @@ async fn revoke_grant(
     state
         .kernel
         .store()
-        .revoke_grant(&caller.owner, agent_id, grant_id)
+        .revoke_grant_for(
+            &caller.owner,
+            agent_id,
+            grant_id,
+            gesang_api::GrantPurpose::Task,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn select_improvement_grant(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+    Json(selection): Json<GrantSelection>,
+) -> Result<Json<Grant>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    Ok(Json(
+        state
+            .kernel
+            .store()
+            .select_grant_for(
+                &caller.owner,
+                agent_id,
+                gesang_api::GrantPurpose::Improvement,
+                &selection,
+            )
+            .await?,
+    ))
+}
+
+async fn revoke_improvement_grant(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, grant_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    state
+        .kernel
+        .store()
+        .revoke_grant_for(
+            &caller.owner,
+            agent_id,
+            grant_id,
+            gesang_api::GrantPurpose::Improvement,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -485,19 +672,13 @@ async fn list_goals(
     Path(agent_id): Path<Uuid>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<GoalPage>, ApiFailure> {
-    let cursor = query
-        .cursor
-        .map(|cursor| serde_json::from_str::<serde_json::Map<String, Value>>(&cursor))
-        .transpose()
-        .map_err(|_| ApiFailure::invalid())?
-        .map(Value::Object);
     let runtime = state
         .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
         .await?;
     Ok(Json(
         state
             .engine
-            .goals(&runtime, query.limit, cursor)
+            .goals(&runtime, query.limit, query.cursor.as_deref())
             .await
             .map_err(|error| match error {
                 Error::InvalidCommand(_) => ApiFailure::invalid(),
@@ -579,6 +760,18 @@ struct EventsQuery {
     conversation_id: Option<u64>,
 }
 
+fn is_valid_last_event_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    raw.rsplit_once(':').is_some_and(|(boot_id, seq)| {
+        !boot_id.is_empty() && !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 async fn stream_events(
     State(state): State<HostState>,
     headers: HeaderMap,
@@ -591,10 +784,13 @@ async fn stream_events(
             value
                 .to_str()
                 .ok()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map(str::trim)
+                .filter(|raw| is_valid_last_event_id(raw))
+                .map(ToOwned::to_owned)
                 .ok_or_else(ApiFailure::invalid)
         })
         .transpose()?;
+    let caller = state.authenticate(&headers).await?;
     let runtime = if query.goal_id.is_some() || query.conversation_id.is_some() {
         Some(
             state
@@ -602,17 +798,18 @@ async fn stream_events(
                 .await?,
         )
     } else {
-        let caller = state.authenticate(&headers).await?;
         if !caller.scopes.allows(&observe_goal_scope(agent_id)) {
             return Err(ApiFailure::not_found());
         }
         state.kernel.store().agent(&caller.owner, agent_id).await?;
-        None
+        state.kernel.store().runtime(agent_id).await.ok()
     };
     let sse = state
         .sse_hub
         .stream(
             state.engine.clone(),
+            caller.owner,
+            caller.device_id,
             runtime,
             agent_id,
             last_event_id,
@@ -621,6 +818,190 @@ async fn stream_events(
         )
         .await?;
     Ok(sse.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntriesQuery {
+    limit: NonZeroU64,
+    cursor: Option<String>,
+    at_or_before: Option<u64>,
+}
+
+async fn list_entries(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, conversation_id)): Path<(Uuid, u64)>,
+    Query(query): Query<EntriesQuery>,
+) -> Result<Json<TranscriptPage>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(
+        state
+            .engine
+            .entries(
+                &runtime,
+                conversation_id,
+                query.limit,
+                query.cursor.as_deref(),
+                query.at_or_before,
+            )
+            .await?,
+    ))
+}
+
+async fn set_mcp_server(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, name)): Path<(Uuid, String)>,
+    Json(config): Json<McpServerConfig>,
+) -> Result<StatusCode, ApiFailure> {
+    if name.trim().is_empty() || config.url.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state
+        .engine
+        .set_mcp_server(&runtime, &name, &config)
+        .await
+        .map_err(|error| match error {
+            Error::InvalidCommand(_) => ApiFailure::invalid(),
+            _ => error.into(),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_mcp_server(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, name)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiFailure> {
+    if name.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state.engine.remove_mcp_server(&runtime, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rsi_summary(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<Json<RsiSummary>, ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, observe_goal_scope(agent_id), true)
+        .await?;
+    Ok(Json(state.engine.rsi_summary(&runtime).await?))
+}
+
+async fn rsi_evolve(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<RsiEvolveResult>), ApiFailure> {
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    let result = state.engine.trigger_rsi_evolve(&runtime).await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+async fn rsi_undo_by_id(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path((agent_id, id)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiFailure> {
+    if id.trim().is_empty() {
+        return Err(ApiFailure::invalid());
+    }
+    let runtime = state
+        .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
+        .await?;
+    state.engine.undo_loop_change(&runtime, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_devices(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DeviceSummary>>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    Ok(Json(
+        state
+            .kernel
+            .store()
+            .list_devices(Some(&caller.owner))
+            .await?,
+    ))
+}
+
+async fn revoke_device(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(device_id): Path<Uuid>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows_owner_write() {
+        return Err(ApiFailure::forbidden());
+    }
+    state
+        .kernel
+        .store()
+        .revoke_device(Some(&caller.owner), device_id)
+        .await?;
+    state.sse_hub.disconnect_device(device_id);
+    state.hub_sse.disconnect_device(device_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn register_device_push(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(device_id): Path<Uuid>,
+    Json(registration): Json<PushRegistration>,
+) -> Result<Json<DevicePushRegistration>, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows_owner_write() {
+        return Err(ApiFailure::forbidden());
+    }
+    if let gesang_api::PushTarget::UnifiedPush { endpoint } = &registration.target {
+        validate_unified_push_endpoint(endpoint, &state.unified_push_policy)
+            .map_err(|_| ApiFailure::invalid())?;
+    }
+    Ok(Json(
+        state
+            .kernel
+            .store()
+            .register_device_push(&caller.owner, device_id, &registration)
+            .await
+            .map_err(|error| match error {
+                Error::InvalidCommand(_) => ApiFailure::invalid(),
+                _ => error.into(),
+            })?,
+    ))
+}
+
+async fn revoke_device_push(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    Path(device_id): Path<Uuid>,
+) -> Result<StatusCode, ApiFailure> {
+    let caller = state.authenticate(&headers).await?;
+    if !caller.scopes.allows_owner_write() {
+        return Err(ApiFailure::forbidden());
+    }
+    state
+        .kernel
+        .store()
+        .revoke_device_push(&caller.owner, device_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_models(
@@ -784,26 +1165,6 @@ async fn rsi_answer_correction(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RsiSettingsPatchRequest {
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    weekly_budget_usd: Option<Option<f64>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    regular_model: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    strong_model: Option<Option<String>>,
-    hold_for_review: Option<bool>,
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(deserializer).map(Some)
-}
-
 async fn get_rsi_settings(
     State(state): State<HostState>,
     headers: HeaderMap,
@@ -819,19 +1180,19 @@ async fn rsi_settings(
     State(state): State<HostState>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
-    Json(request): Json<RsiSettingsPatchRequest>,
+    Json(patch): Json<LoopSettingsPatch>,
 ) -> Result<Json<LoopSettings>, ApiFailure> {
-    if let Some(Some(budget)) = request.weekly_budget_usd
+    if let Some(Some(budget)) = patch.weekly_budget_usd
         && (!budget.is_finite() || budget < 0.0)
     {
         return Err(ApiFailure::invalid());
     }
-    if let Some(Some(ref model)) = request.regular_model
+    if let Some(Some(ref model)) = patch.regular_model
         && model.trim().is_empty()
     {
         return Err(ApiFailure::invalid());
     }
-    if let Some(Some(ref model)) = request.strong_model
+    if let Some(Some(ref model)) = patch.strong_model
         && model.trim().is_empty()
     {
         return Err(ApiFailure::invalid());
@@ -839,12 +1200,6 @@ async fn rsi_settings(
     let runtime = state
         .runtime_for(&headers, agent_id, submit_command_scope(agent_id), false)
         .await?;
-    let patch = LoopSettingsPatch {
-        weekly_budget_usd: request.weekly_budget_usd,
-        regular_model: request.regular_model,
-        strong_model: request.strong_model,
-        hold_for_review: request.hold_for_review,
-    };
     Ok(Json(
         state.engine.set_loop_settings(&runtime, &patch).await?,
     ))

@@ -1,5 +1,5 @@
 import { GesangApiError, SseProtocolError } from "./errors.js";
-import type { AgentEvent, AgentEventKind } from "./types.js";
+import type { AgentEvent, AgentEventKind, HubSseEvent, HubSseEventKind } from "./types.js";
 
 export interface SseFrame {
   id: string | undefined;
@@ -16,6 +16,17 @@ export interface StreamEventsOptions {
   reconnectDelayMs?: number | undefined;
   maxReconnectAttempts?: number | undefined;
   onResyncRequired?: ((event: AgentEvent) => void | Promise<void>) | undefined;
+  onError?: ((error: unknown) => void) | undefined;
+}
+
+export interface StreamHubEventsOptions {
+  lastEventId?: string | undefined;
+  signal?: AbortSignal | undefined;
+  reconnect?: boolean | undefined;
+  reconnectDelayMs?: number | undefined;
+  maxReconnectAttempts?: number | undefined;
+  onOpen?: (() => void) | undefined;
+  onReset?: ((event: HubSseEvent) => void | Promise<void>) | undefined;
   onError?: ((error: unknown) => void) | undefined;
 }
 
@@ -168,6 +179,47 @@ export function decodeAgentEventFrame(frame: SseFrame): AgentEvent {
     ...(parsed as unknown as AgentEvent),
     id,
     kind,
+  };
+}
+
+const HUB_EVENT_KINDS = new Set<HubSseEventKind>([
+  "node.updated",
+  "session.updated",
+  "decision.created",
+  "decision.updated",
+  "command.updated",
+  "reset",
+]);
+
+export function decodeHubEventFrame(frame: SseFrame): HubSseEvent {
+  if (!frame.data) {
+    throw new SseProtocolError("Hub SSE frame missing data payload");
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(frame.data) as Record<string, unknown>;
+  } catch (err) {
+    throw new SseProtocolError(`Invalid Hub SSE JSON payload: ${(err as Error).message}`);
+  }
+  const eventName = frame.event === "reset" ? "reset" : undefined;
+  const rawKind =
+    eventName ?? (typeof parsed.kind === "string" ? parsed.kind : frame.event);
+  if (typeof rawKind !== "string" || !HUB_EVENT_KINDS.has(rawKind as HubSseEventKind)) {
+    throw new SseProtocolError(`Unsupported Hub SSE event kind: ${String(rawKind)}`);
+  }
+  const id =
+    rawKind === "reset"
+      ? ""
+      : typeof parsed.id === "string"
+        ? parsed.id
+        : (frame.id ?? "");
+  const nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId : null;
+  const data = rawKind === "reset" ? parsed : parsed.data;
+  return {
+    id,
+    kind: rawKind as HubSseEventKind,
+    nodeId,
+    data,
   };
 }
 

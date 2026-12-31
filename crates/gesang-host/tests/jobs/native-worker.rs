@@ -113,8 +113,8 @@ impl NativeWorker {
             lookups: Mutex::new(vec![]),
             forward: Some(Arc::new(HttpWorkerTransport::new(directory, control))),
         });
-        fixture.broker = Broker::new(
-            fixture.store.pool().clone(),
+        fixture.broker = Broker::with_ledger(
+            chopin_job_broker::LedgerStore::Sqlite(fixture.store.pool().clone()),
             Ledger::new(JobKey::new([31; 32])),
             fixture.authority.clone(),
             fixture.worker.clone(),

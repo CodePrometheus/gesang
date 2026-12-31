@@ -3,7 +3,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,10 +22,6 @@ use gesang_core::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 
 struct TriggerProvider {
@@ -219,57 +214,12 @@ async fn setup_sqlite() -> (Store, Owner, Uuid, gesang_api::Grant, std::path::Pa
     (store, owner, agent.id, grant, path)
 }
 
-async fn setup_postgres() -> (Store, Owner, Uuid, gesang_api::Grant) {
-    let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    bootstrap.close().await;
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
-    let owner = store
-        .bind_owner(&VerifiedIdentity {
-            issuer: "triggers-pg".into(),
-            subject: "owner-1".into(),
-        })
-        .await
-        .unwrap();
-    let agent = store
-        .ensure_agent(&owner, "execution-v1", "local")
-        .await
-        .unwrap();
-    let grant = store
-        .select_grant(
-            &owner,
-            agent.id,
-            &GrantSelection {
-                mode: PermissionMode::FullAccess,
-                scopes: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    (store, owner, agent.id, grant)
-}
-
 async fn backdate_schedule_sqlite(store: &Store, schedule_id: Uuid, next_fire_at: Timestamp) {
     let micros = i64::try_from(next_fire_at.as_nanosecond() / 1_000).unwrap();
     sqlx::query("UPDATE gesang_schedules SET next_fire_at=$1 WHERE id=$2")
         .bind(micros)
         .bind(schedule_id)
-        .execute(store.sqlite_pool().unwrap())
+        .execute(store.pool())
         .await
         .unwrap();
 }
@@ -279,7 +229,7 @@ async fn backdate_idle_sqlite(store: &Store, agent_id: Uuid, idle_since: Timesta
     sqlx::query("UPDATE gesang_agents SET idle_since=$1 WHERE id=$2")
         .bind(micros)
         .bind(agent_id)
-        .execute(store.sqlite_pool().unwrap())
+        .execute(store.pool())
         .await
         .unwrap();
 }
@@ -289,7 +239,7 @@ async fn backdate_wake_sqlite(store: &Store, agent_id: Uuid, due_at: Timestamp) 
     sqlx::query("UPDATE gesang_wakes SET due_at=$1 WHERE agent_id=$2")
         .bind(micros)
         .bind(agent_id)
-        .execute(store.sqlite_pool().unwrap())
+        .execute(store.pool())
         .await
         .unwrap();
 }
@@ -299,7 +249,6 @@ async fn run_schedule_and_webhook_scenario(
     owner: &Owner,
     agent_id: Uuid,
     grant: &gesang_api::Grant,
-    is_postgres: bool,
 ) {
     let provider = Arc::new(TriggerProvider::new());
     let engine = Arc::new(TriggerEngine::new());
@@ -336,17 +285,7 @@ async fn run_schedule_and_webhook_scenario(
 
     // Backdate schedule to simulate due time.
     let due_slot = Timestamp::now() - SignedDuration::from_secs(5);
-    if is_postgres {
-        let dt = jiff_sqlx::Timestamp::from(due_slot);
-        sqlx::query("UPDATE gesang_schedules SET next_fire_at=$1 WHERE id=$2")
-            .bind(dt)
-            .bind(schedule.id)
-            .execute(store.pool())
-            .await
-            .unwrap();
-    } else {
-        backdate_schedule_sqlite(store, schedule.id, due_slot).await;
-    }
+    backdate_schedule_sqlite(store, schedule.id, due_slot).await;
 
     assert!(kernel.fire_due_schedule_one().await.unwrap());
     // Immediately calling again must not double-fire.
@@ -492,12 +431,7 @@ async fn run_schedule_and_webhook_scenario(
     assert!(!kernel.dispatch_one().await.unwrap());
 }
 
-async fn run_idle_reclaim_and_wake_scenario(
-    store: &Store,
-    owner: &Owner,
-    agent_id: Uuid,
-    is_postgres: bool,
-) {
+async fn run_idle_reclaim_and_wake_scenario(store: &Store, owner: &Owner, agent_id: Uuid) {
     let provider = Arc::new(TriggerProvider::new());
     let engine = Arc::new(TriggerEngine::new());
     let kernel = Kernel::new(
@@ -548,32 +482,14 @@ async fn run_idle_reclaim_and_wake_scenario(
         .unwrap();
     // Settle the prior active heartbeat wake so only the future deadline remains.
     let heartbeat_due = Timestamp::now() - SignedDuration::from_secs(1);
-    if is_postgres {
-        sqlx::query("UPDATE gesang_wakes SET due_at=$1 WHERE agent_id=$2")
-            .bind(jiff_sqlx::Timestamp::from(heartbeat_due))
-            .bind(agent_id)
-            .execute(store.pool())
-            .await
-            .unwrap();
-    } else {
-        backdate_wake_sqlite(store, agent_id, heartbeat_due).await;
-    }
+    backdate_wake_sqlite(store, agent_id, heartbeat_due).await;
     assert!(kernel.wake_one().await.unwrap());
     // Not enough idle time elapsed yet.
     assert!(!kernel.reclaim_idle_one().await.unwrap());
 
     // Simulate 60s of continuous idleness.
     let past_idle = Timestamp::now() - SignedDuration::from_secs(60);
-    if is_postgres {
-        sqlx::query("UPDATE gesang_agents SET idle_since=$1 WHERE id=$2")
-            .bind(jiff_sqlx::Timestamp::from(past_idle))
-            .bind(agent_id)
-            .execute(store.pool())
-            .await
-            .unwrap();
-    } else {
-        backdate_idle_sqlite(store, agent_id, past_idle).await;
-    }
+    backdate_idle_sqlite(store, agent_id, past_idle).await;
 
     // Hard invariant: Activity::Unknown MUST NEVER be reclaimed.
     provider.set_observation(InstanceObservation::Live(Activity::Unknown));
@@ -602,16 +518,7 @@ async fn run_idle_reclaim_and_wake_scenario(
 
     // When the persisted future wake becomes due, wake_one automatically boots a new runtime!
     let past_due = Timestamp::now() - SignedDuration::from_secs(1);
-    if is_postgres {
-        sqlx::query("UPDATE gesang_wakes SET due_at=$1 WHERE agent_id=$2")
-            .bind(jiff_sqlx::Timestamp::from(past_due))
-            .bind(agent_id)
-            .execute(store.pool())
-            .await
-            .unwrap();
-    } else {
-        backdate_wake_sqlite(store, agent_id, past_due).await;
-    }
+    backdate_wake_sqlite(store, agent_id, past_due).await;
 
     assert!(kernel.wake_one().await.unwrap());
     assert_eq!(provider.allocate_calls.load(Ordering::SeqCst), 2);
@@ -620,28 +527,12 @@ async fn run_idle_reclaim_and_wake_scenario(
 
 #[tokio::test]
 async fn sqlite_schedules_and_webhooks_work_end_to_end() {
-    let (store, owner, agent_id, grant, path) = setup_sqlite().await;
-    run_schedule_and_webhook_scenario(&store, &owner, agent_id, &grant, false).await;
-    let _ = std::fs::remove_file(path);
+    let (store, owner, agent_id, grant, _path) = setup_sqlite().await;
+    run_schedule_and_webhook_scenario(&store, &owner, agent_id, &grant).await;
 }
 
 #[tokio::test]
 async fn sqlite_idle_reclaim_and_rewake_respect_unknown_invariant() {
-    let (store, owner, agent_id, _grant, path) = setup_sqlite().await;
-    run_idle_reclaim_and_wake_scenario(&store, &owner, agent_id, false).await;
-    let _ = std::fs::remove_file(path);
-}
-
-#[tokio::test]
-#[ignore = "requires GESANG_TEST_DATABASE_URL"]
-async fn postgres_schedules_and_webhooks_work_end_to_end() {
-    let (store, owner, agent_id, grant) = setup_postgres().await;
-    run_schedule_and_webhook_scenario(&store, &owner, agent_id, &grant, true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires GESANG_TEST_DATABASE_URL"]
-async fn postgres_idle_reclaim_and_rewake_respect_unknown_invariant() {
-    let (store, owner, agent_id, _grant) = setup_postgres().await;
-    run_idle_reclaim_and_wake_scenario(&store, &owner, agent_id, true).await;
+    let (store, owner, agent_id, _grant, _path) = setup_sqlite().await;
+    run_idle_reclaim_and_wake_scenario(&store, &owner, agent_id).await;
 }

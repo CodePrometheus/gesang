@@ -1,18 +1,28 @@
 import { ArtifactIntegrityError, GesangApiError } from "./errors.js";
 import {
   decodeAgentEventFrame,
+  decodeHubEventFrame,
   isNonRetryableSseError,
   parseSseFrames,
   sleepWithSignal,
   type StreamEventsOptions,
+  type StreamHubEventsOptions,
 } from "./sse.js";
 import type {
   AgentEvent,
+  AndroidKeySummary,
   ApiProblem,
+  AuthStatusResponse,
   CommandReceipt,
   CommandSubmission,
   ConversationState,
   CorrectionKind,
+  CreateNodeEnrollmentRequest,
+  DecisionCardView,
+  DecisionResolveOutcome,
+  DecisionStatus,
+  DistillMemoriesRequest,
+  DistillMemoriesResponse,
   GoalArtifactsResponse,
   GoalCommand,
   GoalPage,
@@ -20,18 +30,51 @@ import type {
   Grant,
   GrantSelection,
   HeldChange,
+  HubSseEvent,
+  HubVersionResponse,
+  AutonomyJobRecord,
+  DispatchIdeaBatchResponse,
+  QuickIdeaRecord,
+  LineageDocRecord,
+  LineageDriftReport,
+  LineageRevisionDiff,
+  LineageSectionRead,
+  LineageTocResponse,
+  PatchLineageSectionRequest,
+  PatchLineageSectionResponse,
   LoopChange,
   LoopSettings,
   LoopSettingsPatch,
   LoopStanding,
+  MemoryCategory,
+  MemoryRecord,
+  MemorySearchHit,
+  MemorySnapshotResponse,
+  MemoryStatus,
   ModelChoices,
   ModelSettingsSnapshot,
   ModelSettingsUpdate,
+  NodeCommandAccepted,
+  NodeEnrollmentResponse,
+  NodeRecord,
+  NodeUpgradeDispatchResponse,
+  PasskeySummary,
+  ProposeLineageFreezeResponse,
+  ProposeMemoryRequest,
+  ProposeMemoryResponse,
   PublishedArtifact,
+  ReleaseManifest,
+  RemoteSessionMessageView,
+  RemoteSessionStatus,
+  RemoteSessionView,
+  ResolveDecisionRequest,
   Schedule,
   ScheduleDefinition,
   ServerConfiguration,
   SessionSnapshot,
+  SpawnRemoteSessionRequest,
+  StepUpReceiptResponse,
+  UpsertLineageDocRequest,
   WebhookTrigger,
   WebhookTriggerDefinition,
 } from "./types.js";
@@ -43,6 +86,7 @@ export interface GesangClientOptions {
   token?: TokenProvider | undefined;
   fetch?: typeof globalThis.fetch | undefined;
   headers?: Record<string, string> | undefined;
+  onStepUpRequired?: ((actionScope: string) => Promise<string>) | undefined;
 }
 
 export interface ListGoalsOptions {
@@ -72,12 +116,14 @@ export class GesangClient {
   private readonly tokenProvider: TokenProvider | undefined;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly onStepUpRequired: ((actionScope: string) => Promise<string>) | undefined;
 
   constructor(options: GesangClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.tokenProvider = options.token;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.defaultHeaders = { ...(options.headers ?? {}) };
+    this.onStepUpRequired = options.onStepUpRequired;
   }
 
   async configuration(signal?: AbortSignal): Promise<ServerConfiguration> {
@@ -476,6 +522,607 @@ export class GesangClient {
     );
   }
 
+  // --- Multi-Host Nodes & Remote Sessions ---
+
+  async listNodes(signal?: AbortSignal): Promise<NodeRecord[]> {
+    return this.requestJson<NodeRecord[]>("GET", "/v1/nodes", { signal });
+  }
+
+  async createNodeEnrollment(
+    input: CreateNodeEnrollmentRequest,
+    signal?: AbortSignal,
+  ): Promise<NodeEnrollmentResponse> {
+    return this.requestJson<NodeEnrollmentResponse>("POST", "/v1/nodes/enrollments", {
+      body: input,
+      signal,
+    });
+  }
+
+  async revokeNode(nodeId: string, signal?: AbortSignal): Promise<void> {
+    await this.requestEmpty("DELETE", `/v1/nodes/${encodeURIComponent(nodeId)}`, { signal });
+  }
+
+  async listRemoteSessions(
+    filters?: { nodeId?: string; tag?: string; status?: RemoteSessionStatus },
+    signal?: AbortSignal,
+  ): Promise<RemoteSessionView[]> {
+    const params = new URLSearchParams();
+    if (filters?.nodeId) params.set("nodeId", filters.nodeId);
+    if (filters?.tag) params.set("tag", filters.tag);
+    if (filters?.status) params.set("status", filters.status);
+    const qs = params.toString();
+    return this.requestJson<RemoteSessionView[]>(
+      "GET",
+      `/v1/nodes/sessions${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  }
+
+  async fetchRemoteMessages(
+    nodeId: string,
+    sessionId: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<RemoteSessionMessageView[]> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson<RemoteSessionMessageView[]>(
+      "GET",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/sessions/${encodeURIComponent(sessionId)}/messages${qs}`,
+      { signal },
+    );
+  }
+
+  async sendRemoteMessage(
+    nodeId: string,
+    sessionId: string,
+    text: string,
+    requestId?: string,
+    signal?: AbortSignal,
+  ): Promise<NodeCommandAccepted> {
+    const stableRequestId = requestId ?? globalThis.crypto.randomUUID();
+    return this.requestJson<NodeCommandAccepted>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
+      { body: { requestId: stableRequestId, text }, signal },
+    );
+  }
+
+  async spawnRemoteSession(
+    nodeId: string,
+    input: Omit<SpawnRemoteSessionRequest, "requestId"> & { requestId?: string },
+    signal?: AbortSignal,
+  ): Promise<NodeCommandAccepted> {
+    const stableRequestId = input.requestId ?? globalThis.crypto.randomUUID();
+    return this.requestJson<NodeCommandAccepted>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/sessions`,
+      { body: { ...input, requestId: stableRequestId }, signal },
+    );
+  }
+
+  // --- Unified Decisions ---
+
+  async listDecisions(
+    filters?: { status?: DecisionStatus; nodeId?: string },
+    signal?: AbortSignal,
+  ): Promise<DecisionCardView[]> {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set("status", filters.status);
+    if (filters?.nodeId) params.set("nodeId", filters.nodeId);
+    const qs = params.toString();
+    return this.requestJson<DecisionCardView[]>(
+      "GET",
+      `/v1/decisions${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  }
+
+  async resolveDecision(
+    decisionId: string,
+    input: Omit<ResolveDecisionRequest, "requestId"> & { requestId?: string },
+    signal?: AbortSignal,
+  ): Promise<DecisionResolveOutcome> {
+    const stableRequestId = input.requestId ?? globalThis.crypto.randomUUID();
+    const response = await this.rawRequest(
+      "POST",
+      `/v1/decisions/${encodeURIComponent(decisionId)}/resolve`,
+      { body: { ...input, requestId: stableRequestId }, signal },
+    );
+    if (response.status === 200) {
+      const card = (await response.json()) as DecisionCardView;
+      return { kind: "settled", card };
+    }
+    const accepted = (await response.json()) as NodeCommandAccepted;
+    return { kind: "dispatched", accepted };
+  }
+
+  // --- Hub SSE Stream ---
+
+  async *streamHubEvents(options: StreamHubEventsOptions = {}): AsyncGenerator<HubSseEvent> {
+    const reconnect = options.reconnect ?? true;
+    const baseDelay = options.reconnectDelayMs ?? 1000;
+    const maxAttempts = options.maxReconnectAttempts ?? Infinity;
+    let cursor: string | undefined = options.lastEventId;
+    let attempts = 0;
+
+    while (!options.signal?.aborted) {
+      const headers: Record<string, string> = { Accept: "text/event-stream" };
+      if (cursor !== undefined && cursor.length > 0) {
+        headers["Last-Event-ID"] = cursor;
+      }
+
+      let response: Response;
+      try {
+        response = await this.rawRequest("GET", "/v1/hub/events", {
+          headers,
+          signal: options.signal,
+        });
+      } catch (err) {
+        if (options.signal?.aborted) {
+          return;
+        }
+        options.onError?.(err);
+        if (!reconnect || isNonRetryableSseError(err) || attempts >= maxAttempts) {
+          throw err;
+        }
+        attempts++;
+        const delay = Math.min(baseDelay * 2 ** (attempts - 1), 15_000);
+        await sleepWithSignal(delay, options.signal);
+        continue;
+      }
+
+      if (!response.body) {
+        if (!reconnect || attempts >= maxAttempts) {
+          return;
+        }
+        attempts++;
+        await sleepWithSignal(baseDelay, options.signal);
+        continue;
+      }
+
+      attempts = 0;
+      options.onOpen?.();
+      try {
+        for await (const frame of parseSseFrames(response.body, options.signal)) {
+          if (options.signal?.aborted) {
+            return;
+          }
+          const event = decodeHubEventFrame(frame);
+          if (event.kind === "reset") {
+            cursor = undefined;
+            await options.onReset?.(event);
+            yield event;
+            continue;
+          }
+          if (event.id) {
+            cursor = event.id;
+          }
+          yield event;
+        }
+      } catch (err) {
+        if (options.signal?.aborted) {
+          return;
+        }
+        options.onError?.(err);
+        if (!reconnect || attempts >= maxAttempts) {
+          throw err;
+        }
+      }
+
+      if (!reconnect || options.signal?.aborted || attempts >= maxAttempts) {
+        return;
+      }
+      attempts++;
+      const delay = Math.min(baseDelay * 2 ** (attempts - 1), 15_000);
+      await sleepWithSignal(delay, options.signal);
+    }
+  }
+
+  // --- Global Memory Hub ---
+
+  async listMemories(
+    filters?: { status?: MemoryStatus; category?: MemoryCategory },
+    signal?: AbortSignal,
+  ): Promise<MemoryRecord[]> {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set("status", filters.status);
+    if (filters?.category) params.set("category", filters.category);
+    const qs = params.toString();
+    return this.requestJson<MemoryRecord[]>("GET", `/v1/memory${qs ? `?${qs}` : ""}`, { signal });
+  }
+
+  async searchMemories(
+    q: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<MemorySearchHit[]> {
+    const params = new URLSearchParams({ q });
+    if (limit !== undefined) params.set("limit", String(limit));
+    return this.requestJson<MemorySearchHit[]>(
+      "GET",
+      `/v1/memory/search?${params.toString()}`,
+      { signal },
+    );
+  }
+
+  async memorySnapshot(
+    options?: { mode?: "full" | "compact"; maxTokens?: number; maxChars?: number },
+    signal?: AbortSignal,
+  ): Promise<MemorySnapshotResponse> {
+    const params = new URLSearchParams();
+    if (options?.mode) params.set("mode", options.mode);
+    if (options?.maxTokens !== undefined) params.set("maxTokens", String(options.maxTokens));
+    if (options?.maxChars !== undefined) params.set("maxChars", String(options.maxChars));
+    const qs = params.toString();
+    return this.requestJson<MemorySnapshotResponse>(
+      "GET",
+      `/v1/memory/snapshot${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  }
+
+  async proposeMemory(
+    input: ProposeMemoryRequest,
+    signal?: AbortSignal,
+  ): Promise<ProposeMemoryResponse> {
+    return this.requestJson<ProposeMemoryResponse>("POST", "/v1/memory/propose", {
+      body: input,
+      signal,
+    });
+  }
+
+  async revokeMemory(memoryId: string, signal?: AbortSignal): Promise<MemoryRecord> {
+    return this.requestJson<MemoryRecord>(
+      "POST",
+      `/v1/memory/${encodeURIComponent(memoryId)}/revoke`,
+      { signal },
+    );
+  }
+
+  async distillMemories(
+    input?: DistillMemoriesRequest,
+    signal?: AbortSignal,
+  ): Promise<DistillMemoriesResponse> {
+    return this.requestJson<DistillMemoriesResponse>("POST", "/v1/memory/distill", {
+      body: input ?? {},
+      signal,
+    });
+  }
+
+  // --- Document Lineage DAG ---
+
+  async listLineageDocs(signal?: AbortSignal): Promise<LineageDocRecord[]> {
+    return this.requestJson<LineageDocRecord[]>("GET", "/v1/lineage", { signal });
+  }
+
+  async getLineageDoc(docId: string, signal?: AbortSignal): Promise<LineageDocRecord> {
+    return this.requestJson<LineageDocRecord>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}`,
+      { signal },
+    );
+  }
+
+  async checkLineageDrift(docId: string, signal?: AbortSignal): Promise<LineageDriftReport> {
+    return this.requestJson<LineageDriftReport>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/drift`,
+      { signal },
+    );
+  }
+
+  async upsertLineageDoc(
+    input: UpsertLineageDocRequest,
+    signal?: AbortSignal,
+  ): Promise<LineageDocRecord> {
+    return this.requestJson<LineageDocRecord>("POST", "/v1/lineage", {
+      body: input,
+      signal,
+    });
+  }
+
+  async syncLineageParent(
+    docId: string,
+    expectedRevision: number,
+    signal?: AbortSignal,
+  ): Promise<LineageDocRecord> {
+    return this.requestJson<LineageDocRecord>(
+      "POST",
+      `/v1/lineage/${encodeURIComponent(docId)}/sync-parent`,
+      { body: { expectedRevision }, signal },
+    );
+  }
+
+  async proposeLineageFreeze(
+    docId: string,
+    signal?: AbortSignal,
+  ): Promise<ProposeLineageFreezeResponse> {
+    return this.requestJson<ProposeLineageFreezeResponse>(
+      "POST",
+      `/v1/lineage/${encodeURIComponent(docId)}/propose-freeze`,
+      { signal },
+    );
+  }
+
+  async lineageToc(
+    docId: string,
+    revision?: number,
+    signal?: AbortSignal,
+  ): Promise<LineageTocResponse> {
+    const query = revision !== undefined ? `?revision=${encodeURIComponent(String(revision))}` : "";
+    return this.requestJson<LineageTocResponse>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/toc${query}`,
+      { signal },
+    );
+  }
+
+  async lineageReadSection(
+    docId: string,
+    sectionSlug: string,
+    options?: { includeChildren?: boolean; revision?: number },
+    signal?: AbortSignal,
+  ): Promise<LineageSectionRead> {
+    const params = new URLSearchParams();
+    if (options?.includeChildren !== undefined) {
+      params.set("includeChildren", String(options.includeChildren));
+    }
+    if (options?.revision !== undefined) {
+      params.set("revision", String(options.revision));
+    }
+    const qs = params.toString();
+    return this.requestJson<LineageSectionRead>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/sections/${encodeURIComponent(sectionSlug)}${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  }
+
+  async lineageDiff(
+    docId: string,
+    fromRevision: number,
+    options?: { toRevision?: number; acknowledge?: boolean },
+    signal?: AbortSignal,
+  ): Promise<LineageRevisionDiff> {
+    const params = new URLSearchParams();
+    params.set("fromRevision", String(fromRevision));
+    if (options?.toRevision !== undefined) {
+      params.set("toRevision", String(options.toRevision));
+    }
+    if (options?.acknowledge !== undefined) {
+      params.set("acknowledge", String(options.acknowledge));
+    }
+    return this.requestJson<LineageRevisionDiff>(
+      "GET",
+      `/v1/lineage/${encodeURIComponent(docId)}/diff?${params.toString()}`,
+      { signal },
+    );
+  }
+
+  async patchLineageSection(
+    docId: string,
+    sectionSlug: string,
+    req: PatchLineageSectionRequest,
+    signal?: AbortSignal,
+  ): Promise<PatchLineageSectionResponse> {
+    return this.requestJson<PatchLineageSectionResponse>(
+      "PATCH",
+      `/v1/lineage/${encodeURIComponent(docId)}/sections/${encodeURIComponent(sectionSlug)}`,
+      { body: req, signal },
+    );
+  }
+
+  async triggerReviewCouncil(
+    docId: string,
+    signal?: AbortSignal,
+  ): Promise<AutonomyJobRecord> {
+    return this.requestJson<AutonomyJobRecord>(
+      "POST",
+      `/v1/lineage/${encodeURIComponent(docId)}/review-council`,
+      { signal },
+    );
+  }
+
+  async triggerTranscriptDistill(signal?: AbortSignal): Promise<AutonomyJobRecord> {
+    return this.requestJson<AutonomyJobRecord>(
+      "POST",
+      "/v1/memory/distill-transcripts",
+      { signal },
+    );
+  }
+
+  async listQuickIdeas(signal?: AbortSignal): Promise<QuickIdeaRecord[]> {
+    return this.requestJson<QuickIdeaRecord[]>("GET", "/v1/ideas", { signal });
+  }
+
+  async createQuickIdea(
+    rawText: string,
+    options?: { repoHint?: string; preferredNodeId?: string },
+    signal?: AbortSignal,
+  ): Promise<QuickIdeaRecord> {
+    return this.requestJson<QuickIdeaRecord>("POST", "/v1/ideas", {
+      body: {
+        rawText,
+        repoHint: options?.repoHint,
+        preferredNodeId: options?.preferredNodeId,
+      },
+      signal,
+    });
+  }
+
+  async dispatchIdeaBatch(
+    options?: { repoHint?: string; ideaIds?: string[]; maxBatchSize?: number },
+    signal?: AbortSignal,
+  ): Promise<DispatchIdeaBatchResponse> {
+    return this.requestJson<DispatchIdeaBatchResponse>("POST", "/v1/ideas/dispatch-batch", {
+      body: {
+        repoHint: options?.repoHint,
+        ideaIds: options?.ideaIds ?? [],
+        maxBatchSize: options?.maxBatchSize ?? 5,
+      },
+      signal,
+    });
+  }
+
+  async getHubVersion(signal?: AbortSignal): Promise<HubVersionResponse> {
+    return this.requestJson<HubVersionResponse>("GET", "/v1/version", { signal });
+  }
+
+  async getReleaseManifest(signal?: AbortSignal): Promise<ReleaseManifest> {
+    return this.requestJson<ReleaseManifest>("GET", "/v1/releases/manifest", { signal });
+  }
+
+  async upgradeNode(
+    nodeId: string,
+    targetVersion?: string,
+    signal?: AbortSignal,
+  ): Promise<NodeUpgradeDispatchResponse> {
+    const body = targetVersion ? { targetVersion } : {};
+    return this.requestJson<NodeUpgradeDispatchResponse>(
+      "POST",
+      `/v1/nodes/${encodeURIComponent(nodeId)}/upgrade`,
+      { body, signal },
+    );
+  }
+
+  async upgradeAllNodes(
+    targetVersion?: string,
+    signal?: AbortSignal,
+  ): Promise<NodeUpgradeDispatchResponse> {
+    const body = targetVersion ? { targetVersion } : {};
+    return this.requestJson<NodeUpgradeDispatchResponse>("POST", "/v1/nodes/upgrade-all", {
+      body,
+      signal,
+    });
+  }
+
+  async getAuthStatus(signal?: AbortSignal): Promise<AuthStatusResponse> {
+    return this.requestJson<AuthStatusResponse>("GET", "/v1/auth/status", { signal });
+  }
+
+  async loginWithPassword(
+    password: string,
+    options?: { issueBearer?: boolean; deviceName?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; ownerId: string; accessToken?: string }> {
+    return this.requestJson<{ ok: boolean; ownerId: string; accessToken?: string }>(
+      "POST",
+      "/v1/auth/password",
+      {
+        authenticated: false,
+        body: {
+          password,
+          issueBearer: options?.issueBearer ?? false,
+          deviceName: options?.deviceName,
+        },
+        signal,
+      },
+    );
+  }
+
+  async logoutSession(signal?: AbortSignal): Promise<void> {
+    await this.requestEmpty("POST", "/v1/auth/logout", { signal });
+  }
+
+  async changePassword(
+    newPassword: string,
+    options?: { currentPassword?: string; stepUpReceipt?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    const headers: Record<string, string> = {};
+    if (options?.stepUpReceipt) headers["X-Gesang-Step-Up"] = options.stepUpReceipt;
+    return this.requestJson<{ ok: boolean }>("POST", "/v1/auth/change-password", {
+      body: {
+        currentPassword: options?.currentPassword,
+        newPassword,
+      },
+      headers,
+      signal,
+    });
+  }
+
+  async listPasskeys(signal?: AbortSignal): Promise<PasskeySummary[]> {
+    return this.requestJson<PasskeySummary[]>("GET", "/v1/auth/passkeys", { signal });
+  }
+
+  async listAndroidKeys(signal?: AbortSignal): Promise<AndroidKeySummary[]> {
+    return this.requestJson<AndroidKeySummary[]>("GET", "/v1/auth/android-keys", { signal });
+  }
+
+  async deletePasskey(
+    credentialId: string,
+    stepUpReceipt?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const headers: Record<string, string> = {};
+    if (stepUpReceipt) headers["X-Gesang-Step-Up"] = stepUpReceipt;
+    await this.requestEmpty(
+      "DELETE",
+      `/v1/auth/passkeys/${encodeURIComponent(credentialId)}`,
+      { headers, signal },
+    );
+  }
+
+  async passkeyRegisterOptions(
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/register/options", { signal });
+  }
+
+  async passkeyRegisterVerify(
+    challengeId: string,
+    credential: unknown,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; credentialId: string; name: string }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/register/verify", {
+      body: { challengeId, credential, name },
+      signal,
+    });
+  }
+
+  async passkeyLoginOptions(
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/login/options", {
+      authenticated: false,
+      signal,
+    });
+  }
+
+  async passkeyLoginVerify(
+    challengeId: string,
+    credential: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; ownerId: string }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/login/verify", {
+      authenticated: false,
+      body: { challengeId, credential },
+      signal,
+    });
+  }
+
+  async passkeyReauthOptions(
+    actionScope: string,
+    signal?: AbortSignal,
+  ): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.requestJson("POST", "/v1/auth/passkeys/reauth/options", {
+      body: { actionScope },
+      signal,
+    });
+  }
+
+  async passkeyReauthVerify(
+    challengeId: string,
+    credential: unknown,
+    signal?: AbortSignal,
+  ): Promise<StepUpReceiptResponse> {
+    return this.requestJson("POST", "/v1/auth/passkeys/reauth/verify", {
+      body: { challengeId, credential },
+      signal,
+    });
+  }
+
   private async requestJson<T>(
     method: string,
     path: string,
@@ -525,7 +1172,7 @@ export class GesangClient {
         typeof this.tokenProvider === "function"
           ? await this.tokenProvider()
           : this.tokenProvider;
-      if (token) {
+      if (token && token.trim().length > 0 && token !== "cookie-session") {
         headers.set("Authorization", `Bearer ${token}`);
       }
     }
@@ -534,11 +1181,34 @@ export class GesangClient {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(options.body);
     }
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, credentials: "include" };
     if (body !== undefined) init.body = body;
     if (options.signal !== undefined) init.signal = options.signal;
 
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+    if (
+      response.status === 428 &&
+      this.onStepUpRequired &&
+      !headers.has("X-Gesang-Step-Up")
+    ) {
+      const cloned = response.clone();
+      const bodyJson = (await cloned.json().catch(() => null)) as {
+        code?: string;
+        actionScope?: string;
+      } | null;
+      if (bodyJson?.code === "step_up_required" && typeof bodyJson.actionScope === "string") {
+        const receipt = await this.onStepUpRequired(bodyJson.actionScope);
+        headers.set("X-Gesang-Step-Up", receipt);
+        const retryInit: RequestInit = { method, headers, credentials: "include" };
+        if (body !== undefined) retryInit.body = body;
+        if (options.signal !== undefined) retryInit.signal = options.signal;
+        const retryResp = await this.fetchImpl(`${this.baseUrl}${path}`, retryInit);
+        if (!retryResp.ok) {
+          throw await buildApiError(retryResp);
+        }
+        return retryResp;
+      }
+    }
     if (!response.ok) {
       throw await buildApiError(response);
     }

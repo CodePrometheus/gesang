@@ -2,13 +2,13 @@
 
 use std::{net::Ipv4Addr, path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
 
-use chopin_protocol::ChordClient;
 use gesang_core::{
     Activity, InstanceIntent, InstanceObservation, InstanceProvider, Kernel, PreparationProgress,
     RuntimeClaim, RuntimePolicy,
 };
 use gesang_host::{
     ControlKey, ControlPlane, EngineAdapter, EngineConnectionPolicy, EngineConnector,
+    EngineEndpoint,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -46,13 +46,12 @@ impl Provisioned {
 
 #[async_trait]
 impl EngineConnector for Provisioned {
-    async fn connect(&self, runtime: &Runtime) -> gesang_core::Result<ChordClient> {
+    async fn connect(&self, runtime: &Runtime) -> gesang_core::Result<EngineEndpoint> {
         let port = self.port(runtime)?.ok_or(Error::RuntimeNotReady)?;
-        ChordClient::connect(&format!("ws://127.0.0.1:{port}/"), &self.launch)
-            .await
-            .map_err(|_| {
-                Error::Uncertain("could not authenticate the test execution service".into())
-            })
+        Ok(EngineEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            launch_token: zeroize::Zeroizing::new(self.launch.clone()),
+        })
     }
 }
 

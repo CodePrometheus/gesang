@@ -3,7 +3,6 @@
 
 use std::{
     num::NonZeroUsize,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,10 +25,6 @@ use gesang_core::{
 use gesang_host::{ControlKey, ControlPlane, ControlPolicy, ExecutionAction};
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -73,25 +68,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let dir = std::env::temp_dir().join(format!("gesang-init-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([42; 32]));
-        store.migrate().await.unwrap();
         let owner = store
             .bind_owner(&VerifiedIdentity {
                 issuer: "initialization".into(),
@@ -609,11 +590,15 @@ async fn http_completion_reconciles_the_original_receipt_without_readmitting_cre
         )
         .await
         .unwrap();
-    sqlx::query("UPDATE gesang_agents SET lease_until=clock_timestamp() WHERE id=$1")
-        .bind(f.agent_id)
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) \
+         WHERE id=$1",
+    )
+    .bind(f.agent_id)
+    .execute(f.store.pool())
+    .await
+    .unwrap();
     let another = f.allocate(InstancePurpose::Execution).await;
     assert_eq!(
         f.post(another.runtime.as_ref().unwrap(), operation, "key", None)

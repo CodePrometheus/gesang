@@ -1,0 +1,39 @@
+[package]
+name = "gesang-node"
+description = "Outbound multi-host node connector with macOS Orca and Linux Claude Code adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gesang-node"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+gesang-api = { path = "../gesang-api" }
+getrandom.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "fs"] }
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+base64.workspace = true
+gesang-core = { path = "../gesang-core" }
+gesang-host = { path = "../gesang-host" }
+
+[lints]
+workspace = true

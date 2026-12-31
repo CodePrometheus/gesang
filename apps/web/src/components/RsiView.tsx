@@ -65,10 +65,10 @@ export function RsiView({
 
   return (
     <div className="main-scroll">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+      <div className="row-between">
         <div>
-          <h2 style={{ fontSize: "18px" }}>Recursive self-improvement</h2>
-          <p className="muted" style={{ fontSize: "13px" }}>
+          <h2 className="view-heading">Recursive self-improvement</h2>
+          <p className="muted text-sm">
             Inspect adopted layer changes, approve held proposals, and manage weekly budget policy.
           </p>
         </div>
@@ -117,7 +117,7 @@ export function RsiView({
 
       <section className="panel" aria-labelledby="rsi-settings-heading">
         <div className="panel-header">
-          <h3 id="rsi-settings-heading" style={{ fontSize: "15px" }}>
+          <h3 id="rsi-settings-heading" className="panel-heading">
             Budget &amp; review policy
           </h3>
         </div>
@@ -129,14 +129,13 @@ export function RsiView({
               type="number"
               min={0}
               step="0.5"
-              className="input num"
-              style={{ textAlign: "left" }}
+              className="input num text-left"
               value={budgetInput}
               onChange={(e) => setBudgetInput(e.target.value)}
             />
           </div>
           <div className="field">
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+            <label className="inline-check">
               <input
                 type="checkbox"
                 checked={holdForReview}
@@ -156,14 +155,14 @@ export function RsiView({
       {held.length > 0 && (
         <section className="panel" aria-labelledby="rsi-held-heading">
           <div className="panel-header">
-            <h3 id="rsi-held-heading" style={{ fontSize: "15px" }}>
+            <h3 id="rsi-held-heading" className="panel-heading">
               Held proposals awaiting approval
             </h3>
-            <span className="muted num" style={{ fontSize: "12px" }}>
+            <span className="muted num text-xs">
               {held.length}
             </span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          <div className="col-stack">
             {held.map((h) => (
               <div key={h.id} className="entry-card">
                 <div className="entry-header">
@@ -173,11 +172,11 @@ export function RsiView({
                   </span>
                   <span className="mono">{h.id}</span>
                 </div>
-                <div style={{ fontWeight: 500, fontSize: "13px" }}>{h.text}</div>
-                <div className="muted" style={{ fontSize: "12px" }}>
+                <div className="font-medium text-sm">{h.text}</div>
+                <div className="muted text-xs">
                   Failure: {h.failure} · Prediction: {h.prediction}
                 </div>
-                <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
+                <div className="row-actions-mt">
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
@@ -202,24 +201,24 @@ export function RsiView({
       {corrections.length > 0 && (
         <section className="panel" aria-labelledby="rsi-corr-heading">
           <div className="panel-header">
-            <h3 id="rsi-corr-heading" style={{ fontSize: "15px" }}>
+            <h3 id="rsi-corr-heading" className="panel-heading">
               Recurring corrections
             </h3>
-            <span className="muted num" style={{ fontSize: "12px" }}>
+            <span className="muted num text-xs">
               {corrections.length}
             </span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          <div className="col-stack">
             {corrections.map((c) => (
               <div key={c.key} className="entry-card">
                 <div className="entry-header">
                   <span className="mono">{c.key}</span>
                   <span className="num">{c.sessions} sessions</span>
                 </div>
-                <div className="muted" style={{ fontSize: "12px" }}>
+                <div className="muted text-xs">
                   {c.examples.join(" · ")}
                 </div>
-                <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
+                <div className="row-actions-mt">
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
@@ -243,10 +242,10 @@ export function RsiView({
 
       <section className="panel" aria-labelledby="rsi-changes-heading">
         <div className="panel-header">
-          <h3 id="rsi-changes-heading" style={{ fontSize: "15px" }}>
+          <h3 id="rsi-changes-heading" className="panel-heading">
             Evaluated changes
           </h3>
-          <span className="muted num" style={{ fontSize: "12px" }}>
+          <span className="muted num text-xs">
             {changes.length}
           </span>
         </div>
@@ -264,14 +263,14 @@ export function RsiView({
             <tbody>
               {changes.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="muted" style={{ textAlign: "center", padding: "20px" }}>
+                  <td colSpan={5} className="muted cell-center">
                     No evaluated improvement changes recorded yet.
                   </td>
                 </tr>
               ) : (
                 changes.map((c) => (
                   <tr key={c.id}>
-                    <th scope="row" style={{ fontWeight: 400 }}>
+                    <th scope="row" className="fw-400">
                       <div>{c.text}</div>
                       <div className="muted mono">{c.id}</div>
                     </th>

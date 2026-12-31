@@ -1,4 +1,4 @@
-//! Static web UI hosting with safe path resolution and SPA fallback.
+//! Static and compile-time embedded web UI hosting with strict CSP headers and SPA fallback.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -8,6 +8,9 @@ use axum::{
     http::{HeaderValue, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use sha2::{Digest as _, Sha256};
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
 /// Shared state for serving a built static frontend directory (such as `apps/web/dist`).
 #[derive(Clone, Debug)]
@@ -100,18 +103,88 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
     };
 
     let content_type = mime_for_path(&file_path);
-    let cache_control = if is_fallback
-        || file_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "index.html" | "manifest.webmanifest" | "sw.js"))
+    let cache_control = cache_control_for_url(path, is_fallback);
+    build_web_response(request.method(), bytes, content_type, cache_control)
+}
+
+/// Axum fallback handler for serving compile-time embedded Web Console assets.
+pub async fn serve_embedded_web(request: Request<Body>) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = request.uri().path();
+    if path.starts_with("/v1/") || path == "/v1" || path.starts_with("/.well-known/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let lookup = if path == "/" || path.is_empty() {
+        "/index.html"
+    } else {
+        path
+    };
+    if let Some((_, content_type, bytes)) = EMBEDDED_WEB_ASSETS
+        .iter()
+        .find(|(asset_path, _, _)| *asset_path == lookup)
+    {
+        let cache_control = cache_control_for_url(lookup, false);
+        return build_web_response(
+            request.method(),
+            bytes.to_vec(),
+            content_type,
+            cache_control,
+        );
+    }
+
+    // SPA fallback for extensionless client-side routes.
+    if !lookup.trim_start_matches('/').contains('.')
+        && let Some((_, content_type, bytes)) = EMBEDDED_WEB_ASSETS
+            .iter()
+            .find(|(asset_path, _, _)| *asset_path == "/index.html")
+    {
+        return build_web_response(request.method(), bytes.to_vec(), content_type, "no-store");
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Returns a deterministic 16-hex-char build ID for a runtime `--web-dir` directory.
+#[must_use]
+pub fn compute_dir_ui_build_id(root: &Path) -> String {
+    let index = root.join("index.html");
+    let Ok(bytes) = std::fs::read(&index) else {
+        return "dir-unknown".to_owned();
+    };
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn cache_control_for_url(url_path: &str, is_fallback: bool) -> &'static str {
+    if is_fallback
+        || matches!(
+            url_path,
+            "/" | "/index.html" | "/theme-init.js" | "/manifest.webmanifest" | "/sw.js"
+        )
     {
         "no-store"
+    } else if url_path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
-    };
+    }
+}
 
-    let body = if request.method() == Method::HEAD {
+fn build_web_response(
+    method: &Method,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Response {
+    let body = if method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(bytes)
@@ -119,12 +192,34 @@ pub async fn serve_static_web(State(web): State<StaticWebDir>, request: Request<
 
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), geolocation=(), microphone=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        ),
     );
     response
 }
@@ -168,6 +263,69 @@ mod tests {
         assert!(dir.resolve("/workspace").await.is_none());
         assert!(dir.resolve("/leak.txt").await.is_none());
         assert!(dir.resolve("/../outside.txt").await.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn serve_static_web_sets_security_headers_and_handles_spa_fallback() {
+        let base = std::env::temp_dir().join(format!("gesang-web-hdr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("index.html"), b"<html><body>ok</body></html>").unwrap();
+
+        let dir = StaticWebDir::open(&base).unwrap();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/fleet")
+            .body(Body::empty())
+            .unwrap();
+        let resp = serve_static_web(State(dir.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+
+        let api_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/unknown")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            serve_static_web(State(dir.clone()), api_req).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let missing_js = Request::builder()
+            .method(Method::GET)
+            .uri("/assets/missing.js")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            serve_static_web(State(dir), missing_js).await.status(),
+            StatusCode::NOT_FOUND
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -12,11 +12,11 @@ use crate::{Admission, AnchorHead, Error, PreviousWriter, Result, Runtime, Runti
 impl Store {
     /// Reads an original admitted allocation without renewing its lease or execution authority.
     ///
-    /// Use the authoritative database and a read-committed transaction. Historical
-    /// records permit reconciliation only; new effects still need current admission.
+    /// Use the authoritative database transaction. Historical records permit
+    /// reconciliation only; new effects still need current admission.
     pub async fn recorded_instance_in(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         agent_id: Uuid,
         runtime_id: Uuid,
     ) -> Result<InstanceRecord> {
@@ -375,11 +375,11 @@ impl Store {
 
     /// Holds current writer admission through a caller-owned metadata transaction.
     ///
-    /// The transaction must use this store's authoritative database and read-committed
-    /// isolation. This permits observation and control, never new execution by itself.
+    /// The transaction must use this store's authoritative database. This permits
+    /// observation and control, never new execution by itself.
     pub async fn verify_writer_in(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         runtime: &Runtime,
     ) -> Result<()> {
         self.verify_writer_coordination_in(&mut tx.into(), runtime)

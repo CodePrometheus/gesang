@@ -723,7 +723,7 @@ test("serveIsolatedExtension also works over HTTP transport", async () => {
 test("parseSseFrames handles split CRLF and chunked multi-byte UTF-8 cleanly", async () => {
   const { parseSseFrames } = await import("../src/sse.js");
   const encoder = new TextEncoder();
-  const payload = "id: 42\r\nevent: update\r\ndata: {\"msg\":\"你好 gesang 🚀\"}\r\n\r\n";
+  const payload = "id: 42\r\nevent: update\r\ndata: {\"msg\":\"h\u00e9llo gesang \u2713 \ud83d\ude80\"}\r\n\r\n";
   const rawBytes = encoder.encode(payload);
   // Find the first '\r' byte and split right between '\r' and '\n',
   // and also split inside the multi-byte emoji sequence.
@@ -751,7 +751,7 @@ test("parseSseFrames handles split CRLF and chunked multi-byte UTF-8 cleanly", a
   assert.equal(frames.length, 1);
   assert.equal(frames[0]?.id, "42");
   assert.equal(frames[0]?.event, "update");
-  assert.equal(frames[0]?.data, '{"msg":"你好 gesang 🚀"}');
+  assert.equal(frames[0]?.data, '{"msg":"h\u00e9llo gesang \u2713 \ud83d\ude80"}');
 });
 
 test("validateExtensionManifest rejects array permissions and invalid networkHosts", () => {
@@ -789,4 +789,243 @@ test("validateExtensionManifest rejects array permissions and invalid networkHos
   if (!badHosts.valid) {
     assert.ok(badHosts.errors.some((e) => e.includes("networkHosts")));
   }
+});
+
+test("multi-host hub, memory, lineage, and resolveDecision (200 vs 202) APIs", async () => {
+  const seen: Array<{ method: string; url: string; body: unknown }> = [];
+  const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    seen.push({ method, url, body });
+
+    if (url.endsWith("/v1/nodes")) {
+      return new Response(
+        JSON.stringify([
+          {
+            nodeId: "n1",
+            ownerId: "o1",
+            name: "mac-studio",
+            os: "macos",
+            status: "online",
+            tags: ["dev"],
+            capabilities: ["orca_chat"],
+            version: "0.1.0",
+            createdAt: "2026-01-01T00:00:00Z",
+            activeSessionCount: 2,
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/nodes/enrollments")) {
+      return new Response(
+        JSON.stringify({
+          enrollmentId: "e1",
+          enrollmentToken: "tok_once",
+          name: "linux-box",
+          tags: ["linux"],
+          expiresAt: "2026-01-01T01:00:00Z",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/decisions/d-freeze/resolve")) {
+      return new Response(
+        JSON.stringify({
+          decisionId: "d-freeze",
+          ownerId: "o1",
+          nodeId: "n1",
+          nodeName: "mac-studio",
+          sessionId: "s1",
+          kind: "approval_freeze",
+          status: "resolved",
+          title: "Freeze rule",
+          summary: "Approve",
+          detail: {},
+          options: [],
+          allowFreeText: false,
+          createdAt: "2026-01-01T00:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/decisions/d-perm/resolve")) {
+      return new Response(
+        JSON.stringify({
+          commandId: "cmd-1",
+          requestId: (body as { requestId: string }).requestId,
+          nodeId: "n1",
+          sessionId: "s1",
+          status: "dispatched",
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/memory?status=approved&category=rule")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/memory/search?")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/lineage")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/lineage/doc-1/sync-parent")) {
+      return new Response(
+        JSON.stringify({
+          docId: "doc-1",
+          ownerId: "o1",
+          kind: "spec",
+          slug: "hub-spec",
+          title: "Hub Spec",
+          bodyMarkdown: "# Spec",
+          status: "draft",
+          revision: 2,
+          contentSha256: "abc",
+          validAt: "2026-01-01T00:00:00Z",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+          drifted: false,
+          driftReasons: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const client = new GesangClient({
+    baseUrl: "http://127.0.0.1:8787",
+    token: "test-token",
+    fetch: fakeFetch,
+  });
+
+  const nodes = await client.listNodes();
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0]?.name, "mac-studio");
+
+  const enrollment = await client.createNodeEnrollment({ name: "linux-box", tags: ["linux"] });
+  assert.equal(enrollment.enrollmentToken, "tok_once");
+
+  const settled = await client.resolveDecision("d-freeze", { approved: true });
+  assert.equal(settled.kind, "settled");
+  assert.equal(settled.card.status, "resolved");
+
+  const dispatched = await client.resolveDecision("d-perm", { optionId: "allow" });
+  assert.equal(dispatched.kind, "dispatched");
+  assert.equal(dispatched.accepted.status, "dispatched");
+
+  await client.listMemories({ status: "approved", category: "rule" });
+  await client.searchMemories("dco", 10);
+  await client.listLineageDocs();
+  const synced = await client.syncLineageParent("doc-1", 1);
+  assert.equal(synced.revision, 2);
+  assert.equal(synced.drifted, false);
+});
+
+test("streamHubEvents resumes Last-Event-ID and invokes onReset callback", async () => {
+  const seenHeaders: Array<string | null> = [];
+  let call = 0;
+  let resetSeen = false;
+  const controller = new AbortController();
+
+  const fakeFetch: typeof globalThis.fetch = async (_input, init) => {
+    const hdrs = new Headers(init?.headers);
+    seenHeaders.push(hdrs.get("Last-Event-ID"));
+    call++;
+    const encoder = new TextEncoder();
+    const payload =
+      call === 1
+        ? `id: boot1:1\nevent: decision.created\ndata: {"id":"boot1:1","kind":"decision.created","nodeId":"n1","data":{"decisionId":"d1"}}\n\n`
+        : `event: reset\ndata: {"reason":"resync_required","bootId":"boot2"}\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(encoder.encode(payload));
+          stream.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  };
+
+  const client = new GesangClient({
+    baseUrl: "http://127.0.0.1:8787",
+    token: "test-token",
+    fetch: fakeFetch,
+  });
+
+  const events = [];
+  for await (const ev of client.streamHubEvents({
+    lastEventId: "boot1:0",
+    signal: controller.signal,
+    reconnectDelayMs: 5,
+    maxReconnectAttempts: 2,
+    onReset: () => {
+      resetSeen = true;
+      controller.abort();
+    },
+  })) {
+    events.push(ev);
+  }
+
+  assert.equal(seenHeaders[0], "boot1:0");
+  assert.equal(seenHeaders[1], "boot1:1");
+  assert.equal(resetSeen, true);
+  assert.equal(events.length, 2);
+  assert.equal(events[0]?.kind, "decision.created");
+  assert.equal(events[1]?.kind, "reset");
+});
+
+test("streamHubEvents omits Authorization header and sends credentials include for cookie sessions", async () => {
+  let seenAuth: string | null = "UNSET";
+  let seenCredentials: RequestCredentials | undefined;
+  const controller = new AbortController();
+
+  const fakeFetch: typeof globalThis.fetch = async (_input, init) => {
+    const hdrs = new Headers(init?.headers);
+    seenAuth = hdrs.get("Authorization");
+    seenCredentials = init?.credentials;
+    const encoder = new TextEncoder();
+    const payload = `id: boot1:1\nevent: node.updated\ndata: {"id":"boot1:1","kind":"node.updated","nodeId":"n1","data":{"nodeId":"n1"}}\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(encoder.encode(payload));
+          stream.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  };
+
+  const client = new GesangClient({
+    baseUrl: "http://127.0.0.1:8787",
+    token: "",
+    fetch: fakeFetch,
+  });
+
+  const events = [];
+  for await (const ev of client.streamHubEvents({
+    signal: controller.signal,
+    reconnect: false,
+  })) {
+    events.push(ev);
+    controller.abort();
+  }
+
+  assert.equal(seenAuth, null);
+  assert.equal(seenCredentials, "include");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.kind, "node.updated");
 });

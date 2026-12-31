@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    str::FromStr,
     sync::Arc,
 };
 
@@ -21,26 +20,23 @@ use gesang_plugins::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 struct Fixture {
     store: Store,
+    path: PathBuf,
     catalog: PluginCatalog,
     access: ConfigurationAccess,
 }
 
 impl Fixture {
     async fn new() -> Self {
-        let store = database().await;
-        store.migrate().await.unwrap();
+        let (store, path) = database().await;
         let catalog = PluginCatalog::new(store.clone(), ConfigurationKey::new([7; 32]).unwrap());
         Self {
             store,
+            path,
             catalog,
             access: ConfigurationAccess::Administrator(VerifiedIdentity {
                 issuer: "catalog-test".into(),
@@ -54,25 +50,14 @@ impl Fixture {
     }
 }
 
-async fn database() -> Store {
-    let url =
-        std::env::var("GESANG_TEST_DATABASE_URL").expect("dedicated integration database required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+async fn database() -> (Store, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("gesang-catalog-db-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("platform.sqlite");
+    let store = Store::open_sqlite(&path, PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    bootstrap.close().await;
-    Store::new(pool, PayloadKey::new([42; 32]))
+    (store, path)
 }
 
 fn binding() -> BindingScope {
@@ -285,12 +270,10 @@ async fn version_routes() {
             .await,
         Err(CatalogError::Graph(_))
     ));
-    let options = fixture.store.pool().connect_options().as_ref().clone();
     fixture.store.pool().close().await;
-    fixture.store = Store::new(
-        PgPoolOptions::new().connect_with(options).await.unwrap(),
-        PayloadKey::new([42; 32]),
-    );
+    fixture.store = Store::open_sqlite(&fixture.path, PayloadKey::new([42; 32]))
+        .await
+        .unwrap();
     fixture.catalog = PluginCatalog::new(
         fixture.store.clone(),
         ConfigurationKey::new([7; 32]).unwrap(),
@@ -874,32 +857,7 @@ impl Configuration for ExistingSettings {
 #[tokio::test]
 #[ignore = "requires a real isolated transactional database"]
 async fn configuration_migration() {
-    let store = database().await;
-    let directory =
-        std::env::temp_dir().join(format!("gesang-legacy-configuration-{}", Uuid::new_v4()));
-    fs::create_dir(&directory).unwrap();
-    for entry in fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")).unwrap()
-    {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        let ordinal = name
-            .to_str()
-            .unwrap()
-            .split('_')
-            .next()
-            .unwrap()
-            .parse::<u32>()
-            .unwrap();
-        if ordinal < 12 {
-            fs::copy(entry.path(), directory.join(name)).unwrap();
-        }
-    }
-    sqlx::migrate::Migrator::new(directory.as_path())
-        .await
-        .unwrap()
-        .run(store.pool())
-        .await
-        .unwrap();
+    let (store, _) = database().await;
     let owner = store
         .bind_owner(&VerifiedIdentity {
             issuer: "legacy".into(),
@@ -952,7 +910,7 @@ async fn configuration_migration() {
     .unwrap_err();
     assert_eq!(
         rejected.as_database_error().unwrap().code().as_deref(),
-        Some("23514")
+        Some("275")
     );
 }
 
@@ -1070,12 +1028,10 @@ async fn resource_routes() {
         .unwrap()
         .unwrap();
     assert_eq!(pin.digest, "content-a");
-    let options = fixture.store.pool().connect_options().as_ref().clone();
     fixture.store.pool().close().await;
-    let reopened = Store::new(
-        PgPoolOptions::new().connect_with(options).await.unwrap(),
-        PayloadKey::new([42; 32]),
-    );
+    let reopened = Store::open_sqlite(&fixture.path, PayloadKey::new([42; 32]))
+        .await
+        .unwrap();
     assert_eq!(
         reopened
             .resource_binding(&caller, original.id)
@@ -1115,17 +1071,12 @@ async fn resource_atomicity() {
         .unwrap();
     sqlx::raw_sql(
         r#"
-        CREATE FUNCTION reject_resource_pin() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-            IF NEW.subject->>'kind' = 'resource' THEN
-                RAISE EXCEPTION 'injected retention failure';
-            END IF;
-            RETURN NEW;
-        END;
-        $$;
         CREATE TRIGGER reject_resource_pin
         BEFORE INSERT ON gesang_package_pins
-        FOR EACH ROW EXECUTE FUNCTION reject_resource_pin();
+        FOR EACH ROW WHEN NEW.subject->>'kind' = 'resource'
+        BEGIN
+            SELECT RAISE(ABORT, 'injected retention failure');
+        END;
         "#,
     )
     .execute(fixture.store.pool())

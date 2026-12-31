@@ -1,0 +1,16 @@
+{
+  "manifestVersion": 2,
+  "id": "gesang-bridge",
+  "name": "Orca Gesang Bridge",
+  "version": "0.1.0",
+  "description": "Forwards agent status change events to a local gesang-node loopback hook server.",
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "capabilities": [{ "kind": "agent:read" }],
+  "contributes": {
+    "events": [{ "on": "agent.status.changed" }]
+  },
+  "main": "src/main.ts"
+}

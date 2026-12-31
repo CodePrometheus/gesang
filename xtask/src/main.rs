@@ -32,7 +32,7 @@ fn run() -> Result<()> {
     match task.to_str() {
         Some("help" | "--help" | "-h") => {
             println!(
-                "Usage: cargo xtask <task>\n\nTasks:\n  check                Formatting, strict lint, unit tests, and API documentation\n  fmt                  Check repository formatting without changing files\n  lint                 Strict static checks for every workspace target\n  test                 Workspace tests, excluding explicitly ignored integration tests\n  test-engine          Real service and host protocol integration; requires explicit integration settings\n  test-store           Real transactional store tests; requires GESANG_TEST_DATABASE_URL\n  test-jobs            Real Node command client, broker admission and original-operation recovery\n  test-command-goals   Real encrypted goal recovery through shared authority and command broker\n  test-native-command-goals  Real encrypted goal recovery with an isolated Linux worker\n  test-native-chat     Browser and file delivery with a real local model and Linux worker\n  test-sandbox         Real resource API and process recovery; requires explicit local runtime settings\n  prepare-sql          Generate offline query metadata from source migrations in an isolated test schema\n  check-sql            Verify query metadata against source migrations in an isolated test schema\n  test-storage         Real native execution storage recovery; requires explicit integration settings\n  test-initialization  Real native first-store creation and reconciliation through shared custody\n  doc                  Check API documentation with warnings treated as errors"
+                "Usage: cargo xtask <task>\n\nTasks:\n  check                Formatting, strict lint, unit tests, and API documentation\n  fmt                  Check repository formatting without changing files\n  lint                 Strict static checks for every workspace target\n  test                 Workspace tests, excluding explicitly ignored integration tests\n  test-engine          Real service and host protocol integration; requires explicit integration settings\n  test-store           Real transactional SQLite store tests\n  test-jobs            Real Node command client, broker admission and original-operation recovery\n  test-command-goals   Real encrypted goal recovery through shared authority and command broker\n  test-native-command-goals  Real encrypted goal recovery with an isolated Linux worker\n  test-native-chat     Browser and file delivery with a real local model and Linux worker\n  test-sandbox         Real resource API and process recovery; requires explicit local runtime settings\n  prepare-sql          Apply and verify SQLite source migrations in a temporary database\n  check-sql            Verify SQLite source migrations in a temporary database\n  test-storage         Real native execution storage recovery; requires explicit integration settings\n  test-initialization  Real native first-store creation and reconciliation through shared custody\n  doc                  Check API documentation with warnings treated as errors"
             );
             Ok(())
         }
@@ -77,11 +77,7 @@ fn run() -> Result<()> {
             ],
         ),
         Some("test-jobs") => {
-            for name in [
-                "GESANG_TEST_DATABASE_URL",
-                "GESANG_TEST_JOB_PROBE",
-                "GESANG_TEST_OPERATION_TIMEOUT_MS",
-            ] {
+            for name in ["GESANG_TEST_JOB_PROBE", "GESANG_TEST_OPERATION_TIMEOUT_MS"] {
                 if env::var_os(name).is_none_or(|value| value.is_empty()) {
                     return Err(io::Error::other(format!(
                         "{name} is required for command client interoperability tests"
@@ -103,12 +99,6 @@ fn run() -> Result<()> {
             ])
         }
         Some("test-store") => {
-            if env::var_os("GESANG_TEST_DATABASE_URL").is_none() {
-                return Err(io::Error::other(
-                    "GESANG_TEST_DATABASE_URL must identify a dedicated integration database",
-                )
-                .into());
-            }
             cargo(&[
                 "test",
                 "--locked",
@@ -126,6 +116,8 @@ fn run() -> Result<()> {
                 "services",
                 "--test",
                 "catalog",
+                "--test",
+                "triggers",
                 "--",
                 "--ignored",
                 "--nocapture",
@@ -141,6 +133,8 @@ fn run() -> Result<()> {
                 "jobs",
                 "--test",
                 "initialization",
+                "--test",
+                "commands",
                 "--",
                 "--ignored",
                 "--nocapture",
@@ -163,7 +157,6 @@ fn run() -> Result<()> {
         }
         Some("test-storage") => {
             for name in [
-                "GESANG_TEST_DATABASE_URL",
                 "GESANG_TEST_STORAGE_PROBE",
                 "CHOPIN_STORAGE_NATIVE",
                 "GESANG_TEST_STORAGE_TIMEOUT_MS",
@@ -189,7 +182,6 @@ fn run() -> Result<()> {
         }
         Some("test-initialization") => {
             for name in [
-                "GESANG_TEST_DATABASE_URL",
                 "GESANG_TEST_INITIALIZATION_PROBE",
                 "CHOPIN_STORAGE_NATIVE",
                 "GESANG_TEST_STORAGE_TIMEOUT_MS",
@@ -222,11 +214,7 @@ fn formatting() -> Result<()> {
 }
 
 fn protected_jobs_probe(test: &str, extra_settings: &[&str]) -> Result<()> {
-    let settings = [
-        "GESANG_TEST_DATABASE_URL",
-        "CHOPIN_STORAGE_NATIVE",
-        "GESANG_TEST_OPERATION_TIMEOUT_MS",
-    ];
+    let settings = ["CHOPIN_STORAGE_NATIVE", "GESANG_TEST_OPERATION_TIMEOUT_MS"];
     for name in settings.iter().chain(extra_settings) {
         if env::var_os(name).is_none_or(|value| value.is_empty()) {
             return Err(io::Error::other(format!(
@@ -295,11 +283,7 @@ fn cargo(arguments: &[&str]) -> Result<()> {
 }
 
 fn sandbox_tests() -> Result<()> {
-    for variable in [
-        "GESANG_TEST_DATABASE_URL",
-        "GESANG_TEST_CONTAINER_CONFIG",
-        "GESANG_TEST_ARTIFACT_DIR",
-    ] {
+    for variable in ["GESANG_TEST_CONTAINER_CONFIG", "GESANG_TEST_ARTIFACT_DIR"] {
         if env::var_os(variable).is_none_or(|value| value.is_empty()) {
             return Err(
                 io::Error::other(format!("{variable} is required for real sandbox tests")).into(),

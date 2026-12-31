@@ -49,12 +49,10 @@ export function ConfirmDialog({
 
   return (
     <dialog ref={dialogRef} className="modal-dialog" aria-labelledby="confirm-dialog-title">
-      <h1 id="confirm-dialog-title" style={{ fontSize: "16px", marginBottom: "8px" }}>
+      <h1 id="confirm-dialog-title" className="modal-title">
         {title}
       </h1>
-      <p className="muted" style={{ fontSize: "13px" }}>
-        {description}
-      </p>
+      <p className="muted text-sm">{description}</p>
       <form method="dialog" className="dialog-actions">
         <button type="submit" value="cancel" className="btn" autoFocus>
           Cancel

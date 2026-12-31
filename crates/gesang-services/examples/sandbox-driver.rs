@@ -13,14 +13,14 @@ use gesang_core::{
 use gesang_plugins::ServiceEndpoint;
 use gesang_services::ContainerSandbox;
 use serde::Deserialize;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tokio::sync::watch;
 use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Configuration {
-    database_url: String,
+    database_path: PathBuf,
     payload_key: [u8; 32],
     configuration_key: [u8; 32],
     endpoint: ServiceEndpoint,
@@ -31,7 +31,6 @@ struct Configuration {
 
 impl Drop for Configuration {
     fn drop(&mut self) {
-        self.database_url.zeroize();
         self.payload_key.zeroize();
         self.configuration_key.zeroize();
     }
@@ -47,10 +46,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unexpected argument".into());
     }
     let configuration: Configuration = serde_json::from_slice(&fs::read(path)?)?;
-    let pool = PgPoolOptions::new()
-        .connect(&configuration.database_url)
-        .await?;
+    let options = SqliteConnectOptions::new()
+        .filename(&configuration.database_path)
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new().connect_with(options).await?;
     let store = Store::new(pool, PayloadKey::new(configuration.payload_key));
+    store.validate_durability().await?;
     let catalog = PluginCatalog::new(
         store.clone(),
         ConfigurationKey::new(configuration.configuration_key)?,

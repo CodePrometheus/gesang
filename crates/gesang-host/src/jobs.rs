@@ -6,7 +6,7 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use async_trait::async_trait;
 use chopin_job_broker::{
-    Action, Caller, Credential, HostAuthority, JobId, Request, Source, StoreTransaction,
+    Action, Caller, Credential, JobId, Request, Source, StoreTransaction,
     TransactionalHostAuthority, WorkerAction, WorkerCaller,
 };
 use gesang_api::{CapabilityScope, GrantPurpose};
@@ -14,28 +14,11 @@ use gesang_core::{
     CoordinationTransaction, Error, GrantRequirement, InstancePurpose, InstanceRecord, Result,
     Store,
 };
-use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 pub use credentials::JobControlKey;
 
-/// Host-owned validation of a command's actual resources and published execution policy.
-#[async_trait]
-pub trait JobPolicy: Send + Sync {
-    /// Checks command arguments, mounts, environment, source and pinned policy before release.
-    ///
-    /// Use the supplied transaction for authoritative metadata. Resolve provider
-    /// network operations outside it; actual worker placement belongs to the worker
-    /// directory. An improvement source must never inherit ordinary tool authority.
-    async fn requirements(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        instance: &InstanceRecord,
-        request: &Request,
-    ) -> Result<Vec<CapabilityScope>>;
-}
-
-/// Host policy evaluated inside the shared coordination transaction on either backend.
+/// Host policy evaluated inside the shared SQLite coordination transaction.
 #[async_trait]
 pub trait TransactionalJobPolicy: Send + Sync {
     /// Checks immutable execution arguments and host resources using this transaction.
@@ -50,11 +33,6 @@ pub trait TransactionalJobPolicy: Send + Sync {
     ) -> Result<Vec<CapabilityScope>>;
 }
 
-enum Policy {
-    Postgres(Arc<dyn JobPolicy>),
-    Transactional(Arc<dyn TransactionalJobPolicy>),
-}
-
 /// Shared broker authority for independent and embedded hosts.
 ///
 /// The command domain is the kernel's immutable allocation ID. The worker provider
@@ -63,7 +41,7 @@ enum Policy {
 pub struct JobAuthority {
     store: Store,
     key: Arc<JobControlKey>,
-    policy: Policy,
+    policy: Arc<dyn TransactionalJobPolicy>,
     retry_after_ms: NonZeroU64,
 }
 
@@ -74,22 +52,7 @@ impl std::fmt::Debug for JobAuthority {
 }
 
 impl JobAuthority {
-    /// Uses a dedicated persistent credential key and explicit host recovery policy.
-    pub fn new(
-        store: Store,
-        key: Arc<JobControlKey>,
-        policy: Arc<dyn JobPolicy>,
-        retry_after_ms: NonZeroU64,
-    ) -> Self {
-        Self {
-            store,
-            key,
-            policy: Policy::Postgres(policy),
-            retry_after_ms,
-        }
-    }
-
-    /// Uses a host policy that can join either backend's command transaction.
+    /// Uses a host policy that joins the shared SQLite command transaction.
     pub fn with_transactional_policy(
         store: Store,
         key: Arc<JobControlKey>,
@@ -99,7 +62,7 @@ impl JobAuthority {
         Self {
             store,
             key,
-            policy: Policy::Transactional(policy),
+            policy,
             retry_after_ms,
         }
     }
@@ -152,16 +115,11 @@ impl JobAuthority {
             .original(tx, caller)
             .await
             .map_err(|e| self.failure(e))?;
-        let scopes = match &self.policy {
-            Policy::Postgres(policy) => match tx {
-                CoordinationTransaction::Postgres(tx) => {
-                    policy.requirements(tx, &instance, request).await
-                }
-                _ => Err(Error::StorageBackend),
-            },
-            Policy::Transactional(policy) => policy.requirements(tx, &instance, request).await,
-        }
-        .map_err(|error| self.failure(error))?;
+        let scopes = self
+            .policy
+            .requirements(tx, &instance, request)
+            .await
+            .map_err(|error| self.failure(error))?;
         let required = GrantRequirement {
             id: request.grant.id,
             version: i64::try_from(request.grant.version)
@@ -251,59 +209,6 @@ impl JobAuthority {
 }
 
 #[async_trait]
-impl HostAuthority for JobAuthority {
-    async fn authenticate(&self, credential: &str) -> chopin_job_broker::Result<Caller> {
-        self.key.engine(credential)
-    }
-
-    async fn authenticate_worker(
-        &self,
-        credential: &str,
-    ) -> chopin_job_broker::Result<WorkerCaller> {
-        self.key.worker(credential)
-    }
-
-    async fn authorize_scope(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        caller: &Caller,
-    ) -> chopin_job_broker::Result<()> {
-        self.check_scope(&mut tx.into(), caller).await
-    }
-
-    async fn authorize(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        caller: &Caller,
-        request: &Request,
-        action: Action,
-    ) -> chopin_job_broker::Result<()> {
-        self.check_request(&mut tx.into(), caller, request, action)
-            .await
-    }
-
-    async fn authorize_worker(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        caller: &WorkerCaller,
-        request: &Request,
-        action: WorkerAction,
-    ) -> chopin_job_broker::Result<()> {
-        self.check_worker(&mut tx.into(), caller, request, action)
-            .await
-    }
-
-    fn worker_credential(
-        &self,
-        caller: &Caller,
-        id: JobId,
-        worker: Uuid,
-    ) -> chopin_job_broker::Result<Credential> {
-        self.key.issue_worker(caller, id, worker)
-    }
-}
-
-#[async_trait]
 impl TransactionalHostAuthority for JobAuthority {
     async fn authenticate(&self, credential: &str) -> chopin_job_broker::Result<Caller> {
         self.key.engine(credential)
@@ -321,7 +226,7 @@ impl TransactionalHostAuthority for JobAuthority {
         tx: &mut StoreTransaction<'_>,
         caller: &Caller,
     ) -> chopin_job_broker::Result<()> {
-        self.check_scope(&mut coordination(tx), caller).await
+        self.check_scope(&mut coordination(tx)?, caller).await
     }
 
     async fn authorize(
@@ -331,7 +236,7 @@ impl TransactionalHostAuthority for JobAuthority {
         request: &Request,
         action: Action,
     ) -> chopin_job_broker::Result<()> {
-        self.check_request(&mut coordination(tx), caller, request, action)
+        self.check_request(&mut coordination(tx)?, caller, request, action)
             .await
     }
 
@@ -342,7 +247,7 @@ impl TransactionalHostAuthority for JobAuthority {
         request: &Request,
         action: WorkerAction,
     ) -> chopin_job_broker::Result<()> {
-        self.check_worker(&mut coordination(tx), caller, request, action)
+        self.check_worker(&mut coordination(tx)?, caller, request, action)
             .await
     }
 
@@ -356,9 +261,11 @@ impl TransactionalHostAuthority for JobAuthority {
     }
 }
 
-fn coordination<'a, 'db>(tx: &'a mut StoreTransaction<'db>) -> CoordinationTransaction<'a, 'db> {
+fn coordination<'a, 'db>(
+    tx: &'a mut StoreTransaction<'db>,
+) -> chopin_job_broker::Result<CoordinationTransaction<'a, 'db>> {
     match tx {
-        StoreTransaction::Postgres(tx) => tx.into(),
-        StoreTransaction::Sqlite(tx) => tx.into(),
+        StoreTransaction::Sqlite(tx) => Ok(tx.into()),
+        _ => Err(chopin_job_broker::Error::Durability),
     }
 }

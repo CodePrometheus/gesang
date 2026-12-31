@@ -7,7 +7,6 @@ use std::{
     fs,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -30,10 +29,6 @@ use gesang_services::{
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
@@ -44,25 +39,11 @@ struct RuntimeFixture {
 }
 
 async fn database() -> Store {
-    let url =
-        std::env::var("GESANG_TEST_DATABASE_URL").expect("dedicated integration database required");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    let dir = std::env::temp_dir().join(format!("gesang-sandbox-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    bootstrap.close().await;
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
     ServiceAccess::new(store.clone()).migrate().await.unwrap();
     store
 }
@@ -329,47 +310,52 @@ async fn lifecycle() {
     let deadline = Duration::from_millis(runtime.connection.request_timeout_ms.get());
     sqlx::raw_sql(
         r#"
-        CREATE TABLE sandbox_issuance (resource_id uuid NOT NULL);
-        CREATE FUNCTION record_sandbox_issuance() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-            IF NEW.launch = 'issued' THEN
-                INSERT INTO sandbox_issuance(resource_id) VALUES(NEW.id);
-            END IF;
-            RETURN NEW;
-        END;
-        $$;
+        CREATE TABLE sandbox_issuance (resource_id BLOB NOT NULL);
         CREATE TRIGGER record_sandbox_issuance AFTER UPDATE ON gesang_sandbox_instances
-        FOR EACH ROW EXECUTE FUNCTION record_sandbox_issuance();
+        FOR EACH ROW WHEN NEW.launch = 'issued'
+        BEGIN
+            INSERT INTO sandbox_issuance(resource_id) VALUES(NEW.id);
+        END;
         "#,
     )
     .execute(platform.pool())
     .await
     .unwrap();
-    let mut barrier = platform.begin().await.unwrap();
-    let holder = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
+    let barrier = platform.begin().await.unwrap();
+    let contender_opts = platform
+        .pool()
+        .connect_options()
+        .as_ref()
+        .clone()
+        .busy_timeout(Duration::ZERO);
+    let contender_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(contender_opts)
         .await
         .unwrap();
-    sqlx::query("SELECT id FROM gesang_service_credentials WHERE id=$1 FOR UPDATE")
-        .bind(authorization.id)
-        .fetch_one(&mut *barrier)
+    let blocked = contender_pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().unwrap().code().as_deref(),
+        Some("5")
+    );
+    contender_pool.close().await;
     let first_runner = sandbox.clone();
     let resource_id = accepted.resource_id;
     let mut first_run = tokio::spawn(async move { first_runner.reconcile(resource_id).await });
     let second_runner = sandbox.clone();
     let mut second_run = tokio::spawn(async move { second_runner.reconcile(resource_id).await });
     tokio::time::timeout(deadline, async {
-        loop {
-            tokio::select! {
-                result = &mut first_run => panic!("first controller bypassed the admission lock: {result:?}"),
-                result = &mut second_run => panic!("second controller bypassed the admission lock: {result:?}"),
-                blocked = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))")
-                    .bind(holder).fetch_one(platform.pool()) => if blocked.unwrap() == 2 { break; },
-            }
+        tokio::select! {
+            result = &mut first_run => panic!("first controller bypassed the admission lock: {result:?}"),
+            result = &mut second_run => panic!("second controller bypassed the admission lock: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     barrier.commit().await.unwrap();
     first_run.await.unwrap().unwrap();
     second_run.await.unwrap().unwrap();
@@ -589,8 +575,6 @@ fn child(
 #[tokio::test]
 #[ignore = "requires an owned database, real runtime, and compiled sandbox driver"]
 async fn process_recovery() {
-    use sqlx::ConnectOptions;
-
     let driver = std::env::var_os("GESANG_TEST_SANDBOX_DRIVER").expect("compiled driver required");
     let mut runtime: RuntimeFixture = serde_json::from_slice(
         &fs::read(std::env::var("GESANG_TEST_CONTAINER_CONFIG").expect("runtime fixture required"))
@@ -744,19 +728,16 @@ async fn process_recovery() {
         .await
         .unwrap();
     assert_eq!(accepted.status, OperationStatus::Accepted);
-    let schema = sqlx::query_scalar::<_, String>("SELECT current_schema()")
-        .fetch_one(platform.pool())
-        .await
-        .unwrap();
-    let mut database_url = platform.pool().connect_options().to_url_lossy();
-    database_url
-        .query_pairs_mut()
-        .append_pair("options[search_path]", &schema);
+    let database_path = platform
+        .pool()
+        .connect_options()
+        .get_filename()
+        .to_path_buf();
     let worker_config = directory.join("worker.json");
     let worker_ready = directory.join("worker-ready");
     write_private(
         &worker_config,
-        &json!({"databaseUrl":database_url.as_str(),"payloadKey":vec![42u8;32],
+        &json!({"databasePath":database_path,"payloadKey":vec![42u8;32],
         "configurationKey":vec![7u8;32],"endpoint":endpoint,
         "recoveryIntervalMs":100,"batchSize":8,"readyFile":worker_ready}),
     );

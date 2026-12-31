@@ -1,0 +1,229 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_visual_tests:
+        description: "Run Android emulator visual screenshot tests"
+        required: false
+        type: boolean
+        default: false
+      publish_image:
+        description: "Push multi-stage Hub container image to GHCR"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rust-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate SQLite migrations
+        run: cargo xtask check-sql
+      - name: Format, clippy, docs, and workspace tests
+        run: cargo xtask check
+      - name: Transactional SQLite store tests
+        run: cargo xtask test-store
+
+  android-nogms-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+      - name: Run unit tests and assemble debug APK
+        env:
+          GESANG_ANDROID_ABIS: "arm64-v8a"
+          GESANG_NATIVE_PROFILE: "dev"
+        run: apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug
+      - name: Upload no-GMS debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gesang-android-nogms-debug-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+
+  android-visual-screenshots:
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_visual_tests == true) || startsWith(github.ref, 'refs/heads/feat/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-x86_64
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools" /tmp/android-dl
+          if [ ! -x "$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager" ]; then
+            python3 scripts/android-fetch.py \
+              "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" \
+              "181052239" \
+              "e025545c62a8e64c7559119566a569fb1dec5f60" \
+              "/tmp/android-dl/cmdline-tools.zip"
+            unzip -q -o /tmp/android-dl/cmdline-tools.zip -d /tmp/android-dl/extracted
+            mv /tmp/android-dl/extracted/cmdline-tools "$SDK_ROOT/cmdline-tools/23.0"
+          fi
+          SDKMGR="$SDK_ROOT/cmdline-tools/23.0/bin/sdkmanager"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "emulator"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+      - name: Run VisualStateTest on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GESANG_ANDROID_ABIS: "x86_64"
+          GESANG_NATIVE_PROFILE: "dev"
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          script: |
+            set +e; apps/android/gradlew -p apps/android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.gesang.app.VisualStateTest; rc=$?; for x in apps/android/app/build/outputs/androidTest-results/connected/debug/*.xml; do [ -f "$x" ] && grep -q '<failure' "$x" && cat "$x"; done; mkdir -p screenshots; adb pull /data/local/tmp/gesang-shots/. screenshots/ || true; exit $rc
+      - name: Upload visual screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-visual-screenshots
+          path: screenshots/
+
+  web-console:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            packages/sdk/pnpm-lock.yaml
+            apps/web/pnpm-lock.yaml
+      - name: Build and test @gesang/sdk
+        run: pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build && pnpm --dir packages/sdk test
+      - name: Typecheck, build, and test apps/web
+        run: pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web run typecheck && pnpm --dir apps/web run build && pnpm --dir apps/web test
+
+  container-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Derive lowercase GHCR image reference
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          OWNER_LOWER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          TAG=$(printf '%s' "$REF_NAME" | tr '/[:upper:]' '-[:lower:]')
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/gesang-hub:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  container-publish:
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish_image == true) || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: container-build
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Derive lowercase GHCR image reference
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          OWNER_LOWER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          TAG=$(printf '%s' "$REF_NAME" | tr '/[:upper:]' '-[:lower:]')
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/gesang-hub:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

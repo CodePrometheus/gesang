@@ -14,7 +14,7 @@ use jiff::{SignedDuration, Timestamp};
 use std::sync::{Arc, Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
+    path::PathBuf,
 };
 
 use gesang_core::{
@@ -23,10 +23,6 @@ use gesang_core::{
     VerifiedIdentity,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -73,26 +69,19 @@ struct Fixture {
     scope: ConfigurationScope,
 }
 
+async fn sqlite_database() -> (Store, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("gesang-config-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("platform.sqlite");
+    let store = Store::open_sqlite(&path, PayloadKey::new([42; 32]))
+        .await
+        .unwrap();
+    (store, path)
+}
+
 impl Fixture {
     async fn new() -> Self {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .await
-            .unwrap();
-        let pool = PgPoolOptions::new()
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([42; 32]));
-        store.migrate().await.unwrap();
+        let (store, _) = sqlite_database().await;
         Self::from_store(store).await
     }
 
@@ -584,14 +573,10 @@ async fn sqlite_kernel_adopts_new_runtime_policy() {
 
 async fn adopted_event_count(store: &Store) -> i64 {
     const COUNT: &str = "SELECT count(*) FROM gesang_configuration_events WHERE kind='adopted'";
-    if let Some(pool) = store.sqlite_pool() {
-        sqlx::query_scalar(COUNT).fetch_one(pool).await.unwrap()
-    } else {
-        sqlx::query_scalar(COUNT)
-            .fetch_one(store.pool())
-            .await
-            .unwrap()
-    }
+    sqlx::query_scalar(COUNT)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
 }
 
 async fn assert_kernel_adopts_new_runtime_policy(fixture: Fixture) {
@@ -666,19 +651,11 @@ async fn assert_kernel_adopts_new_runtime_policy(fixture: Fixture) {
     assert!(*provider.retained.lock().unwrap().last().unwrap() > before);
     const ADOPTIONS: &str = "SELECT a.revision FROM gesang_configuration_adoptions a
         JOIN gesang_configuration_streams s ON s.id=a.stream_id WHERE s.component=$1";
-    let adoptions: Vec<i64> = if let Some(pool) = fixture.store.sqlite_pool() {
-        sqlx::query_scalar(ADOPTIONS)
-            .bind(RuntimePolicy::COMPONENT)
-            .fetch_all(pool)
-            .await
-            .unwrap()
-    } else {
-        sqlx::query_scalar(ADOPTIONS)
-            .bind(RuntimePolicy::COMPONENT)
-            .fetch_all(fixture.store.pool())
-            .await
-            .unwrap()
-    };
+    let adoptions: Vec<i64> = sqlx::query_scalar(ADOPTIONS)
+        .bind(RuntimePolicy::COMPONENT)
+        .fetch_all(fixture.store.pool())
+        .await
+        .unwrap();
     assert_eq!(adoptions, vec![2]);
     assert_eq!(adopted_event_count(&fixture.store).await, 2);
     let consumer = Uuid::new_v4();

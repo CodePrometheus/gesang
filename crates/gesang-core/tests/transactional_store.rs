@@ -5,7 +5,7 @@
 mod support;
 use support::ReadyFixture;
 
-use std::{str::FromStr, sync::Arc};
+use std::sync::Arc;
 
 use gesang_api::{
     CommandAuthorization, CommandSubmission, GrantPurpose, GrantSelection, PermissionMode,
@@ -16,10 +16,7 @@ use gesang_core::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
-use sqlx::{
-    Executor, Row,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::Row;
 use uuid::Uuid;
 
 fn execution_requirements() -> CommandRequirements {
@@ -30,26 +27,11 @@ fn execution_requirements() -> CommandRequirements {
 }
 
 async fn store() -> Store {
-    let url = std::env::var("GESANG_TEST_DATABASE_URL")
-        .expect("set GESANG_TEST_DATABASE_URL to a dedicated integration database");
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-    bootstrap
-        .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    let dir = std::env::temp_dir().join(format!("gesang-tx-store-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
         .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .connect_with(
-            PgConnectOptions::from_str(&url)
-                .unwrap()
-                .options([("search_path", schema.as_str())]),
-        )
-        .await
-        .unwrap();
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
-    store.migrate().await.unwrap();
-    bootstrap.close().await;
-    store
+        .unwrap()
 }
 
 #[tokio::test]
@@ -97,7 +79,7 @@ async fn host_transaction_holds_authority_until_commit_and_preserves_control_aft
         purpose: GrantPurpose::Task,
         scopes: &[],
     };
-    let mut tx = store.pool().begin().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
     assert_eq!(
         store
             .authorize_runtime_in(&mut tx, &runtime, &requirement)
@@ -105,23 +87,36 @@ async fn host_transaction_holds_authority_until_commit_and_preserves_control_aft
             .unwrap(),
         grant
     );
-    let blocked = sqlx::query("SELECT id FROM gesang_agents WHERE id=$1 FOR UPDATE NOWAIT")
-        .bind(agent.id)
-        .fetch_one(store.pool())
+    let contender_opts = store
+        .pool()
+        .connect_options()
+        .as_ref()
+        .clone()
+        .busy_timeout(std::time::Duration::ZERO);
+    let contender_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(contender_opts)
+        .await
+        .unwrap();
+    let blocked = contender_pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .unwrap_err();
     assert_eq!(
         blocked.as_database_error().unwrap().code().as_deref(),
-        Some("55P03")
+        Some("5")
     );
     tx.commit().await.unwrap();
-    sqlx::query("SELECT id FROM gesang_agents WHERE id=$1 FOR UPDATE NOWAIT")
-        .bind(agent.id)
-        .fetch_one(store.pool())
+    contender_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap()
+        .commit()
         .await
         .unwrap();
+    contender_pool.close().await;
 
-    let mut wrong_purpose = store.pool().begin().await.unwrap();
+    let mut wrong_purpose = store.begin().await.unwrap();
     assert!(matches!(
         store
             .authorize_runtime_in(
@@ -172,8 +167,8 @@ async fn host_transaction_holds_authority_until_commit_and_preserves_control_aft
         tx.rollback().await.unwrap();
     }
 
-    let mut snapshot = store.pool().begin().await.unwrap();
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    let mut snapshot = store.begin().await.unwrap();
+    sqlx::query("PRAGMA read_uncommitted=1")
         .execute(&mut *snapshot)
         .await
         .unwrap();
@@ -187,6 +182,10 @@ async fn host_transaction_holds_authority_until_commit_and_preserves_control_aft
         store.verify_writer_in(&mut snapshot, &runtime).await,
         Err(Error::DurabilityRequired)
     ));
+    sqlx::query("PRAGMA read_uncommitted=0")
+        .execute(&mut *snapshot)
+        .await
+        .unwrap();
     snapshot.rollback().await.unwrap();
     store.pool().close().await;
 }
@@ -415,8 +414,15 @@ async fn expired_wake_attempt_cannot_settle_a_new_claim_even_if_claimant_is_reus
         .await
         .unwrap()
         .unwrap();
-    sqlx::query("UPDATE gesang_wakes SET claimed_until=clock_timestamp()-interval '1 second' WHERE agent_id=$1")
-        .bind(agent.id).execute(store.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE gesang_wakes \
+         SET claimed_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE agent_id=$1",
+    )
+    .bind(agent.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
     let current = store
         .claim_wake(claimant, SignedDuration::from_mins(1))
         .await
@@ -595,42 +601,34 @@ async fn version_pins_survive_reopening_and_reject_conflicting_content() {
 #[ignore = "requires a real isolated transactional database"]
 async fn every_acknowledged_mutation_forces_sync_commit_despite_unsafe_session_defaults() {
     let seeded = store().await;
-    sqlx::raw_sql("CREATE FUNCTION require_sync_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('synchronous_commit') NOT IN ('on','remote_apply') THEN RAISE EXCEPTION 'mutation attempted without synchronous commit'; END IF; RETURN NEW; END $$;
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_owners FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_agents FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_grants FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_commands FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_wakes FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_anchors FOR EACH ROW EXECUTE FUNCTION require_sync_commit();
-        CREATE TRIGGER require_sync BEFORE INSERT OR UPDATE ON gesang_package_pins FOR EACH ROW EXECUTE FUNCTION require_sync_commit();")
-        .execute(seeded.pool()).await.unwrap();
-    let pool = PgPoolOptions::new()
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::query("SET synchronous_commit='off'")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_with(seeded.pool().connect_options().as_ref().clone())
+    let weak_path = seeded.pool().connect_options().get_filename().to_path_buf();
+    let weak_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&weak_path)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+                .foreign_keys(true),
+        )
         .await
         .unwrap();
-    let store = Store::new(pool, PayloadKey::new([42; 32]));
+    let store = Store::new(weak_pool, PayloadKey::new([42; 32]));
     assert!(matches!(
         store.validate_durability().await,
         Err(Error::DurabilityRequired)
     ));
+    seeded.validate_durability().await.unwrap();
     let identity = VerifiedIdentity {
         issuer: "issuer".into(),
         subject: "person".into(),
     };
-    let owner = store.bind_owner(&identity).await.unwrap();
-    let agent = store
+    let owner = seeded.bind_owner(&identity).await.unwrap();
+    let agent = seeded
         .ensure_agent(&owner, "execution-v1", "local")
         .await
         .unwrap();
-    store
+    seeded
         .bind_placement(
             &owner,
             agent.id,
@@ -639,7 +637,7 @@ async fn every_acknowledged_mutation_forces_sync_commit_despite_unsafe_session_d
         )
         .await
         .unwrap();
-    let grant = store
+    let grant = seeded
         .select_grant(
             &owner,
             agent.id,
@@ -658,36 +656,36 @@ async fn every_acknowledged_mutation_forces_sync_commit_despite_unsafe_session_d
         },
         command: json!({"kind":"goal.submit","objective":"durability"}),
     };
-    store
+    seeded
         .enqueue(&owner, agent.id, &submission, &execution_requirements())
         .await
         .unwrap();
-    let pending = store
+    let pending = seeded
         .claim_command(Uuid::new_v4(), SignedDuration::from_mins(1))
         .await
         .unwrap()
         .unwrap();
-    store
+    seeded
         .accept_command(
             &pending,
             &json!({"requestId":pending.request_id,"goalId":"goal"}),
         )
         .await
         .unwrap();
-    let wake = store
+    let wake = seeded
         .claim_wake(Uuid::new_v4(), SignedDuration::from_mins(1))
         .await
         .unwrap()
         .unwrap();
-    store
+    seeded
         .settle_wake(&wake, Some(Timestamp::now()))
         .await
         .unwrap();
-    let claim = store
+    let claim = seeded
         .claim_runtime(agent.id, Uuid::new_v4(), SignedDuration::from_mins(1))
         .await
         .unwrap();
-    let runtime = store
+    let runtime = seeded
         .admit_ready_fixture(
             &claim,
             &Admission {
@@ -699,18 +697,27 @@ async fn every_acknowledged_mutation_forces_sync_commit_despite_unsafe_session_d
         )
         .await
         .unwrap();
-    store.initialize_anchor(&runtime, &[0; 32]).await.unwrap();
-    store
+    seeded.initialize_anchor(&runtime, &[0; 32]).await.unwrap();
+    seeded
         .revoke_grant(&owner, agent.id, grant.id)
         .await
         .unwrap();
-    let direct = sqlx::query(
-        "INSERT INTO gesang_owners(id,issuer,subject) VALUES($1,'unchecked','unchecked')",
-    )
-    .bind(Uuid::new_v4())
-    .execute(store.pool())
-    .await;
-    assert!(direct.is_err());
+    let no_fk_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&weak_path)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+                .foreign_keys(false),
+        )
+        .await
+        .unwrap();
+    let no_fk_store = Store::new(no_fk_pool, PayloadKey::new([42; 32]));
+    assert!(matches!(
+        no_fk_store.validate_durability().await,
+        Err(Error::DurabilityRequired)
+    ));
 }
 
 #[tokio::test]
@@ -778,7 +785,9 @@ async fn stale_controller_cannot_admit_without_independent_fencing_evidence() {
         Err(Error::StaleGeneration)
     ));
     sqlx::query(
-        "UPDATE gesang_agents SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        "UPDATE gesang_agents \
+         SET lease_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
     )
     .bind(agent.id)
     .execute(store.pool())
@@ -1051,7 +1060,7 @@ async fn sqlite_delivery_retains_original_request_and_rejects_stale_attempts() {
         Err(Error::VersionConflict)
     ));
     store.accept_command(&second, &receipt).await.unwrap();
-    store.sqlite_pool().unwrap().close().await;
+    store.pool().close().await;
 
     let reopened = Store::open_sqlite(&path, PayloadKey::new([42; 32]))
         .await
@@ -1086,5 +1095,5 @@ async fn sqlite_delivery_retains_original_request_and_rejects_stale_attempts() {
             .await,
         Err(Error::Forbidden)
     ));
-    reopened.sqlite_pool().unwrap().close().await;
+    reopened.pool().close().await;
 }

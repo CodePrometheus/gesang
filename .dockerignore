@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+target
+**/node_modules
+apps/web/dist
+apps/android/.gradle
+apps/android/**/build
+gesang-data
+*.log
+*.token
+*.key
+.env
+.env.*
+!.env.example
+.DS_Store

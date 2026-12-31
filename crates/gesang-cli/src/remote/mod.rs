@@ -7,10 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use chopin_protocol::{ConversationState, GoalCommand, GoalGrant, PublishedArtifact};
 use gesang_api::{
-    AgentEvent, AgentEventKind, CommandAuthorization, GoalArtifactsResponse, JsonFieldRule,
-    JsonMatchCondition, ScheduleDefinition, ScheduleSpec, WebhookFilter, WebhookTriggerDefinition,
+    AgentEvent, AgentEventKind, CommandAuthorization, ConversationState, GoalArtifactsResponse,
+    GoalCommand, GoalGrant, JsonFieldRule, JsonMatchCondition, PublishedArtifact,
+    ScheduleDefinition, ScheduleSpec, WebhookFilter, WebhookTriggerDefinition,
 };
 use gesang_client::{
     Client, GrantView, LearningAction, LearningSettingsChange, NumberChange, Permission, TextChange,
@@ -92,8 +92,8 @@ pub struct PsOptions {
 pub struct AttachOptions {
     /// Optional goal identifier to observe (subscribes to all agent events when omitted).
     pub goal_id: Option<String>,
-    /// Optional SSE `Last-Event-ID` cursor to resume from.
-    pub last_event_id: Option<u64>,
+    /// Optional SSE `Last-Event-ID` cursor to resume from (`<bootId>:<seq>` or numeric).
+    pub last_event_id: Option<String>,
     /// Optional agent UUID override.
     pub agent: Option<String>,
     /// Emit machine-readable JSON lines.
@@ -486,7 +486,7 @@ pub async fn run_attach(ctx: &RemoteContext, options: AttachOptions) -> Result<(
         &resolved.client,
         &agent_id,
         options.goal_id.as_deref(),
-        options.last_event_id,
+        options.last_event_id.as_deref(),
         options.json,
     )
     .await
@@ -1106,7 +1106,7 @@ async fn stream_until_done(
     client: &Client,
     agent_id: &str,
     goal_id: Option<&str>,
-    last_event_id: Option<u64>,
+    last_event_id: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
     let mut stream = client
@@ -1140,6 +1140,10 @@ async fn stream_until_done(
 }
 
 fn print_event(event: &AgentEvent) {
+    let cursor = event
+        .event_id
+        .clone()
+        .unwrap_or_else(|| event.id.to_string());
     match event.kind {
         AgentEventKind::Snapshot => {
             let status = event
@@ -1148,12 +1152,11 @@ fn print_event(event: &AgentEvent) {
                 .and_then(|s| s.get("status").or_else(|| s.pointer("/snapshot/status")))
                 .and_then(|v| v.as_str())
                 .unwrap_or("snapshot");
-            println!("[{}] goal={:?} status={status}", event.id, event.goal_id);
+            println!("[{cursor}] goal={:?} status={status}", event.goal_id);
         }
         AgentEventKind::Update => {
             println!(
-                "[{}] update goal={:?} changed={}",
-                event.id,
+                "[{cursor}] update goal={:?} changed={}",
                 event.goal_id,
                 event.changed_paths.as_ref().map_or_else(
                     || "{}".into(),
@@ -1162,7 +1165,37 @@ fn print_event(event: &AgentEvent) {
             );
         }
         AgentEventKind::ResyncRequired => {
-            println!("[{}] resync_required", event.id);
+            println!("[{cursor}] resync_required");
+        }
+        AgentEventKind::GoalUpdated => {
+            let status = event
+                .data
+                .as_ref()
+                .and_then(|d| d.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("updated");
+            println!(
+                "[{cursor}] goal.updated goal={:?} status={status}",
+                event.goal_id
+            );
+        }
+        AgentEventKind::ConversationLive => {
+            println!(
+                "[{cursor}] conversation.live conversation={:?}",
+                event.conversation_id
+            );
+        }
+        AgentEventKind::ConversationEntry => {
+            println!(
+                "[{cursor}] conversation.entry conversation={:?}",
+                event.conversation_id
+            );
+        }
+        AgentEventKind::RsiUpdated => {
+            println!("[{cursor}] rsi.updated");
+        }
+        AgentEventKind::Reset => {
+            println!("[reset] cursor expired; refresh snapshots");
         }
     }
 }
@@ -1172,6 +1205,7 @@ fn is_terminal_event(event: &AgentEvent) -> bool {
         .state
         .as_ref()
         .and_then(|s| s.get("status").or_else(|| s.pointer("/snapshot/status")))
+        .or_else(|| event.data.as_ref().and_then(|d| d.get("status")))
         .and_then(|v| v.as_str());
     matches!(status, Some("completed" | "stopped" | "failed"))
 }

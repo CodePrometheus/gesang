@@ -5,12 +5,9 @@
 mod support;
 use support::ReadyFixture;
 
-use std::{
-    str::FromStr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -22,10 +19,6 @@ use gesang_core::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use uuid::Uuid;
 
 struct Fixture {
@@ -37,25 +30,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let url = std::env::var("GESANG_TEST_DATABASE_URL").expect("integration database required");
-        let schema = format!("test_{}", Uuid::new_v4().simple());
-        let bootstrap = PgPoolOptions::new().connect(&url).await.unwrap();
-        bootstrap
-            .execute(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        let dir = std::env::temp_dir().join(format!("gesang-custody-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_sqlite(&dir.join("platform.sqlite"), PayloadKey::new([42; 32]))
             .await
             .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                PgConnectOptions::from_str(&url)
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        bootstrap.close().await;
-        let store = Store::new(pool, PayloadKey::new([42; 32]));
-        store.migrate().await.unwrap();
         Self::from_store(store).await
     }
 
@@ -514,7 +493,15 @@ async fn revocation_invalidates_cached_runtime_and_recovers_retirement_before_re
             .unwrap()
             .retirement_pending
     );
-    sqlx::query("UPDATE gesang_runtime_retirements SET claimed_until=clock_timestamp()-interval '1 second' WHERE id=$1").bind(obsolete.id).execute(fixture.store.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE gesang_runtime_retirements \
+         SET claimed_until=(CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER) * 1000) - 1000000 \
+         WHERE id=$1",
+    )
+    .bind(obsolete.id)
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
     provider.unavailable.store(false, Ordering::SeqCst);
     assert!(
         kernel(&fixture.store, provider.clone())

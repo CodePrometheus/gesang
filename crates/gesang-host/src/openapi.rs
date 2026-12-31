@@ -2,16 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use chopin_protocol::{
-    ConversationState, CorrectionKind, GoalCommand, GoalPage, GoalSnapshot, HeldChange, LoopChange,
-    LoopSettings, LoopSettingsPatch, LoopStanding, ModelChoices, ModelSettingsSnapshot,
-    PublishedArtifact,
-};
 use gesang_api::{
-    AgentEvent, ApiProblem, CommandReceipt, CommandSubmission, GoalArtifactsResponse, Grant,
-    GrantSelection, ModelSettingsUpdate, RsiCorrectionAnswerRequest, RsiDecisionRequest,
+    AgentEvent, ApiProblem, CommandReceipt, CommandSubmission, ConversationState, CorrectionKind,
+    DevicePushRegistration, DeviceSummary, GoalArtifactsResponse, GoalCommand, GoalPage,
+    GoalSnapshot, Grant, GrantSelection, HeldChange, LoopChange, LoopSettings, LoopSettingsPatch,
+    LoopStanding, ModelChoices, ModelSettingsSnapshot, ModelSettingsUpdate, PublishedArtifact,
+    PushRegistration, RsiCorrectionAnswerRequest, RsiDecisionRequest, RsiEvolveResult, RsiSummary,
     RsiUndoRequest, Schedule, ScheduleDefinition, ServerConfiguration, SessionSnapshot,
-    WebhookIngestResponse, WebhookTrigger, WebhookTriggerDefinition,
+    TranscriptPage, WebhookIngestResponse, WebhookTrigger, WebhookTriggerDefinition,
 };
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Map, Value, json};
@@ -53,6 +51,12 @@ pub fn document() -> Value {
     );
     register::<LoopSettingsPatch>(&mut generator, &mut schemas, "LoopSettingsPatch");
     register::<LoopSettings>(&mut generator, &mut schemas, "LoopSettings");
+    register::<RsiSummary>(&mut generator, &mut schemas, "RsiSummary");
+    register::<RsiEvolveResult>(&mut generator, &mut schemas, "RsiEvolveResult");
+    register::<TranscriptPage>(&mut generator, &mut schemas, "TranscriptPage");
+    register::<Vec<DeviceSummary>>(&mut generator, &mut schemas, "DeviceSummaryList");
+    register::<PushRegistration>(&mut generator, &mut schemas, "PushRegistration");
+    register::<DevicePushRegistration>(&mut generator, &mut schemas, "DevicePushRegistration");
     register::<Schedule>(&mut generator, &mut schemas, "Schedule");
     register::<Vec<Schedule>>(&mut generator, &mut schemas, "ScheduleList");
     register::<ScheduleDefinition>(&mut generator, &mut schemas, "ScheduleDefinition");
@@ -384,7 +388,124 @@ pub fn document() -> Value {
         }
     });
     add_trigger_paths(&mut doc);
+    add_v1_extension_paths(&mut doc);
     doc
+}
+
+fn add_v1_extension_paths(doc: &mut Value) {
+    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+        return;
+    };
+    paths.insert(
+        "/v1/agents/{agent_id}/improvement-grant".into(),
+        json!({
+            "put": {
+                "operationId": "selectImprovementGrant",
+                "summary": "Atomically replace and select the agent's independent RSI improvement grant",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("agent_id")],
+                "requestBody": json_request("GrantSelection"),
+                "responses": merge_responses("200", json_response("Active improvement grant", "Grant"))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/agents/{agent_id}/improvement-grant/{grant_id}".into(),
+        json!({
+            "delete": {
+                "operationId": "revokeImprovementGrant",
+                "summary": "Idempotently revoke an RSI improvement grant without affecting task grants",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("agent_id"), uuid_path("grant_id")],
+                "responses": merge_responses("204", json!({ "description": "Improvement grant revoked" }))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/agents/{agent_id}/rsi/summary".into(),
+        json!({
+            "get": {
+                "operationId": "getRsiSummary",
+                "summary": "Read combined cloud RSI standing, settings, changes, corrections, and held items",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("agent_id")],
+                "responses": merge_responses("200", json_response("RSI summary", "RsiSummary"))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/agents/{agent_id}/rsi/evolve".into(),
+        json!({
+            "post": {
+                "operationId": "triggerRsiEvolve",
+                "summary": "Trigger one cloud RSI evolution round under Improvement authority",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("agent_id")],
+                "responses": merge_responses("202", json_response("Evolution trigger result", "RsiEvolveResult"))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/agents/{agent_id}/conversations/{conversation_id}/entries".into(),
+        json!({
+            "get": {
+                "operationId": "listConversationEntries",
+                "summary": "List durable transcript entries with opaque cursor pagination",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [
+                    uuid_path("agent_id"),
+                    { "name": "conversation_id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } },
+                    { "name": "limit", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 1 } },
+                    { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "atOrBefore", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                ],
+                "responses": merge_responses("200", json_response("Transcript page", "TranscriptPage"))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/devices".into(),
+        json!({
+            "get": {
+                "operationId": "listDevices",
+                "summary": "List authorized devices for the authenticated owner",
+                "security": [{ "bearerAuth": [] }],
+                "responses": merge_responses("200", json_response("Device list", "DeviceSummaryList"))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/devices/{device_id}".into(),
+        json!({
+            "delete": {
+                "operationId": "revokeDevice",
+                "summary": "Immediately revoke a single device session and its push registration",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("device_id")],
+                "responses": merge_responses("204", json!({ "description": "Device revoked" }))
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/devices/{device_id}/push".into(),
+        json!({
+            "put": {
+                "operationId": "registerDevicePush",
+                "summary": "Register a UnifiedPush or FCM destination for the authenticated device",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("device_id")],
+                "requestBody": json_request("PushRegistration"),
+                "responses": merge_responses("200", json_response("Registered push status", "DevicePushRegistration"))
+            },
+            "delete": {
+                "operationId": "revokeDevicePush",
+                "summary": "Revoke a device push destination",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [uuid_path("device_id")],
+                "responses": merge_responses("204", json!({ "description": "Push destination revoked" }))
+            }
+        }),
+    );
 }
 
 fn add_trigger_paths(doc: &mut Value) {

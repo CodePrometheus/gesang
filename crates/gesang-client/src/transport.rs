@@ -10,11 +10,11 @@ use uuid::Uuid;
 use crate::{ClientError, GrantView, Permission, ReceiptView, Scope, SessionView};
 
 /// A deployment-scoped connection pool; dropping it does not stop cloud execution.
+#[derive(uniffi::Object)]
 pub struct Client {
     pub(crate) http: HttpClient,
     pub(crate) endpoint: Url,
     authorization: Option<header::HeaderValue>,
-    pub(crate) tls: Arc<rustls::ClientConfig>,
     pub(crate) allow_insecure_local: bool,
     pub(crate) goals: Arc<crate::goals::GoalCache>,
 }
@@ -25,6 +25,7 @@ impl std::fmt::Debug for Client {
     }
 }
 
+#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Register the configured Firebase installation after explicit device consent.
     pub async fn register_device_push(
@@ -61,6 +62,29 @@ impl Client {
         Ok(())
     }
 
+    /// Register a UnifiedPush endpoint after explicit device consent.
+    pub async fn register_unified_push(
+        &self,
+        device_id: String,
+        endpoint: String,
+    ) -> Result<(), ClientError> {
+        let id = checked_id(&device_id, "deviceId")?;
+        let request = unified_push_registration(&endpoint, self.allow_insecure_local)?;
+        let registered: gesang_api::DevicePushRegistration = self
+            .send_json(
+                Method::PUT,
+                &["v1", "devices", &device_id, "push"],
+                &request,
+            )
+            .await?;
+        if registered.device_id != id
+            || registered.status != gesang_api::PushRegistrationStatus::Registered
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(())
+    }
+
     /// Revoke the server destination once; a lost response must remain visibly uncertain.
     pub async fn revoke_device_push(&self, device_id: String) -> Result<(), ClientError> {
         checked_id(&device_id, "deviceId")?;
@@ -79,6 +103,7 @@ impl Client {
         Ok(())
     }
 
+    #[uniffi::constructor]
     /// Connect to an HTTPS deployment; plaintext is restricted to explicit local development.
     pub fn new(
         endpoint: String,
@@ -119,7 +144,6 @@ impl Client {
             http,
             endpoint,
             authorization,
-            tls,
             allow_insecure_local,
             goals: Default::default(),
         }))
@@ -173,6 +197,48 @@ impl Client {
         Ok(())
     }
 
+    /// Persist an independent Cloud RSI improvement grant isolated from normal task permission.
+    pub async fn select_improvement_grant(
+        &self,
+        agent_id: String,
+        permission: Permission,
+        scopes: Vec<Scope>,
+    ) -> Result<GrantView, ClientError> {
+        checked_id(&agent_id, "agentId")?;
+        let selection = GrantSelection {
+            mode: permission.into(),
+            scopes: scopes.into_iter().map(Into::into).collect(),
+        };
+        let grant: Grant = self
+            .send_json(
+                Method::PUT,
+                &["v1", "agents", &agent_id, "improvement-grant"],
+                &selection,
+            )
+            .await?;
+        Ok(grant.into())
+    }
+
+    /// Revoke the independent Cloud RSI improvement grant without affecting task permission.
+    pub async fn revoke_improvement_grant(
+        &self,
+        agent_id: String,
+        grant_id: String,
+    ) -> Result<(), ClientError> {
+        checked_id(&agent_id, "agentId")?;
+        checked_id(&grant_id, "grantId")?;
+        let response = self
+            .request(
+                Method::DELETE,
+                self.url(&["v1", "agents", &agent_id, "improvement-grant", &grant_id])?,
+            )
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        check_response(response).await?;
+        Ok(())
+    }
+
     /// Query the original receipt without creating another execution request.
     pub async fn request_status(&self, request_id: String) -> Result<ReceiptView, ClientError> {
         checked_id(&request_id, "requestId")?;
@@ -180,17 +246,16 @@ impl Client {
             self.get(&["v1", "requests", &request_id]).await?;
         receipt.try_into()
     }
+}
 
+impl Client {
     /// Fetch the authoritative OpenAPI 3.1 document from the server.
     pub async fn openapi(&self) -> Result<serde_json::Value, ClientError> {
         self.get(&["v1", "openapi.json"]).await
     }
 
     /// List available models and the deployment's default selection for `agent_id`.
-    pub async fn models(
-        &self,
-        agent_id: &str,
-    ) -> Result<chopin_protocol::ModelChoices, ClientError> {
+    pub async fn models(&self, agent_id: &str) -> Result<gesang_api::ModelChoices, ClientError> {
         checked_id(agent_id, "agentId")?;
         self.get(&["v1", "agents", agent_id, "models"]).await
     }
@@ -199,7 +264,7 @@ impl Client {
     pub async fn model_settings(
         &self,
         agent_id: &str,
-    ) -> Result<chopin_protocol::ModelSettingsSnapshot, ClientError> {
+    ) -> Result<gesang_api::ModelSettingsSnapshot, ClientError> {
         checked_id(agent_id, "agentId")?;
         self.get(&["v1", "agents", agent_id, "model-settings"])
             .await
@@ -310,34 +375,6 @@ impl Client {
 }
 
 impl Client {
-    pub(crate) async fn engine(
-        &self,
-        agent_id: &str,
-    ) -> Result<chopin_protocol::ChordClient, ClientError> {
-        checked_id(agent_id, "agentId")?;
-        let authorization = self
-            .authorization
-            .as_ref()
-            .ok_or(ClientError::AuthenticationRequired)?;
-        let token = authorization
-            .to_str()
-            .map_err(|_| ClientError::InvalidResponse)?
-            .strip_prefix("Bearer ")
-            .ok_or(ClientError::InvalidResponse)?;
-        let mut url = self.url(&["v1", "agents", agent_id, "connect"])?;
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme)
-            .map_err(|_| ClientError::InvalidResponse)?;
-        chopin_protocol::ChordClient::connect_with(
-            url.as_str(),
-            token,
-            chopin_protocol::TlsConnector::Rustls(self.tls.clone()),
-            chopin_protocol::ConnectionOptions::default(),
-        )
-        .await
-        .map_err(crate::observation::protocol_error)
-    }
-
     pub(crate) fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
         let request = self.http.request(method, url);
         match &self.authorization {
@@ -426,6 +463,18 @@ pub(crate) async fn check_response(
         StatusCode::FORBIDDEN => Err(ClientError::PermissionDenied),
         StatusCode::NOT_FOUND => Err(ClientError::NotFound),
         StatusCode::CONFLICT => Err(ClientError::Conflict),
+        StatusCode::PRECONDITION_REQUIRED => {
+            let val: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|_| ClientError::InvalidResponse)?;
+            let action_scope = val
+                .get("actionScope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("security_settings")
+                .to_owned();
+            Err(ClientError::StepUpRequired { action_scope })
+        }
         _ => {
             let problem = response
                 .json::<ApiProblem>()
@@ -440,10 +489,7 @@ fn validated_endpoint(value: &str, allow_insecure_local: bool) -> Result<Url, Cl
     let mut endpoint = Url::parse(value).map_err(|_| ClientError::InvalidAddress {
         reason: "Use a complete HTTPS address.".into(),
     })?;
-    let local = matches!(
-        endpoint.host_str(),
-        Some("localhost" | "127.0.0.1" | "[::1]" | "::1" | "10.0.2.2")
-    );
+    let local = is_local_host(endpoint.host_str());
     if endpoint.scheme() != "https"
         && !(allow_insecure_local && local && endpoint.scheme() == "http")
     {
@@ -465,6 +511,48 @@ fn validated_endpoint(value: &str, allow_insecure_local: bool) -> Result<Url, Cl
         endpoint.set_path(&format!("{}/", endpoint.path()));
     }
     Ok(endpoint)
+}
+
+fn is_local_host(host: Option<&str>) -> bool {
+    matches!(
+        host,
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1" | "10.0.2.2")
+    )
+}
+
+fn unified_push_registration(
+    endpoint: &str,
+    allow_insecure_local: bool,
+) -> Result<gesang_api::PushRegistration, ClientError> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidInput {
+            field: "pushTarget".into(),
+        });
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| ClientError::InvalidInput {
+        field: "pushTarget".into(),
+    })?;
+    let local = is_local_host(parsed.host_str());
+    let scheme_ok =
+        parsed.scheme() == "https" || (allow_insecure_local && local && parsed.scheme() == "http");
+    if !scheme_ok
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ClientError::InvalidInput {
+            field: "pushTarget".into(),
+        });
+    }
+    Ok(gesang_api::PushRegistration {
+        provider: gesang_api::PushProvider::UnifiedPush,
+        project_id: String::new(),
+        target: gesang_api::PushTarget::UnifiedPush {
+            endpoint: trimmed.to_owned(),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -504,6 +592,255 @@ mod tests {
                 false
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn unified_push_wire_payload_matches_v1_contract() {
+        let payload = unified_push_registration("https://ntfy.example/upXYZ?up=1", false).unwrap();
+        let json: serde_json::Value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "provider": "unified_push",
+                "projectId": "",
+                "target": {
+                    "kind": "unified_push",
+                    "endpoint": "https://ntfy.example/upXYZ?up=1"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn unified_push_endpoint_validation_enforces_transport_boundaries() {
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://ntfy.example/topic",
+            "https://user:pass@ntfy.example/topic",
+            "https://ntfy.example/topic#secret",
+        ] {
+            assert!(
+                unified_push_registration(invalid, false).is_err(),
+                "expected rejection for {invalid}"
+            );
+            assert!(
+                unified_push_registration(invalid, true).is_err(),
+                "expected rejection in local mode for {invalid}"
+            );
+        }
+        assert!(unified_push_registration("http://127.0.0.1:8085/up1", false).is_err());
+        assert!(unified_push_registration("http://127.0.0.1:8085/up1?up=1", true).is_ok());
+        assert!(unified_push_registration("http://10.0.2.2:8085/up1", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn register_unified_push_sends_exact_put_request_and_checks_ack() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device_id = Uuid::new_v4();
+        let endpoint = format!("http://{addr}/up-topic?up=1");
+        let expected_path = format!("/v1/devices/{device_id}/push");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&raw[..pos]).unwrap();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + content_length {
+                        let body = raw[pos + 4..pos + 4 + content_length].to_vec();
+                        let response_body = serde_json::json!({
+                            "deviceId": device_id,
+                            "status": "registered"
+                        })
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response_body.len(),
+                            response_body
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        return (headers.to_owned(), body);
+                    }
+                }
+            }
+            panic!("incomplete HTTP request");
+        });
+
+        let client = Client::new(format!("http://{addr}"), Some("tok-1".into()), true).unwrap();
+        client
+            .register_unified_push(device_id.to_string(), endpoint.clone())
+            .await
+            .unwrap();
+
+        let (headers, body) = server.await.unwrap();
+        let request_line = headers.lines().next().unwrap();
+        assert_eq!(request_line, format!("PUT {expected_path} HTTP/1.1"));
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-1"))
+        );
+        let sent_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            sent_json,
+            serde_json::json!({
+                "provider": "unified_push",
+                "projectId": "",
+                "target": {
+                    "kind": "unified_push",
+                    "endpoint": endpoint
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn register_unified_push_rejects_mismatched_or_revoked_ack() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device_id = Uuid::new_v4();
+        let wrong_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            for response_json in [
+                serde_json::json!({ "deviceId": wrong_id, "status": "registered" }),
+                serde_json::json!({ "deviceId": device_id, "status": "revoked" }),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let body = response_json.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = Client::new(format!("http://{addr}"), None, true).unwrap();
+        let endpoint = format!("http://{addr}/up-topic");
+        for _ in 0..2 {
+            let err = client
+                .register_unified_push(device_id.to_string(), endpoint.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidResponse));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn improvement_grant_session_select_and_revoke_round_trip() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let owner_id = Uuid::new_v4();
+        let agent_id = Uuid::new_v4();
+        let grant_id = Uuid::new_v4();
+        let expected_grant_path = format!("/v1/agents/{agent_id}/improvement-grant");
+        let expected_revoke_path = format!("/v1/agents/{agent_id}/improvement-grant/{grant_id}");
+
+        let grant_json = serde_json::json!({
+            "id": grant_id,
+            "agentId": agent_id,
+            "purpose": "improvement",
+            "version": 3,
+            "mode": "full_access",
+            "scopes": [],
+            "revokedAt": null
+        });
+        let session_json = serde_json::json!({
+            "ownerId": owner_id,
+            "agent": {
+                "id": agent_id,
+                "ownerId": owner_id,
+                "engine": "chopin",
+                "createdAt": "2026-12-20T00:00:00Z"
+            },
+            "grant": null,
+            "improvementGrant": grant_json
+        });
+
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in [
+                ("200 OK", session_json.to_string()),
+                ("200 OK", grant_json.to_string()),
+                ("204 No Content", String::new()),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                requests.push(raw.lines().next().unwrap_or_default().to_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let client = Client::new(format!("http://{addr}"), Some("tok-imp".into()), true).unwrap();
+        let session = client.session().await.unwrap();
+        assert_eq!(
+            session.improvement_grant.as_ref().map(|g| g.id.as_str()),
+            Some(grant_id.to_string().as_str())
+        );
+        let selected = client
+            .select_improvement_grant(agent_id.to_string(), Permission::FullAccess, vec![])
+            .await
+            .unwrap();
+        assert_eq!(selected.id, grant_id.to_string());
+        assert_eq!(selected.version, 3);
+        client
+            .revoke_improvement_grant(agent_id.to_string(), grant_id.to_string())
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                "GET /v1/self HTTP/1.1".to_owned(),
+                format!("PUT {expected_grant_path} HTTP/1.1"),
+                format!("DELETE {expected_revoke_path} HTTP/1.1"),
+            ]
         );
     }
 }

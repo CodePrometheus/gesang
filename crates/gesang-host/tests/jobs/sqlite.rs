@@ -92,7 +92,7 @@ fn broker(
         forward: None,
     });
     let broker = Broker::with_ledger(
-        LedgerStore::Sqlite(store.sqlite_pool().unwrap().clone()),
+        LedgerStore::Sqlite(store.pool().clone()),
         Ledger::new(JobKey::new([31; 32])),
         authority.clone(),
         worker.clone(),
@@ -169,7 +169,7 @@ async fn sqlite_reopens_original_operation_and_fences_new_execution() {
     }
     let path = std::env::temp_dir().join(format!("gesang-jobs-{}.sqlite", Uuid::new_v4()));
     let store = open(&path).await;
-    let pool = store.sqlite_pool().unwrap();
+    let pool = store.pool();
     let mut schema = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     sqlx::raw_sql(SQLITE_SCHEMA_V1)
         .execute(&mut *schema)
@@ -263,7 +263,7 @@ async fn sqlite_reopens_original_operation_and_fences_new_execution() {
     assert!(!status.success());
 
     let reopened = open(&path).await;
-    let pool = reopened.sqlite_pool().unwrap();
+    let pool = reopened.pool();
     let (broker, worker, key, authority) = broker(&reopened, worker_id);
     let caller = authority
         .authenticate(key.issue(&runtime).unwrap().expose())
