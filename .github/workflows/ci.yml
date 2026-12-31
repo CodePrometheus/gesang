@@ -75,11 +75,11 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-      - name: Run unit tests and assemble debug APK
+      - name: Run unit tests and assemble debug and release APKs
         env:
           GESANG_ANDROID_ABIS: "arm64-v8a"
           GESANG_NATIVE_PROFILE: "dev"
-        run: apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug
+        run: apps/android/gradlew -p apps/android :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug :app:assembleRelease --no-daemon
       - name: Upload no-GMS debug APK
         uses: actions/upload-artifact@v4
         with:

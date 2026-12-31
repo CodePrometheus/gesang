@@ -28,10 +28,18 @@ jobs:
         run: |
           pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk run build
           pnpm --dir apps/web install --frozen-lockfile && pnpm --dir apps/web run build
+      - name: Package hot web bundle tarball
+        run: |
+          mkdir -p dist
+          tar -czf dist/gesang-web-bundle.tar.gz -C apps/web/dist .
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: apps/web/dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: dist/gesang-web-bundle.tar.gz
 
   build-server:
     needs: build-web
@@ -127,20 +135,42 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/cmdline-tools/23.0/bin" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+      - name: Configure Android release signing keystore
+        env:
+          GESANG_KEYSTORE_BASE64: ${{ secrets.GESANG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GESANG_KEYSTORE_BASE64:-}" ]; then
+            python3 -c 'import base64, os, pathlib; p = pathlib.Path(os.environ["RUNNER_TEMP"]) / "gesang-release.p12"; p.write_bytes(base64.b64decode(os.environ["GESANG_KEYSTORE_BASE64"])); os.chmod(p, 0o600)'
+            echo "GESANG_KEYSTORE_PATH=$RUNNER_TEMP/gesang-release.p12" >> "$GITHUB_ENV"
+          fi
       - name: Build signed no-GMS APK
         env:
           GESANG_ANDROID_ABIS: "arm64-v8a"
+          GESANG_KEYSTORE_PASSWORD: ${{ secrets.GESANG_KEYSTORE_PASSWORD }}
+          GESANG_KEY_ALIAS: ${{ secrets.GESANG_KEY_ALIAS }}
+          GESANG_KEY_PASSWORD: ${{ secrets.GESANG_KEY_PASSWORD }}
         run: |
-          apps/android/gradlew -p apps/android :app:assembleRelease
+          set -euo pipefail
+          apps/android/gradlew -p apps/android :app:assembleRelease --no-daemon
           mkdir -p dist
-          cp apps/android/app/build/outputs/apk/release/*.apk dist/gesang-nogms.apk
+          if [ -n "${GESANG_KEYSTORE_PATH:-}" ]; then
+            if [ ! -f apps/android/app/build/outputs/apk/release/app-release.apk ]; then
+              echo "error: GESANG_KEYSTORE_PATH was configured but signed app-release.apk was not produced" >&2
+              ls -la apps/android/app/build/outputs/apk/release/ >&2 || true
+              exit 1
+            fi
+            cp apps/android/app/build/outputs/apk/release/app-release.apk dist/gesang-nogms.apk
+          else
+            cp apps/android/app/build/outputs/apk/release/*.apk dist/gesang-nogms.apk
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: android-nogms-apk
           path: dist/gesang-nogms.apk
 
   publish-manifest:
-    needs: [build-server, build-node, build-android-nogms]
+    needs: [build-web, build-server, build-node, build-android-nogms]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +178,7 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+          pattern: "*"
       - name: Generate SHA256SUMS, Zstd deltas, and manifest.json
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -184,7 +215,15 @@ jobs:
               if p.name.endswith((".tar.gz", ".apk")):
                   data = p.read_bytes()
                   sha = hashlib.sha256(data).hexdigest()
-                  target = "android-nogms-apk" if p.name.endswith(".apk") else p.name.replace("gesang-node-", "").replace("gesang-server-", "").replace(".tar.gz", "")
+                  target = (
+                      "android-nogms-apk"
+                      if p.name.endswith(".apk")
+                      else "web-bundle"
+                      if p.name == "gesang-web-bundle.tar.gz"
+                      else "server-" + p.name.removeprefix("gesang-server-").removesuffix(".tar.gz")
+                      if p.name.startswith("gesang-server-")
+                      else p.name.removeprefix("gesang-node-").removesuffix(".tar.gz")
+                  )
                   artifacts.append({"name": p.name, "target": target, "version": version, "sha256": sha, "sizeBytes": len(data)})
           manifest = {"version": version, "androidVersionCode": android_vc, "releaseNotes": f"Release {version}", "artifacts": artifacts}
           (rel_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

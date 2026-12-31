@@ -67,7 +67,7 @@ internal fun renderGenericNotification(context: Context, locator: PushLocator) {
         val notification =
             NotificationCompat.Builder(context, "task_updates")
                 .setSmallIcon(R.drawable.ic_notification)
-                .setColor(0xFF1F5E4B.toInt())
+                .setColor(0xFF18181B.toInt())
                 .setContentTitle(context.getString(titleRes))
                 .setContentText(context.getString(R.string.notification_text))
                 .setContentIntent(pending)

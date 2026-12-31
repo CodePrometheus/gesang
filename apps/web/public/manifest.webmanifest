@@ -4,8 +4,8 @@
   "description": "Personal cloud agent workspace, schedules, webhooks, and recursive self-improvement console.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f7f8fa",
-  "theme_color": "#181a1d",
+  "background_color": "#fafafa",
+  "theme_color": "#18181b",
   "icons": [
     {
       "src": "/gesang-flower-light.svg",

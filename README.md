@@ -16,9 +16,9 @@
 
   <p>
     <a href="https://github.com/CodePrometheus/gesang/actions/workflows/ci.yml"><img src="https://github.com/CodePrometheus/gesang/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1F5E4B.svg" alt="License: Apache-2.0"></a>
-    <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-1F5E4B.svg" alt="Rust 1.100+"></a>
-    <a href="apps/android"><img src="https://img.shields.io/badge/android-no--GMS%20%7C%20UnifiedPush-1F5E4B.svg" alt="Android no-GMS"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-18181B.svg" alt="License: Apache-2.0"></a>
+    <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-18181B.svg" alt="Rust 1.100+"></a>
+    <a href="apps/android"><img src="https://img.shields.io/badge/android-no--GMS%20%7C%20UnifiedPush-18181B.svg" alt="Android no-GMS"></a>
   </p>
 </div>
 
