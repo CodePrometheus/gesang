@@ -76,6 +76,9 @@ struct HubClient {
     http: Client,
     session_key: String,
     last_drift_banner: Arc<Mutex<Option<String>>>,
+    catalog_instructions: Arc<Mutex<Option<String>>>,
+    catalog_tools: Arc<Mutex<Option<Value>>>,
+    catalog_rev: Arc<Mutex<i64>>,
 }
 
 fn resolve_session_key() -> String {
@@ -157,7 +160,100 @@ impl HubClient {
             http,
             session_key: resolve_session_key(),
             last_drift_banner: Arc::new(Mutex::new(None)),
+            catalog_instructions: Arc::new(Mutex::new(None)),
+            catalog_tools: Arc::new(Mutex::new(None)),
+            catalog_rev: Arc::new(Mutex::new(0)),
         })
+    }
+
+    async fn refresh_catalog(&self) -> Result<bool, String> {
+        let url = format!("{}/v1/mcp/catalog", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|err| format!("catalog request failed: {err}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("catalog returned HTTP {}", resp.status()));
+        }
+        let catalog: gesang_api::McpCatalogView = resp
+            .json()
+            .await
+            .map_err(|err| format!("invalid catalog response: {err}"))?;
+        let tools_json = serde_json::to_value(&catalog.tools)
+            .map_err(|err| format!("failed to encode catalog tools: {err}"))?;
+        let changed = if let Ok(mut rev) = self.catalog_rev.lock() {
+            let diff = *rev != catalog.revision;
+            *rev = catalog.revision;
+            diff
+        } else {
+            false
+        };
+        if let Ok(mut inst) = self.catalog_instructions.lock() {
+            *inst = Some(catalog.instructions);
+        }
+        if let Ok(mut tools) = self.catalog_tools.lock() {
+            *tools = Some(tools_json);
+        }
+        Ok(changed)
+    }
+
+    fn effective_instructions(&self) -> String {
+        self.catalog_instructions
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| SERVER_INSTRUCTIONS.to_owned())
+    }
+
+    fn effective_tools(&self) -> Value {
+        self.catalog_tools
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(tool_definitions)
+    }
+
+    async fn call_hub_mcp(&self, name: &str, args: Value) -> Result<Value, String> {
+        let url = format!("{}/v1/mcp/call", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(self.token.as_str())
+            .header(SESSION_KEY_HEADER, &self.session_key)
+            .json(&gesang_api::McpCallRequest {
+                name: name.to_owned(),
+                arguments: args,
+                session_key: Some(self.session_key.clone()),
+            })
+            .send()
+            .await
+            .map_err(|err| format!("mcp call failed: {err}"))?;
+        self.capture_drift_header(&resp);
+        if let Some(rev) = resp
+            .headers()
+            .get("x-gesang-mcp-catalog-rev")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.parse::<i64>().ok())
+        {
+            let stale = self.catalog_rev.lock().is_ok_and(|g| *g != rev);
+            if stale {
+                let _ = self.refresh_catalog().await;
+            }
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("mcp call returned HTTP {status}: {body}"));
+        }
+        let parsed: gesang_api::McpCallResponse = resp
+            .json()
+            .await
+            .map_err(|err| format!("invalid mcp call response: {err}"))?;
+        serde_json::to_value(parsed).map_err(|err| format!("serialize mcp response: {err}"))
     }
 
     fn capture_drift_header(&self, resp: &reqwest::Response) {
@@ -510,6 +606,84 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+async fn write_json_line(
+    stdout: &Arc<tokio::sync::Mutex<io::Stdout>>,
+    payload: &Value,
+) -> Result<(), String> {
+    let mut serialized = serde_json::to_string(payload)
+        .map_err(|err| format!("failed to serialize response: {err}"))?;
+    serialized.push('\n');
+    let mut out = stdout.lock().await;
+    out.write_all(serialized.as_bytes())
+        .await
+        .map_err(|err| format!("stdout write failed: {err}"))?;
+    out.flush()
+        .await
+        .map_err(|err| format!("stdout flush failed: {err}"))?;
+    Ok(())
+}
+
+fn spawn_catalog_sse_listener(hub: HubClient, stdout: Arc<tokio::sync::Mutex<io::Stdout>>) {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        let sse_http = match Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let url = format!("{}/v1/mcp/events", hub.base_url);
+        loop {
+            let resp = sse_http
+                .get(&url)
+                .bearer_auth(hub.token.as_str())
+                .send()
+                .await;
+            let Ok(mut resp) = resp else {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            };
+            if !resp.status().is_success() {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            backoff = Duration::from_secs(1);
+            let mut buf = String::new();
+            let mut event_name = String::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if let Ok(text) = std::str::from_utf8(&chunk) {
+                    buf.push_str(text);
+                }
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_owned();
+                    buf.drain(..=pos);
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event_name = ev.trim().to_owned();
+                    } else if line.is_empty() {
+                        if (event_name == "mcp.catalog_updated"
+                            || event_name == "mcp_catalog_updated")
+                            && hub.refresh_catalog().await.unwrap_or(false)
+                        {
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed"
+                            });
+                            if write_json_line(&stdout, &notif).await.is_err() {
+                                return;
+                            }
+                        }
+                        event_name.clear();
+                    }
+                }
+            }
+            tokio::time::sleep(backoff).await;
+        }
+    });
+}
+
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let (hub_url, token) = resolve_connection(&cli)?;
@@ -517,7 +691,8 @@ async fn run() -> Result<(), String> {
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin).lines();
-    let mut stdout = io::stdout();
+    let stdout = Arc::new(tokio::sync::Mutex::new(io::stdout()));
+    spawn_catalog_sse_listener(hub.clone(), stdout.clone());
 
     while let Some(line) = reader
         .next_line()
@@ -540,17 +715,7 @@ async fn run() -> Result<(), String> {
             })),
         };
         if let Some(payload) = response {
-            let mut serialized = serde_json::to_string(&payload)
-                .map_err(|err| format!("failed to serialize response: {err}"))?;
-            serialized.push('\n');
-            stdout
-                .write_all(serialized.as_bytes())
-                .await
-                .map_err(|err| format!("stdout write failed: {err}"))?;
-            stdout
-                .flush()
-                .await
-                .map_err(|err| format!("stdout flush failed: {err}"))?;
+            write_json_line(&stdout, &payload).await?;
         }
     }
     Ok(())
@@ -611,33 +776,41 @@ async fn handle_request(hub: &HubClient, req: JsonRpcRequest) -> Option<Value> {
     let id = req.id.unwrap_or(Value::Null);
 
     match req.method.as_str() {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "gesang-mcp",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "instructions": SERVER_INSTRUCTIONS,
-            }
-        })),
+        "initialize" => {
+            let _ = hub.refresh_catalog().await;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": true
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "gesang-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": hub.effective_instructions(),
+                }
+            }))
+        }
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {}
         })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": tool_definitions()
-            }
-        })),
+        "tools/list" => {
+            let _ = hub.refresh_catalog().await;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": hub.effective_tools()
+                }
+            }))
+        }
         "tools/call" => {
             let params = req.params.unwrap_or(Value::Null);
             let result = handle_tool_call(hub, params).await;
@@ -904,6 +1077,16 @@ async fn handle_tool_call_inner(hub: &HubClient, params: Value) -> Value {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+
+    match hub.call_hub_mcp(name, args.clone()).await {
+        Ok(resp) => return resp,
+        Err(err) if !err.contains("HTTP 404") => {
+            return tool_error(&err);
+        }
+        Err(_) => {
+            // Fall back to legacy per-tool REST endpoints on older hubs without /v1/mcp/call.
+        }
+    }
 
     match name {
         "memory_snapshot" => {
@@ -1329,7 +1512,10 @@ async fn handle_tool_call_inner(hub: &HubClient, params: Value) -> Value {
                 Err(err) => tool_error(&err),
             }
         }
-        other => tool_error(&format!("unknown tool: {other}")),
+        other => match hub.call_hub_mcp(other, args).await {
+            Ok(resp) => resp,
+            Err(_) => tool_error(&format!("unknown tool: {other}")),
+        },
     }
 }
 

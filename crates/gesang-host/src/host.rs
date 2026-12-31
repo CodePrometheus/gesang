@@ -85,6 +85,7 @@ pub struct GesangHostBuilder {
     push_dispatcher: Option<PushDispatcher>,
     ui_build_id: String,
     releases_dir: Option<std::path::PathBuf>,
+    web_bundle_dir: Option<std::path::PathBuf>,
 }
 
 impl GesangHostBuilder {
@@ -121,6 +122,11 @@ impl GesangHostBuilder {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from),
+            web_bundle_dir: std::env::var("GESANG_WEB_BUNDLE_DIR")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
         }
     }
 
@@ -135,6 +141,13 @@ impl GesangHostBuilder {
     #[must_use]
     pub fn releases_dir(mut self, releases_dir: std::path::PathBuf) -> Self {
         self.releases_dir = Some(releases_dir);
+        self
+    }
+
+    /// Sets the writable directory used for zero-restart hot-swappable web bundles.
+    #[must_use]
+    pub fn web_bundle_dir(mut self, web_bundle_dir: std::path::PathBuf) -> Self {
+        self.web_bundle_dir = Some(web_bundle_dir);
         self
     }
 
@@ -248,6 +261,7 @@ impl GesangHostBuilder {
             default_shutdown_tx,
             self.ui_build_id,
             self.releases_dir,
+            self.web_bundle_dir,
         );
         let state = HostState {
             kernel: self.kernel,

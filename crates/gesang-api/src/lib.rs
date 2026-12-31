@@ -5,7 +5,17 @@ pub mod engine;
 pub mod lineage;
 pub mod memory;
 pub mod multi_host;
+pub mod runtime;
 pub mod timestamp;
+
+pub use runtime::{
+    CouncilLensSpec, DynamicMcpToolRule, McpCallRequest, McpCallResponse, McpCatalogOverrides,
+    McpCatalogView, McpContentItem, McpToolSpec, NodeRuntimePolicy, SduiActionButton, SduiBadge,
+    SduiBlock, SduiCardSpec, SduiChoiceOption, SduiKeyValue, UiBannerSpec, UiBootstrapConfig,
+    UiBootstrapView, UiFeatureFlags, UiThemeModeOverrides, UiThemeOverrides,
+    default_review_council_lenses, is_safe_sdui_action_path, is_valid_hex_color,
+    validate_sdui_blocks, validate_ui_bootstrap_config,
+};
 
 pub use autonomy::{
     AutonomyJobKind, AutonomyJobRecord, AutonomyJobStatus, CreateQuickIdeaRequest,

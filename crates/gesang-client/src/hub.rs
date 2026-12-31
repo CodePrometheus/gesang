@@ -512,6 +512,12 @@ pub enum HubEventKindView {
     DecisionUpdated,
     /// Remote command status changed.
     CommandUpdated,
+    /// Dynamic MCP catalog changed on the Hub.
+    McpCatalogUpdated,
+    /// Server-driven UI bootstrap configuration changed.
+    UiConfigUpdated,
+    /// New hot-swapped Web Console bundle is live on the Hub.
+    UiReloadAvailable,
     /// Cursor gap or server restart; client must re-fetch REST snapshots.
     Reset,
 }
@@ -524,9 +530,34 @@ impl From<HubSseEventKind> for HubEventKindView {
             HubSseEventKind::DecisionCreated => Self::DecisionCreated,
             HubSseEventKind::DecisionUpdated => Self::DecisionUpdated,
             HubSseEventKind::CommandUpdated => Self::CommandUpdated,
+            HubSseEventKind::McpCatalogUpdated => Self::McpCatalogUpdated,
+            HubSseEventKind::UiConfigUpdated => Self::UiConfigUpdated,
+            HubSseEventKind::UiReloadAvailable => Self::UiReloadAvailable,
             HubSseEventKind::Reset => Self::Reset,
         }
     }
+}
+
+/// Generic authenticated Hub JSON response used by server-driven UI actions and bootstrap.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HubJsonResponse {
+    /// HTTP status code (`200`, `304`, `428`, etc.).
+    pub status_code: u16,
+    /// Optional `ETag` response header.
+    pub etag: Option<String>,
+    /// Raw JSON response body (empty string on `304 Not Modified`).
+    pub body_json: String,
+}
+
+/// Result summary returned by [`Client::download_release_artifact_incremental`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct IncrementalDownloadReport {
+    /// True when reconstructed from a Zstd `ref_prefix` binary delta patch.
+    pub used_delta: bool,
+    /// Actual bytes downloaded over the network.
+    pub bytes_downloaded: u64,
+    /// Final verified artifact size on disk in bytes.
+    pub final_bytes: u64,
 }
 
 /// Single event frame received from `/v1/hub/events`.
@@ -877,8 +908,24 @@ impl Client {
         expected_sha256: String,
         dest_path: String,
     ) -> Result<(), ClientError> {
+        let _ = self
+            .download_release_artifact_incremental(artifact_name, expected_sha256, None, dest_path)
+            .await?;
+        Ok(())
+    }
+
+    /// Downloads a release artifact using Zstd `ref_prefix` binary delta when `base_apk_path` is
+    /// provided and the Hub returns a patch, falling back cleanly to a resumable full download.
+    pub async fn download_release_artifact_incremental(
+        &self,
+        artifact_name: String,
+        expected_sha256: String,
+        base_file_path: Option<String>,
+        dest_path: String,
+    ) -> Result<IncrementalDownloadReport, ClientError> {
         use sha2::{Digest as _, Sha256};
         use std::fmt::Write as _;
+        use std::io::Read as _;
 
         if artifact_name.is_empty()
             || artifact_name.contains("..")
@@ -888,6 +935,75 @@ impl Client {
         {
             return Err(ClientError::InvalidResponse);
         }
+
+        let hex_digest = |data: &[u8]| -> String {
+            let d = Sha256::digest(data);
+            let mut out = String::with_capacity(64);
+            for b in d {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        };
+        let ct_eq = |a_str: &str, b_str: &str| -> bool {
+            let a = a_str.as_bytes();
+            let b = b_str.as_bytes();
+            let mut diff = u8::from(a.len() != b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                diff |= x ^ y;
+            }
+            diff == 0
+        };
+        let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+
+        // Attempt Zstd delta patch when a readable base file is supplied.
+        if let Some(base_path) = base_file_path
+            && let Ok(old_bytes) = std::fs::read(&base_path)
+        {
+            let base_sha = hex_digest(&old_bytes);
+            if ct_eq(&base_sha, &expected_norm) {
+                std::fs::write(&dest_path, &old_bytes).map_err(|_| ClientError::InvalidInput {
+                    field: "destPath".to_owned(),
+                })?;
+                return Ok(IncrementalDownloadReport {
+                    used_delta: true,
+                    bytes_downloaded: 0,
+                    final_bytes: old_bytes.len() as u64,
+                });
+            }
+            let mut delta_url = self.url(&["v1", "releases", "delta", &artifact_name])?;
+            delta_url
+                .query_pairs_mut()
+                .append_pair("base_sha256", &base_sha);
+            if let Ok(resp) = self.request(Method::GET, delta_url).send().await
+                && resp.status() == reqwest::StatusCode::OK
+                && let Ok(patch_bytes) = resp.bytes().await
+                && !patch_bytes.is_empty()
+                && let Ok(mut decoder) = zstd::stream::read::Decoder::with_ref_prefix(
+                    std::io::BufReader::new(patch_bytes.as_ref()),
+                    &old_bytes,
+                )
+            {
+                let _ = decoder.window_log_max(27);
+                let mut reconstructed = Vec::new();
+                if decoder.read_to_end(&mut reconstructed).is_ok() {
+                    let actual_hex = hex_digest(&reconstructed);
+                    if ct_eq(&actual_hex, &expected_norm) {
+                        std::fs::write(&dest_path, &reconstructed).map_err(|_| {
+                            ClientError::InvalidInput {
+                                field: "destPath".to_owned(),
+                            }
+                        })?;
+                        return Ok(IncrementalDownloadReport {
+                            used_delta: true,
+                            bytes_downloaded: patch_bytes.len() as u64,
+                            final_bytes: reconstructed.len() as u64,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Fallback: full download with SHA-256 verification.
         let response = self
             .request(
                 Method::GET,
@@ -901,25 +1017,117 @@ impl Client {
             .bytes()
             .await
             .map_err(|_| ClientError::InvalidResponse)?;
-        let digest = Sha256::digest(&bytes);
-        let mut actual_hex = String::with_capacity(64);
-        for b in digest {
-            let _ = write!(actual_hex, "{b:02x}");
-        }
-        let expected_norm = expected_sha256.trim().to_ascii_lowercase();
-        let a = actual_hex.as_bytes();
-        let b = expected_norm.as_bytes();
-        let mut diff = u8::from(a.len() != b.len());
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        if diff != 0 {
+        let actual_hex = hex_digest(&bytes);
+        if !ct_eq(&actual_hex, &expected_norm) {
             return Err(ClientError::InvalidResponse);
         }
         std::fs::write(&dest_path, &bytes).map_err(|_| ClientError::InvalidInput {
             field: "destPath".to_owned(),
         })?;
-        Ok(())
+        Ok(IncrementalDownloadReport {
+            used_delta: false,
+            bytes_downloaded: bytes.len() as u64,
+            final_bytes: bytes.len() as u64,
+        })
+    }
+
+    /// Calls a same-origin Hub JSON endpoint (`/v1/...`) with strict path validation.
+    pub async fn call_hub_json(
+        &self,
+        method: String,
+        path: String,
+        body_json: Option<String>,
+        step_up_receipt: Option<String>,
+    ) -> Result<HubJsonResponse, ClientError> {
+        let trimmed = path.trim();
+        if !trimmed.starts_with("/v1/")
+            || trimmed.contains("..")
+            || trimmed.contains("://")
+            || trimmed.contains('\\')
+        {
+            return Err(ClientError::InvalidInput {
+                field: "path".to_owned(),
+            });
+        }
+        let parsed_method = match method.trim().to_ascii_uppercase().as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            _ => {
+                return Err(ClientError::InvalidInput {
+                    field: "method".to_owned(),
+                });
+            }
+        };
+        let (path_only, query_opt) = match trimmed.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (trimmed, None),
+        };
+        let segments: Vec<&str> = path_only
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut url = self.url(&segments)?;
+        url.set_query(query_opt);
+        let mut req = self.request(parsed_method, url);
+        if let Some(receipt) = step_up_receipt.filter(|r| !r.trim().is_empty()) {
+            req = req.header("X-Gesang-Step-Up", receipt);
+        }
+        if let Some(body) = body_json {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let status_code = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let body_json = resp.text().await.unwrap_or_default();
+        Ok(HubJsonResponse {
+            status_code,
+            etag,
+            body_json,
+        })
+    }
+
+    /// Fetches `/v1/ui/bootstrap` with optional `If-None-Match` ETag revalidation.
+    pub async fn fetch_ui_bootstrap(
+        &self,
+        if_none_match: Option<String>,
+    ) -> Result<HubJsonResponse, ClientError> {
+        let mut req = self.request(Method::GET, self.url(&["v1", "ui", "bootstrap"])?);
+        if let Some(tag) = if_none_match.filter(|t| !t.trim().is_empty()) {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| ClientError::ConnectionUnavailable)?;
+        let status_code = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let body_json = if status_code == 304 {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        Ok(HubJsonResponse {
+            status_code,
+            etag,
+            body_json,
+        })
     }
 
     /// Lists all enrolled non-revoked host nodes for the authenticated owner.

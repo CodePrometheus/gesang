@@ -110,6 +110,27 @@ internal fun FleetScreen(
             }
         }
 
+        val (_, sduiFleetCards) =
+            remember(state.uiBootstrapJson) {
+                parseSduiBannerAndCards(state.uiBootstrapJson, "fleet_top")
+            }
+        if (sduiFleetCards.isNotEmpty()) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                sduiFleetCards.forEach { card ->
+                    SduiCardView(
+                        cardJson = card,
+                        onAction = { method, path, body ->
+                            model.executeSduiAction(ctx, method, path, body)
+                        },
+                    )
+                }
+            }
+        }
+
         // Dynamic filter chip bar (All, Online, plus tags reported by connected nodes).
         Row(
             modifier =

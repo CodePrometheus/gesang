@@ -655,6 +655,19 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
                 .unwrap_or_else(|| Path::new("."))
                 .join("releases")
         });
+    let web_bundle_dir = std::env::var("GESANG_WEB_BUNDLE_DIR")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            config
+                .storage
+                .sqlite_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("web-bundle")
+        });
     let host = GesangHost::builder(kernel.clone(), engine.clone(), auth)
         .public_metadata(metadata)
         .unified_push_policy(unified_push_policy)
@@ -662,6 +675,7 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
         .personal_credential_claims(personal_claims)
         .ui_build_id(ui_build_id)
         .releases_dir(releases_dir)
+        .web_bundle_dir(web_bundle_dir.clone())
         .shutdown(shutdown_rx.clone())
         .build()?;
 
@@ -679,7 +693,8 @@ pub async fn run_serve(options: ServeOptions) -> Result<(), CliError> {
         router = router.fallback(axum::routing::get(web::serve_static_web).with_state(static_web));
         true
     } else if !web::EMBEDDED_WEB_ASSETS.is_empty() {
-        router = router.fallback(axum::routing::get(web::serve_embedded_web));
+        router = router
+            .fallback(axum::routing::get(web::serve_embedded_web).with_state(Some(web_bundle_dir)));
         true
     } else {
         false

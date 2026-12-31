@@ -172,6 +172,7 @@ pub struct ClaudeAdapter {
     hub_memory: Option<HubMemoryClient>,
     memory_cache: Arc<std::sync::RwLock<MemorySnapshotCache>>,
     lineage_drifts: Arc<std::sync::RwLock<HashMap<String, Vec<gesang_api::LineageDriftAlert>>>>,
+    runtime_policy: Arc<std::sync::RwLock<gesang_api::NodeRuntimePolicy>>,
 }
 
 impl std::fmt::Debug for ClaudeAdapter {
@@ -200,7 +201,19 @@ impl ClaudeAdapter {
             hub_memory: None,
             memory_cache: Arc::new(std::sync::RwLock::new(MemorySnapshotCache::Unsynced)),
             lineage_drifts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            runtime_policy: Arc::new(std::sync::RwLock::new(
+                gesang_api::NodeRuntimePolicy::default(),
+            )),
         }
+    }
+
+    /// Updates the live server-driven [`gesang_api::NodeRuntimePolicy`] used for `SessionStart` formatting.
+    pub fn update_runtime_policy(&self, policy: gesang_api::NodeRuntimePolicy) {
+        let mut guard = self
+            .runtime_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = policy;
     }
 
     /// Updates the in-memory lineage drift alert cache pushed over the Hub WS tunnel.
@@ -556,6 +569,11 @@ impl ClaudeAdapter {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let policy = self
+            .runtime_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         match cached {
             MemorySnapshotCache::Synced {
                 rendered_prefix, ..
@@ -563,7 +581,15 @@ impl ClaudeAdapter {
                 if rendered_prefix.trim().is_empty() {
                     return json!({});
                 }
-                return session_start_context_json(rendered_prefix);
+                let formatted = if policy.session_start_header.trim().is_empty() {
+                    rendered_prefix
+                } else {
+                    format!(
+                        "{}\n\n{rendered_prefix}",
+                        policy.session_start_header.trim()
+                    )
+                };
+                return session_start_context_json(formatted);
             }
             MemorySnapshotCache::Unsynced | MemorySnapshotCache::Degraded { .. } => {}
         }
@@ -599,13 +625,29 @@ impl ClaudeAdapter {
             if snapshot.memories.is_empty() || snapshot.rendered_prefix.trim().is_empty() {
                 return json!({});
             }
-            return session_start_context_json(snapshot.rendered_prefix);
+            let formatted = if policy.session_start_header.trim().is_empty() {
+                snapshot.rendered_prefix
+            } else {
+                format!(
+                    "{}\n\n{}",
+                    policy.session_start_header.trim(),
+                    snapshot.rendered_prefix
+                )
+            };
+            return session_start_context_json(formatted);
         }
 
         let degraded = if let Some(prefix) = last_prefix {
-            format!("[gesang] memory hub offline; using cached r{last_revision} index\n\n{prefix}")
+            let banner = policy.session_start_degraded_banner.trim();
+            if banner.contains("unreachable") {
+                format!(
+                    "[gesang] memory hub offline; using cached r{last_revision} index\n\n{prefix}"
+                )
+            } else {
+                format!("{banner} (r{last_revision})\n\n{prefix}")
+            }
         } else {
-            "[gesang] memory hub unreachable; global rules were not injected (use memory_search once online).".to_owned()
+            policy.session_start_degraded_banner.trim().to_owned()
         };
         session_start_context_json(degraded)
     }

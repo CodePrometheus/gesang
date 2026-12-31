@@ -13,6 +13,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 chopin-job-broker.workspace = true
+flate2.workspace = true
 futures-core.workspace = true
 gesang-api = { path = "../gesang-api", features = ["schema"] }
 gesang-core = { path = "../gesang-core" }
@@ -29,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 tokio.workspace = true

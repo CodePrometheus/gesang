@@ -33,6 +33,7 @@ reqwest.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 uniffi.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }

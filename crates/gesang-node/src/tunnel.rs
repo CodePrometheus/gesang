@@ -176,6 +176,17 @@ pub async fn run_node_daemon(
         None
     };
 
+    let policy_path = options.state_dir.join("runtime-policy.json");
+    let initial_policy = std::fs::read_to_string(&policy_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<gesang_api::NodeRuntimePolicy>(&raw).ok())
+        .map(gesang_api::NodeRuntimePolicy::clamped)
+        .unwrap_or_default();
+    if let Some(c) = &claude {
+        c.update_runtime_policy(initial_policy.clone());
+    }
+    let runtime_policy = Arc::new(std::sync::RwLock::new(initial_policy));
+
     let orca_refresh = Arc::new(Notify::new());
     let hook_server = start_hook_server(
         &options.state_dir,
@@ -187,14 +198,13 @@ pub async fn run_node_daemon(
     let (upgrade_tx, mut upgrade_rx) = mpsc::channel::<(String, String, String)>(4);
 
     // Spawn periodic Orca poller if enabled.
-    let orca_poll_interval = options
-        .orca_poll_interval
-        .unwrap_or(DEFAULT_ORCA_POLL_INTERVAL);
+    let explicit_orca_poll_interval = options.orca_poll_interval;
     let poller_handle = orca.as_ref().map(|orca_adapter| {
         let orca_adapter = orca_adapter.clone();
         let claude_adapter = claude.clone();
         let outbound_tx = outbound_tx.clone();
         let notify = orca_refresh.clone();
+        let policy_ref = runtime_policy.clone();
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
@@ -212,6 +222,17 @@ pub async fn run_node_daemon(
                         .await;
                 }
                 orca_adapter.poll_bot_items().await;
+                let poll_interval = explicit_orca_poll_interval.unwrap_or_else(|| {
+                    let ms = policy_ref
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .orca_poll_interval_ms;
+                    if ms == 0 {
+                        DEFAULT_ORCA_POLL_INTERVAL
+                    } else {
+                        Duration::from_millis(ms.clamp(1_000, 120_000))
+                    }
+                });
                 tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -220,7 +241,7 @@ pub async fn run_node_daemon(
                         }
                     }
                     () = notify.notified() => {}
-                    () = tokio::time::sleep(orca_poll_interval) => {}
+                    () = tokio::time::sleep(poll_interval) => {}
                 }
             }
         })
@@ -423,6 +444,8 @@ pub async fn run_node_daemon(
                                     server_frame,
                                     claude.clone(),
                                     orca.clone(),
+                                    runtime_policy.clone(),
+                                    policy_path.clone(),
                                     outbound_tx.clone(),
                                     upgrade_tx.clone(),
                                 );
@@ -467,10 +490,35 @@ fn handle_server_frame(
     frame: NodeTunnelServerFrame,
     claude: Option<Arc<ClaudeAdapter>>,
     orca: Option<Arc<OrcaAdapter>>,
+    runtime_policy: Arc<std::sync::RwLock<gesang_api::NodeRuntimePolicy>>,
+    policy_path: PathBuf,
     outbound_tx: mpsc::Sender<NodeTunnelClientFrame>,
     upgrade_tx: mpsc::Sender<(String, String, String)>,
 ) {
     match frame {
+        NodeTunnelServerFrame::PolicySnapshot { policy } => {
+            let clamped = policy.clamped();
+            if let Ok(mut guard) = runtime_policy.write() {
+                *guard = clamped.clone();
+            }
+            if let Some(c) = &claude {
+                c.update_runtime_policy(clamped.clone());
+            }
+            if let Some(parent) = policy_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&clamped) {
+                let _ = std::fs::write(&policy_path, json);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        &policy_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+            }
+        }
         NodeTunnelServerFrame::UpgradeNode {
             target_version,
             download_path,
@@ -511,6 +559,10 @@ fn handle_server_frame(
             payload,
         } => {
             let tx = outbound_tx.clone();
+            let policy_snapshot = runtime_policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             tokio::spawn(async move {
                 let _ = tx
                     .send(NodeTunnelClientFrame::AutonomyJobProgress {
@@ -567,9 +619,13 @@ fn handle_server_frame(
                             .and_then(serde_json::Value::as_i64)
                             .unwrap_or(1);
                         let runner = crate::autonomy::council::LocalHybridCouncilRunner;
-                        let synthesis =
-                            crate::autonomy::council::run_review_council(title, body, &runner)
-                                .await;
+                        let synthesis = crate::autonomy::council::run_review_council_with_limit(
+                            title,
+                            body,
+                            policy_snapshot.max_council_questions,
+                            &runner,
+                        )
+                        .await;
                         let status = if synthesis.decisions.is_empty() {
                             "completed"
                         } else {
@@ -624,10 +680,13 @@ fn handle_server_frame(
                                 .ok()
                                 .and_then(|raw| serde_json::from_str(&raw).ok())
                                 .unwrap_or_default();
-                        let findings = crate::autonomy::transcript_scan::scan_transcript_dirs(
-                            &roots,
-                            &mut cursors,
-                        );
+                        let findings =
+                            crate::autonomy::transcript_scan::scan_transcript_dirs_with_policy(
+                                &roots,
+                                &mut cursors,
+                                &policy_snapshot.extra_redaction_patterns,
+                                &policy_snapshot.correction_markers,
+                            );
                         if let Some(parent) = cursor_path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }

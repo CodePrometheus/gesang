@@ -565,6 +565,9 @@ export type HubSseEventKind =
   | "decision.created"
   | "decision.updated"
   | "command.updated"
+  | "mcp.catalog_updated"
+  | "ui.config_updated"
+  | "ui.reload_available"
   | "reset";
 
 export interface HubSseEvent {
@@ -748,6 +751,129 @@ export interface AuthStatusResponse {
   passkeyCount: number;
   androidKeyCount: number;
   stepUpRequiredActions: string[];
+}
+
+// --- Server-Driven Runtime & SDUI ---
+
+export interface CouncilLensSpec {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export interface NodeRuntimePolicy {
+  revision: number;
+  sha256: string;
+  hookTimeoutMs: number;
+  orcaPollIntervalMs: number;
+  sessionStartHeader: string;
+  sessionStartDegradedBanner: string;
+  reviewCouncilLenses: CouncilLensSpec[];
+  maxCouncilQuestions: number;
+  ideaTriagePrompt: string;
+  ideaBatchLimit: number;
+  extraRedactionPatterns: string[];
+  correctionMarkers: string[];
+}
+
+export interface DynamicMcpToolRule {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  actionKind: string;
+  responseTemplate?: string | null;
+}
+
+export interface McpCatalogOverrides {
+  revision: number;
+  instructionsOverride?: string | null;
+  descriptionOverrides: Record<string, string>;
+  disabledTools: string[];
+  dynamicTools: DynamicMcpToolRule[];
+}
+
+export interface SduiActionButton {
+  label: string;
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  path: string;
+  body?: Record<string, unknown> | null;
+  tone?: string;
+}
+
+export interface SduiKeyValue {
+  key: string;
+  value: string;
+}
+
+export interface SduiBadge {
+  label: string;
+  tone?: string;
+}
+
+export interface SduiChoiceOption {
+  id: string;
+  label: string;
+}
+
+export type SduiBlock =
+  | { kind: "section_header"; title: string; subtitle?: string | null }
+  | { kind: "markdown_text"; markdown: string }
+  | { kind: "key_value_grid"; items: SduiKeyValue[] }
+  | { kind: "status_badge_row"; badges: SduiBadge[] }
+  | { kind: "choice_group"; id: string; label: string; options: SduiChoiceOption[] }
+  | { kind: "text_input"; id: string; label: string; placeholder?: string | null; multiline?: boolean }
+  | { kind: "action_row"; actions: SduiActionButton[] }
+  | { kind: "collapsible_group"; title: string; blocks: SduiBlock[] };
+
+export interface SduiCardSpec {
+  id: string;
+  placement: string;
+  title: string;
+  subtitle?: string | null;
+  blocks: SduiBlock[];
+}
+
+export interface UiBannerSpec {
+  id: string;
+  tone: string;
+  message: string;
+}
+
+export interface UiThemeModeOverrides {
+  accent?: string | null;
+  canvas?: string | null;
+  surface?: string | null;
+}
+
+export interface UiThemeOverrides {
+  light?: UiThemeModeOverrides | null;
+  dark?: UiThemeModeOverrides | null;
+}
+
+export interface UiFeatureFlags {
+  showQuickIdeas: boolean;
+  showReviewCouncil: boolean;
+  showNightlyDistill: boolean;
+  banner?: UiBannerSpec | null;
+}
+
+export interface UiBootstrapConfig {
+  revision: number;
+  strings: Record<string, Record<string, string>>;
+  themeOverrides?: UiThemeOverrides | null;
+  features: UiFeatureFlags;
+  stepUpHints: string[];
+  opsCards: SduiCardSpec[];
+}
+
+export interface UiBootstrapView {
+  revision: number;
+  etag: string;
+  strings: Record<string, Record<string, string>>;
+  themeOverrides?: UiThemeOverrides | null;
+  features: UiFeatureFlags;
+  stepUpHints: string[];
+  opsCards: SduiCardSpec[];
 }
 
 export interface PasskeySummary {

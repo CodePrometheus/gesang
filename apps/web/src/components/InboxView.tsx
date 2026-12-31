@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DecisionCardView, DecisionKind, GesangClient, QuickIdeaRecord } from "@gesang/sdk";
 import { formatRelativeTime } from "../state/storage.js";
 import { MarkdownContent } from "./MarkdownContent.js";
@@ -9,6 +9,7 @@ interface InboxViewProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onAnnounce: (message: string) => void;
+  sduiSlot?: ReactNode;
 }
 
 type InboxFilter = "pending" | "settled";
@@ -175,7 +176,14 @@ function extractStructuredDetail(
   return { command, context, proseBody, doneMeans, cwd, toolName, pills };
 }
 
-export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }: InboxViewProps) {
+export function InboxView({
+  client,
+  decisions,
+  loading,
+  onRefresh,
+  onAnnounce,
+  sduiSlot,
+}: InboxViewProps) {
   const [filter, setFilter] = useState<InboxFilter>("pending");
   const [quickIdea, setQuickIdea] = useState("");
   const [savingIdea, setSavingIdea] = useState(false);
@@ -349,6 +357,8 @@ export function InboxView({ client, decisions, loading, onRefresh, onAnnounce }:
           </button>
         </div>
       </div>
+
+      {sduiSlot}
 
       <form className="command-bar mb-3" onSubmit={(e) => void handleQuickIdeaSubmit(e)}>
         <svg className="command-bar-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   GesangClient,
   NodeEnrollmentResponse,
@@ -17,6 +17,7 @@ interface FleetViewProps {
   sessions: RemoteSessionView[];
   onRefresh: () => Promise<void>;
   onAnnounce: (message: string) => void;
+  sduiSlot?: ReactNode;
 }
 
 function adapterLabel(adapter: SessionAdapter): string {
@@ -96,6 +97,7 @@ export function FleetView({
   sessions,
   onRefresh,
   onAnnounce,
+  sduiSlot,
 }: FleetViewProps) {
   const [filter, setFilter] = useState<string>("all");
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
@@ -193,6 +195,7 @@ export function FleetView({
 
   return (
     <div className="view-container flush">
+      {sduiSlot}
       <div className={selectedSession ? "split-pane mobile-detail-open" : "split-pane"}>
         <aside className="split-list" aria-label="Connected hosts and sessions">
           <div className="split-list-header">
